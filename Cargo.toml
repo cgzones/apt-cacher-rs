@@ -110,7 +110,11 @@ mimalloc = "0.1.48"
 
 [dev-dependencies]
 tokio = { version = "1.52.0", features = ["test-util"] }
-nix = { version = "0.32", features = ["poll"] }
+nix = { version = "0.32", features = ["poll", "signal"] }
+# Use the same crypto provider for the mock certificates and TLS server.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking"] }
+rustls = "0.23"
 tempfile = "3.27"
 
 

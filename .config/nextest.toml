@@ -1,0 +1,48 @@
+# Start the slowest integration tests first so other tests can run while
+# they wait on rate limits, timeouts and database flushes. These priorities
+# only affect scheduling. Recheck the timings across the configurations
+# in tests/integration/README.md when changing these scenarios.
+
+[[profile.default.overrides]]
+# About eight seconds or more
+filter = """
+  binary_id(=apt-cacher-rs::integration) & (
+      test(=splice_simple_proxy::splice_slow_client_receives_full_file)
+    + test(=splice_simple_proxy::splice_client_below_the_demotion_floor_frees_its_upstream_slot)
+    + test(=splice_simple_proxy::aborted_demoted_client_receives_eof_before_cache_fill_finishes)
+    + test(=concurrency::max_upstream_downloads_rejects_second_origination)
+    + test(=splice_simple_proxy::splice_slow_client_still_caches_correctly)
+    + test(=splice_simple_proxy::splice_commits_before_demoted_client_finishes_and_preserves_pipeline)
+  )
+"""
+priority = 100
+
+[[profile.default.overrides]]
+# Several seconds
+filter = """
+  binary_id(=apt-cacher-rs::integration) & (
+      test(=index_age::a_mirror_confirming_an_expired_index_warns)
+    + test(=splice_proxy::splice_trickling_upstream_keeps_the_partial_current)
+    + test(=cleanup_signals::cleanup_skips_a_mirror_whose_packages_index_comes_back_empty)
+    + test(=cleanup_signals::cleanup_skips_a_mirror_whose_packages_index_exceeds_max_object_size)
+    + test(=cli_startup::startup_preserves_tmp_hosts_aliases_and_ambiguous_legacy_leftovers)
+    + test(=concurrency::rate_limit_upstream_too_slow)
+    + test(=resume::rate_aborted_download_keeps_every_consumed_byte_in_the_partial)
+    + test(=cleanup_signals::cleanup_refetches_old_named_packages_with_current_byhash_traffic)
+    + test(=splice_tls::splice_tls_stalled_upstream_lands_the_aging_batch)
+    + test(=splice_simple_proxy::splice_slow_client_concurrent_not_blocked)
+    + test(=concurrency::upstream_timeout_is_preserved_for_joining_delivery)
+    + test(=resume::refused_resume_of_a_byhash_index_still_records_its_origin)
+    + test(=cleanup_signals::cleanup_index_fetch_rate_abort_is_counted)
+    + test(=concurrency::joining_client_range_on_downloading_file)
+    + test(=cleanup_signals::cleanup_skips_mirror_on_truncated_packages_fetch)
+    + test(=cleanup_signals::cleanup_serves_fresh_packages_from_cache)
+    + test(=concurrency::joining_client_full_request_on_downloading_file)
+  )
+"""
+priority = 50
+
+# Leave room for slow runners and the daemon's database drain on shutdown.
+[[profile.default.overrides]]
+filter = "binary_id(=apt-cacher-rs::integration)"
+slow-timeout = { period = "60s", terminate-after = 3 }

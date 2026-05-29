@@ -107,6 +107,12 @@ The cleanup can also be manually triggered by sending the signal `USR2` to the `
 - `splice`: proxy upstream responses to clients using `splice(2)` (implies `sendfile`).
 - At least one HTTP backend must be enabled: `hyper` or `splice`. A `splice`-only build stays operational and routes requests through the splice/sendfile path.
 
+## Tests
+
+Run `cargo nextest run --locked --all-targets` for the unit and integration
+tests. The [integration test guide](tests/integration/README.md) covers
+feature combinations, prerequisites and running individual scenarios.
+
 ## Security
 
 The proxy interface should not be made publicly available to the internet or completely untrusted clients.
