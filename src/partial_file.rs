@@ -391,6 +391,10 @@ enum OnDrop {
     Keep {
         claim: PartialClaim,
         quota: Option<CacheQuota>,
+        /// Whether a file may sit at the path. A guard whose path was found
+        /// empty or whose file it unlinked releases its claim without
+        /// reporting a kept partial.
+        on_disk: bool,
     },
     /// Unlink it: a scratch file with a randomised name that nothing can
     /// find again.
@@ -406,7 +410,11 @@ pub(crate) struct TempPath {
 impl TempPath {
     fn keeping(claim: PartialClaim, quota: Option<CacheQuota>) -> Self {
         Self {
-            on_drop: OnDrop::Keep { claim, quota },
+            on_drop: OnDrop::Keep {
+                claim,
+                quota,
+                on_disk: true,
+            },
         }
     }
 
@@ -418,16 +426,49 @@ impl TempPath {
 
     fn claim(&self) -> Option<PartialClaim> {
         match &self.on_drop {
-            OnDrop::Keep { claim, quota: _ } => Some(claim.clone()),
+            OnDrop::Keep {
+                claim,
+                quota: _,
+                on_disk: _,
+            } => Some(claim.clone()),
             OnDrop::Remove(_) | OnDrop::Defused => None,
         }
     }
 
     fn quota(&self) -> Option<&CacheQuota> {
         match &self.on_drop {
-            OnDrop::Keep { claim: _, quota } => quota.as_ref(),
+            OnDrop::Keep {
+                claim: _,
+                quota,
+                on_disk: _,
+            } => quota.as_ref(),
             OnDrop::Remove(_) | OnDrop::Defused => None,
         }
+    }
+
+    /// Record whether a kept partial's path may hold a file; a scratch guard
+    /// always owns its file.
+    fn set_on_disk(&mut self, present: bool) {
+        match &mut self.on_drop {
+            OnDrop::Keep {
+                claim: _,
+                quota: _,
+                on_disk,
+            } => *on_disk = present,
+            OnDrop::Remove(_) | OnDrop::Defused => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn keeps_file(&self) -> bool {
+        matches!(
+            self.on_drop,
+            OnDrop::Keep {
+                claim: _,
+                quota: _,
+                on_disk: true,
+            }
+        )
     }
 
     pub(crate) fn defuse(mut self) {
@@ -445,16 +486,18 @@ impl TempPath {
     /// Blocking, for a caller already running in a blocking job; the claim
     /// on the path is released only after the unlink.
     pub(crate) fn remove_blocking(self) {
-        remove_and_release(&self, self.quota());
+        // Defused either way: an explicit removal never reports a kept file.
+        let _freed = remove_and_release(&self, self.quota());
         self.defuse();
     }
 
     /// Remove the underlying file and hand back the same guard, still
     /// `OnDrop::Keep` so a retried download can be resumed on failure. The
     /// claim is held throughout.
-    async fn renew(self) -> Self {
+    async fn renew(mut self) -> Self {
         tokio::task::spawn_blocking(move || {
-            remove_and_release(&self, self.quota());
+            let freed = remove_and_release(&self, self.quota());
+            self.set_on_disk(!freed);
             self
         })
         .await
@@ -477,7 +520,9 @@ fn unlink_and_release(path: &Path, quota: Option<&CacheQuota>) -> std::io::Resul
     Ok(())
 }
 
-fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) {
+/// [`unlink_and_release`] that logs a failure; whether the path is free.
+#[must_use]
+fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) -> bool {
     if let Err(err) = unlink_and_release(path, quota) {
         // NotFound is still a WARN here: the path is supposed to exist for the
         // lifetime of the TempPath guard, so a missing file means something
@@ -494,17 +539,24 @@ fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) {
                 "Failed to remove partial file {path}; it stays on disk:  {}",
                 ErrorReport(&err)
             );
+            return false;
         }
     }
+    true
 }
 
 impl fmt::Debug for TempPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.on_drop {
-            OnDrop::Keep { claim, quota } => f
+            OnDrop::Keep {
+                claim,
+                quota,
+                on_disk,
+            } => f
                 .debug_struct("Keep")
                 .field("path", claim.path())
                 .field("accounted", &quota.is_some())
+                .field("on_disk", on_disk)
                 .finish(),
             OnDrop::Remove(path) => f.debug_tuple("Remove").field(path).finish(),
             OnDrop::Defused => f.write_str("Defused"),
@@ -515,8 +567,17 @@ impl fmt::Debug for TempPath {
 impl Drop for TempPath {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.on_drop, OnDrop::Defused) {
-            OnDrop::Defused => {}
-            OnDrop::Keep { claim, quota: _ } => {
+            OnDrop::Defused
+            | OnDrop::Keep {
+                claim: _,
+                quota: _,
+                on_disk: false,
+            } => {}
+            OnDrop::Keep {
+                claim,
+                quota: _,
+                on_disk: true,
+            } => {
                 debug!(
                     "Keeping partial download file {} for future resumption",
                     claim.path()
@@ -548,7 +609,11 @@ impl Deref for TempPath {
 
     fn deref(&self) -> &Self::Target {
         match &self.on_drop {
-            OnDrop::Keep { claim, quota: _ } => claim.path(),
+            OnDrop::Keep {
+                claim,
+                quota: _,
+                on_disk: _,
+            } => claim.path(),
             OnDrop::Remove(path) => path,
             OnDrop::Defused => unreachable!("defusing consumes the guard"),
         }
@@ -696,10 +761,13 @@ async fn open_partial_file(
         Ok((file, size))
     }
 
-    let guard = TempPath::keeping(claim, quota);
+    let mut guard = TempPath::keeping(claim, quota);
     match file_ops(&guard).await {
         Ok((file, size)) => Ok((file, size, guard)),
-        Err(FileOpsError::NotFound) => Err(PartialOpenError::NotFound(guard)),
+        Err(FileOpsError::NotFound) => {
+            guard.set_on_disk(false);
+            Err(PartialOpenError::NotFound(guard))
+        }
         Err(FileOpsError::HardLinked(nlink)) => Err(PartialOpenError::HardLinked { nlink, guard }),
         Err(FileOpsError::Failed(failure)) => Err(PartialOpenError::Failed { failure, guard }),
     }
@@ -711,7 +779,7 @@ async fn open_partial_file(
 /// the old attempt's creation date -- which a synthesized `Last-Modified`
 /// reports -- and any xattrs it wrote.
 async fn create_partial_file(
-    guard: TempPath,
+    mut guard: TempPath,
     mode: u32,
 ) -> Result<(tokio::fs::File, TempPath), CacheError> {
     async fn open(path: &Path, mode: u32) -> Result<tokio::fs::File, tokio::io::Error> {
@@ -724,50 +792,51 @@ async fn create_partial_file(
             .await
     }
 
-    async fn file_ops(
-        path: &Path,
-        mode: u32,
-        quota: Option<CacheQuota>,
-    ) -> Result<tokio::fs::File, CacheError> {
-        let create = |err| CacheError::counted_io("create partial cache file", path, err);
-        // Open first and create the parent only on `ENOENT`: with `O_CREAT`
-        // set, a missing directory is the sole source of that errno here,
-        // and the directory already exists for every download after the
-        // first into a given `tmp/`.
-        // A leftover file is unlinked (a symlink planted there included --
-        // `O_EXCL` does not follow it), releasing whatever it held from the
-        // quota.
-        match open(path, mode).await {
-            Err(err) if err.kind() == tokio::io::ErrorKind::NotFound => {
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                        CacheError::counted_io("create partial cache directory", parent, err)
-                    })?;
-                }
-            }
-            Err(err) if err.kind() == tokio::io::ErrorKind::AlreadyExists => {
-                let leftover = path.to_path_buf();
-                let unlinked = tokio::task::spawn_blocking(move || {
-                    unlink_and_release(&leftover, quota.as_ref())
-                })
-                .await
-                .expect("partial removal should not panic");
-                match unlinked {
-                    Err(err) if err.kind() == tokio::io::ErrorKind::NotFound => {}
-                    result => result.map_err(|err| {
-                        CacheError::counted_io("remove leftover partial cache file", path, err)
-                    })?,
-                }
-            }
-            result => return result.map_err(create),
+    // Open first: a missing parent or an existing leftover each allow one
+    // recovery step before we retry exclusive creation.
+    match open(&guard, mode).await {
+        Ok(file) => {
+            guard.set_on_disk(true);
+            return Ok((file, guard));
         }
-
-        open(path, mode).await.map_err(create)
+        Err(err) if err.kind() == tokio::io::ErrorKind::NotFound => {
+            if let Some(parent) = guard.parent() {
+                tokio::fs::create_dir_all(parent).await.map_err(|err| {
+                    CacheError::counted_io("create partial cache directory", parent, err)
+                })?;
+            }
+        }
+        Err(err) if err.kind() == tokio::io::ErrorKind::AlreadyExists => {
+            // A blocking unlink can outlive this future. Keep the claim with
+            // the job until it has unlinked the leftover and released its bytes.
+            guard = tokio::task::spawn_blocking(move || {
+                if let Err(err) = unlink_and_release(&guard, guard.quota())
+                    && err.kind() != tokio::io::ErrorKind::NotFound
+                {
+                    return Err(CacheError::counted_io(
+                        "remove leftover partial cache file",
+                        &guard,
+                        err,
+                    ));
+                }
+                guard.set_on_disk(false);
+                Ok(guard)
+            })
+            .await
+            .expect("partial removal should not panic")?;
+        }
+        Err(err) => {
+            return Err(CacheError::counted_io(
+                "create partial cache file",
+                &guard,
+                err,
+            ));
+        }
     }
-
-    // The guard, and so the download's claim on the path, stays alive
-    // across the leftover's unlink and the create.
-    let file = file_ops(&guard, mode, guard.quota().cloned()).await?;
+    let file = open(&guard, mode)
+        .await
+        .map_err(|err| CacheError::counted_io("create partial cache file", &guard, err))?;
+    guard.set_on_disk(true);
     Ok((file, guard))
 }
 
@@ -781,7 +850,10 @@ mod tests {
     use super::*;
     use crate::cache_quota::QUOTA_BLOCK_SIZE;
     use crate::partial_claim::is_claimed;
-    use crate::{test_support::structured_mirror, xattr_helpers::tests::plant_raw};
+    use crate::{
+        test_support::{pause_blocking_pool, structured_mirror},
+        xattr_helpers::tests::plant_raw,
+    };
 
     /// `TempPath::drop` unlinks on the blocking pool; wait for it to land.
     async fn wait_until_absent(path: &Path) -> bool {
@@ -850,6 +922,7 @@ mod tests {
             .expect("no partial is a fresh download");
         let reserved = resume.reserved_partial().expect("a kept partial");
         let guard = expect_fresh(resume, "no partial on disk");
+        assert!(!guard.keeps_file(), "an empty path reports no kept partial");
         assert!(is_claimed(&path), "claimed");
         drop(guard);
         assert!(is_claimed(&path), "the reservation still measures the path");
@@ -1012,6 +1085,40 @@ mod tests {
         assert!(!is_claimed(&path), "the removed guard's claim is released");
     }
 
+    #[test]
+    fn cancelled_create_keeps_the_claim_until_the_leftover_is_unlinked() {
+        use futures_util::FutureExt as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .expect("test runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = partial_path(&dir);
+        seed(&path, b"leftover");
+        runtime.block_on(async {
+            let guard = TempPath::keeping(claim(&path), None);
+            let mut create = Box::pin(create_partial_file(guard, 0o640));
+
+            // Run the exclusive open, then stop the blocking worker before
+            // the future can dispatch the unlink in response to EEXIST.
+            let open = pause_blocking_pool(&runtime);
+            assert!(create.as_mut().now_or_never().is_none());
+            drop(open);
+            let unlink = pause_blocking_pool(&runtime);
+            assert!(create.as_mut().now_or_never().is_none());
+            drop(create);
+            assert!(is_claimed(&path), "the queued unlink still owns the claim");
+            drop(unlink);
+        });
+        drop(runtime);
+        assert!(!path.exists(), "the queued unlink removed the leftover");
+        assert!(
+            !is_claimed(&path),
+            "the completed unlink released the claim"
+        );
+    }
+
     // The xattr read runs through `block_in_place`, which needs the
     // multi-thread runtime.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -1031,6 +1138,7 @@ mod tests {
             .await
             .expect("create over a leftover");
         assert_eq!(guard.as_ref(), path.as_path());
+        assert!(guard.keeps_file(), "the created partial is kept on failure");
         assert_ne!(
             file.metadata().await.expect("stat new").ino(),
             old_ino,
@@ -1090,6 +1198,10 @@ mod tests {
         assert_eq!(resume.if_range(), None);
         let guard = expect_fresh(resume, "a shared inode is never resumed");
         assert!(!path.exists(), "the partial's own name is unlinked");
+        assert!(
+            !guard.keeps_file(),
+            "the unlinked partial is not reported kept"
+        );
         assert_eq!(
             guard.as_ref(),
             path.as_path(),

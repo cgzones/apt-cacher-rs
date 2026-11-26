@@ -94,7 +94,6 @@ pub(crate) fn levels_during(f: impl FnOnce()) -> Vec<tracing::Level> {
 /// Occupy the sole blocking worker until the returned sender is sent or dropped.
 /// Configure `max_blocking_threads(1)` and finish prerequisite blocking I/O
 /// before calling; release the sender before tearing down the runtime.
-#[cfg(feature = "splice")]
 pub(crate) fn pause_blocking_pool(
     runtime: &tokio::runtime::Runtime,
 ) -> std::sync::mpsc::Sender<()> {
