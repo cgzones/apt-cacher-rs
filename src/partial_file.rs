@@ -843,7 +843,6 @@ async fn create_partial_file(
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Duration;
 
     use tokio::io::AsyncWriteExt as _;
 
@@ -854,17 +853,6 @@ mod tests {
         test_support::{pause_blocking_pool, structured_mirror},
         xattr_helpers::tests::plant_raw,
     };
-
-    /// `TempPath::drop` unlinks on the blocking pool; wait for it to land.
-    async fn wait_until_absent(path: &Path) -> bool {
-        for _ in 0..1000 {
-            if !path.exists() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        false
-    }
 
     fn partial_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("mirror/tmp/foo_1.0_amd64.deb.partial")
@@ -1025,28 +1013,42 @@ mod tests {
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before + 1);
     }
 
-    #[tokio::test]
-    async fn tempfile_is_removed_on_drop_and_kept_after_defuse() {
+    #[test]
+    fn tempfile_is_removed_on_drop_and_kept_after_defuse() {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = dir.path().join("volatile");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let (removed, kept) = runtime.block_on(async {
+            let (file, guard) = tokio_tempfile(base.as_path().into(), 0o640)
+                .await
+                .expect("tempfile");
+            let removed = guard.to_path_buf();
+            assert_ne!(removed, base, "the temp file gets a random extension");
+            assert!(removed.is_file(), "temp file exists while guarded");
+            drop(file);
+            drop(guard);
 
-        let (file, guard) = tokio_tempfile(base.as_path().into(), 0o640)
-            .await
-            .expect("tempfile");
-        let removed = guard.to_path_buf();
-        assert_ne!(removed, base, "the temp file gets a random extension");
-        assert!(removed.is_file(), "temp file exists while guarded");
-        drop(file);
-        drop(guard);
+            let (file, guard) = tokio_tempfile(dir.path().join("keep").into(), 0o640)
+                .await
+                .expect("tempfile");
+            let kept = guard.to_path_buf();
+            guard.defuse();
+            drop(file);
+            // Runtime shutdown may cancel a queued blocking job that has not
+            // started, so wait behind any unlink the defused guard queued.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("blocking sentinel");
+            (removed, kept)
+        });
+        // Join the blocking workers, and with them any unlink still running.
+        drop(runtime);
         assert!(
-            wait_until_absent(&removed).await,
+            !removed.exists(),
             "dropping the guard unlinks the temp file"
         );
-
-        let (file, guard) = tokio_tempfile(base.into(), 0o640).await.expect("tempfile");
-        let kept = guard.to_path_buf();
-        guard.defuse();
-        drop(file);
         assert!(kept.is_file(), "defuse hands the file over intact");
     }
 
