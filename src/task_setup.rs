@@ -109,12 +109,11 @@ fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
 fn remove_dir_contents(path: &Path) -> Result<usize, SetupError> {
     let mut removed = 0usize;
     for entry in std::fs::read_dir(path).map_err(SetupError::io("read directory", path))? {
-        let entry_path = entry
-            .map_err(SetupError::io("read directory", path))?
-            .path();
-        let file_type = std::fs::symlink_metadata(&entry_path)
-            .map_err(SetupError::io("stat entry", &entry_path))?
-            .file_type();
+        let entry = entry.map_err(SetupError::io("read directory", path))?;
+        let entry_path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(SetupError::io("stat entry", &entry_path))?;
 
         if file_type.is_dir() {
             debug!("Removing directory {}", entry_path.log_path());
