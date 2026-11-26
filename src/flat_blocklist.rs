@@ -21,7 +21,8 @@ use tracing::warn;
 use crate::{
     cache_paths::{SUBDIR_FLAT, SUBDIR_FLAT_PREFIX},
     config::CacheHost,
-    database::Database,
+    database::MirrorEntry,
+    deb_mirror::MirrorKind,
 };
 
 type Port = NonZero<u16>;
@@ -39,27 +40,35 @@ struct BlocklistKey {
 
 static BLOCKLIST: OnceLock<RwLock<HashSet<BlocklistKey>>> = OnceLock::new();
 
-/// Whether a mirror path collides with the host-anchored flat layout.  The
-/// same predicate as the SQL in `database.rs` that hydrates the blocklist;
-/// keep the two in sync.
+/// Whether a request path collides with the host-anchored flat layout.
 #[must_use]
 pub(crate) fn path_collides_with_flat_layout(path: &str) -> bool {
     path == SUBDIR_FLAT || path.starts_with(SUBDIR_FLAT_PREFIX)
 }
 
-/// Install the blocklist, seeded with the colliding mirror rows of the
-/// database.
-pub(crate) async fn init(database: &Database) -> Result<(), sqlx::Error> {
-    let collision_rows = database.load_flat_collision_mirrors().await?;
+/// Match the legacy startup query: equality for the bare name and SQLite's
+/// ASCII-case-insensitive `LIKE 'flat/%'` for descendants.
+fn startup_collision(kind: MirrorKind, path: &str) -> bool {
+    kind == MirrorKind::Structured
+        && (path == SUBDIR_FLAT
+            || path
+                .split_once('/')
+                .is_some_and(|(first, _)| first.eq_ignore_ascii_case(SUBDIR_FLAT)))
+}
 
-    let mut set = HashSet::with_capacity(collision_rows.len());
-    for entry in collision_rows {
+/// Seed the blocklist from the canonical snapshot shared with the startup scan.
+pub(crate) fn init(mirrors: &[MirrorEntry]) {
+    let mut set = HashSet::new();
+    for entry in mirrors {
+        if !startup_collision(entry.kind(), &entry.path) {
+            continue;
+        }
         let port = entry.port();
         let path = entry.path.as_str();
         // Rows are canonical (alias-resolved at dispatch; legacy rows folded
         // by `merge_alias_rows` before this runs), so the row host *is* the
         // on-disk host directory the blocklist keys on.
-        let resolved = entry.host.into_cache_host();
+        let resolved = entry.host.clone().into_cache_host();
 
         warn!(
             "Structured mirror at {ha}/{path} collides with the host-level flat layout (found at startup); flat caching disabled for host {ha} (structured wins)",
@@ -73,8 +82,6 @@ pub(crate) async fn init(database: &Database) -> Result<(), sqlx::Error> {
     BLOCKLIST
         .set(RwLock::new(set))
         .expect("Initial set from main() should succeed");
-
-    Ok(())
 }
 
 /// Block flat caching for `(host, port)` if `mirror_path` collides.  The DB
@@ -122,6 +129,23 @@ pub(crate) fn is_blocked(host: &CacheHost, port: Option<Port>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_collision_preserves_legacy_sql_matching() {
+        for (path, collides) in [
+            ("flat", true),
+            ("FLAT", false),
+            ("fLaT/sub", true),
+            ("flatfoo/sub", false),
+        ] {
+            assert_eq!(
+                startup_collision(MirrorKind::Structured, path),
+                collides,
+                "{path}"
+            );
+            assert!(!startup_collision(MirrorKind::Flat, path), "{path}");
+        }
+    }
+
     #[test]
     fn path_collision_predicate() {
         assert!(path_collides_with_flat_layout("flat"));

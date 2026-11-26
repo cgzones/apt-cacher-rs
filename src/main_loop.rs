@@ -196,15 +196,18 @@ pub(crate) async fn main_loop(
 
     // Startup-fatal: a DB read error would leave the blocklist empty and
     // silently re-allow flat caching at collision sites.
-    flat_blocklist::init(&database)
+    let mirrors = database
+        .get_mirrors()
         .await
         .inspect_err(|err| {
             error!(
-                "Failed to load flat-collision mirrors from the database; aborting startup:  {}",
+                "Failed to read the mirror rows for the startup checks; aborting startup:  {}",
                 SqlxErrorReport(err)
             );
         })
         .map_err(MainLoopError::Database)?;
+
+    flat_blocklist::init(&mirrors);
 
     let (db_task_tx, db_task_rx) = tokio::sync::mpsc::channel(config.db_channel_capacity.get());
     let (db_shutdown_tx, db_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -229,17 +232,6 @@ pub(crate) async fn main_loop(
     // them on insert. Flag them so an operator can investigate (cleanup
     // walks against e.g. `<host>/by-hash` would collide with the layout
     // plumbing for that mirror's sibling).
-    let mirrors = database
-        .get_mirrors()
-        .await
-        .inspect_err(|err| {
-            error!(
-                "Failed to read the mirror rows for the reserved-segment migration check; aborting startup:  {}",
-                SqlxErrorReport(err)
-            );
-        })
-        .map_err(MainLoopError::Database)?;
-
     for mirror in &mirrors {
         if deb_mirror::mirror_path_has_reserved_segment(&mirror.path, mirror.kind()) {
             warn!(

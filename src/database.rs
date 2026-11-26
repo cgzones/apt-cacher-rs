@@ -558,22 +558,6 @@ impl Database {
         .await
     }
 
-    /// Structured mirrors whose `path` is `flat` or starts with `flat/` and so
-    /// collides with the host-level `flat/` anchor of the flat-repository
-    /// layout. Seeds the [`crate::flat_blocklist`] at startup.
-    pub(crate) async fn load_flat_collision_mirrors(&self) -> Result<Vec<MirrorEntry>, Error> {
-        query_as!(
-            MirrorEntry,
-            r#"
-              SELECT host AS "host: ClientHost", port AS "port: u16", path, kind AS "kind!: i64"
-              FROM mirrors_v2
-              WHERE kind = 0 AND (path = 'flat' OR path LIKE 'flat/%');
-            "#,
-        )
-        .fetch_all(&self.conn)
-        .await
-    }
-
     pub(crate) async fn get_mirrors_with_stats(&self) -> Result<Vec<MirrorStatEntry>, Error> {
         query_as!(MirrorStatEntry,
             r#"
