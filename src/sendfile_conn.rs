@@ -14,11 +14,7 @@
 //! matching what it has already run and accounted for; the accounting rules
 //! are on `HandoffPlan` and `cache_layout::CacheMiss`.
 
-use std::{
-    io::ErrorKind,
-    os::{fd::AsFd as _, unix::fs::MetadataExt as _},
-    sync::Arc,
-};
+use std::{io::ErrorKind, os::fd::AsFd as _, sync::Arc};
 #[cfg(feature = "hyper")]
 use std::{
     pin::Pin,
@@ -1139,7 +1135,7 @@ async fn try_sendfile_request(
                         break 'cache_lookup Err(CacheMiss::StaleVolatile {
                             reason,
                             file,
-                            size: md.size(),
+                            metadata: Box::new(md),
                         });
                     }
                     break 'cache_lookup Ok((file, Some(md)));

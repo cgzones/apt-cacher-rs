@@ -397,9 +397,8 @@ pub(crate) enum CacheMiss {
     StaleVolatile {
         reason: MissReason,
         file: tokio::fs::File,
-        /// The copy's on-disk size, for the quota reservation
-        /// (`cache_quota.rs`: `prev_file_size`).
-        size: u64,
+        /// The open inode's size and timestamps for quota, renewal and serving.
+        metadata: Box<std::fs::Metadata>,
     },
 }
 
@@ -410,7 +409,7 @@ impl CacheMiss {
             Self::StaleVolatile {
                 reason,
                 file: _,
-                size: _,
+                metadata: _,
             } => *reason,
         })
     }

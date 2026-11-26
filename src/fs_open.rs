@@ -155,7 +155,7 @@ pub(crate) struct CacheAccessFailure(pub(crate) Logged);
 ///
 /// It must stay a `statx`, not an `fstat`: `cache_file_http_date` reads
 /// `Metadata::created()` (btime) and only falls back to mtime, while
-/// [`touch_volatile_mtime_with`] repurposes mtime as "last revalidated".
+/// [`touch_volatile_mtime`] repurposes mtime as "last revalidated".
 /// `fstat(2)` carries no btime and nix (as of 0.32) wraps no `statx`, so the fd is
 /// borrowed into a `std::fs::File` and std's own `statx` is used.
 fn borrowed_metadata(file: &tokio::fs::File) -> std::io::Result<std::fs::Metadata> {
@@ -227,27 +227,6 @@ pub(crate) fn regular_file_metadata(
     })
 }
 
-/// [`touch_volatile_mtime_with`], stat-ing the open file first.
-#[cfg(feature = "hyper")]
-pub(crate) async fn touch_volatile_mtime(
-    file: tokio::fs::File,
-    display_path: &Path,
-) -> (tokio::fs::File, Renewal) {
-    let mdata = match borrowed_metadata(&file) {
-        Ok(m) => m,
-        Err(err) => {
-            metrics::CACHE_IO_FAILURE.increment();
-            error!(
-                "Failed to get metadata of cached file {}; leaving its volatile freshness window untouched:  {}",
-                display_path.log_path(),
-                ErrorReport(&err)
-            );
-            return (file, Renewal::Failed);
-        }
-    };
-    touch_volatile_mtime_with(file, &mdata, display_path).await
-}
-
 /// Update a volatile file's mtime to `now` to reset the 30-second freshness window.
 /// Only updates mtime when the filesystem supports birth time (btime), so mtime can
 /// serve as a "last revalidated" timestamp separate from the content creation time.
@@ -255,7 +234,7 @@ pub(crate) async fn touch_volatile_mtime(
 /// is as good as a fresh one.
 /// Takes ownership of the file handle (for the `into_std()` / `from_std()` conversion
 /// needed by `set_modified()`) and returns it for continued use.
-pub(crate) async fn touch_volatile_mtime_with(
+pub(crate) async fn touch_volatile_mtime(
     file: tokio::fs::File,
     metadata: &std::fs::Metadata,
     display_path: &Path,

@@ -138,7 +138,7 @@ impl MirrorIndexes {
     /// suite keeps `at` pending until [`Self::record`] records it: the 304
     /// that confirmed it can land before the ingest that parses it, and
     /// that ingest dates the index by the file's mtime, which a filesystem
-    /// without birth time never moves (`fs_open::touch_volatile_mtime_with`).
+    /// without birth time never moves (`fs_open::touch_volatile_mtime`).
     fn confirm(&mut self, suite: &str, at: i64) {
         if let Some((_, slot)) = self.suites.iter_mut().find(|(name, _)| **name == *suite) {
             slot.confirmed_at = slot.confirmed_at.max(at);

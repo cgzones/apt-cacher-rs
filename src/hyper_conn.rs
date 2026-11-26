@@ -12,9 +12,7 @@
 //! pipeline stage each variant enters).
 
 use crate::log_value::Quoted;
-use std::{
-    borrow::Cow, convert::Infallible, fmt, os::unix::fs::MetadataExt as _, path::Path, sync::Arc,
-};
+use std::{borrow::Cow, convert::Infallible, fmt, path::Path, sync::Arc};
 
 use futures_util::StreamExt as _;
 use http::{
@@ -1242,7 +1240,7 @@ async fn serve_volatile_file(
     let miss = CacheMiss::StaleVolatile {
         reason,
         file,
-        size: mdata.size(),
+        metadata: Box::new(mdata),
     };
     conn_details.count_lookup(miss.outcome());
 
@@ -1851,8 +1849,8 @@ async fn serve_new_file_worker(
         CacheMiss::StaleVolatile {
             reason: _,
             file: _,
-            size,
-        } => (false, *size),
+            metadata,
+        } => (false, metadata.len()),
         CacheMiss::NotFound => (true, 0),
     };
 
@@ -1896,7 +1894,7 @@ async fn serve_new_file_worker(
         CacheMiss::StaleVolatile {
             reason: _,
             file,
-            size: _,
+            metadata: _,
         } => {
             let key = conn_details.key();
 
@@ -1991,14 +1989,14 @@ async fn serve_new_file_worker(
         CacheMiss::StaleVolatile {
             reason: _,
             file,
-            size: _,
-        } => Some((file, cache_path)),
+            metadata,
+        } => Some((file, cache_path, metadata)),
         CacheMiss::NotFound => None,
     };
 
     let mut head = UpstreamHead::from_response(&fwd_response, body_framing);
 
-    if let Some((_, file_path)) = &cached
+    if let Some((_, file_path, _)) = &cached
         && head.status != StatusCode::NOT_MODIFIED
     {
         debug!(
@@ -2097,7 +2095,7 @@ async fn serve_new_file_worker(
     );
 
     let (total_content_length, body_content_length, resume_offset) = match plan {
-        DownloadPlan::NotModified((file, file_path)) => {
+        DownloadPlan::NotModified((file, file_path, metadata)) => {
             note_cached_index_touch(conn_details, req.uri().path(), &file_path);
             note_release_revalidated(conn_details, req.uri().path());
             let updated = cache_metadata::revalidate(
@@ -2106,7 +2104,7 @@ async fn serve_new_file_worker(
                 &file_path,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
-            let (file, renewal) = touch_volatile_mtime(file, &file_path).await;
+            let (file, renewal) = touch_volatile_mtime(file, &metadata, &file_path).await;
             renewal.record(conn_details);
 
             let settled = ibarrier.finished(file_path.clone()).await;
@@ -2119,7 +2117,7 @@ async fn serve_new_file_worker(
                     file,
                     file_path,
                     Some(&updated),
-                    None,
+                    Some(*metadata),
                 )
                 .await,
             ));

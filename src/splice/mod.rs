@@ -54,9 +54,7 @@ use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
 use crate::cache_quota::QuotaExceeded;
 use crate::error::ErrorReport;
-use crate::fs_open::{
-    open_cached_file_inline, regular_file_metadata_typed, touch_volatile_mtime_with,
-};
+use crate::fs_open::{open_cached_file_inline, regular_file_metadata_typed, touch_volatile_mtime};
 use crate::guards::{Consequence, DownloadBarrier, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
@@ -169,7 +167,7 @@ async fn serve_volatile_304_via_sendfile(
         path,
         metadata,
     } = stale;
-    let (file, renewal) = touch_volatile_mtime_with(file, &metadata, &path).await;
+    let (file, renewal) = touch_volatile_mtime(file, &metadata, &path).await;
     renewal.record(conn_details);
     let _settled = ibarrier.finished(path.clone()).await;
 
