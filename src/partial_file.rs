@@ -638,45 +638,48 @@ pub(crate) async fn tokio_tempfile(
     mut path: CachePath,
     mode: u32,
 ) -> Result<(tokio::fs::File, TempPath), CacheError> {
-    let mut rng = fastrand::Rng::new();
+    tokio::task::spawn_blocking(move || {
+        let mut rng = fastrand::Rng::new();
 
-    let mut tries = 0;
-    loop {
-        const MAX_RETRIES: u32 = 10;
+        let mut tries = 0;
+        loop {
+            const MAX_RETRIES: u32 = 10;
 
-        let extension: String = std::iter::repeat_with(|| rng.alphanumeric())
-            .take(6)
-            .collect();
+            let extension: String = std::iter::repeat_with(|| rng.alphanumeric())
+                .take(6)
+                .collect();
 
-        assert!(
-            path.set_extension(&extension),
-            "scratch file path must have a filename"
-        );
+            assert!(
+                path.set_extension(&extension),
+                "scratch file path must have a filename"
+            );
 
-        // A retry's `set_extension` replaces the name that collided.
-        match nofollow_options()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .mode(mode)
-            .open_async(&path)
-            .await
-        {
-            Ok(file) => return Ok((file, TempPath::scratch(path))),
-            Err(err)
-                if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
+            // A retry's `set_extension` replaces the name that collided.
+            match nofollow_options()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .mode(mode)
+                .open(&path)
             {
-                tries += 1;
-            }
-            Err(err) => {
-                return Err(CacheError::counted_io(
-                    "create temporary cache file",
-                    &path,
-                    err,
-                ));
+                Ok(file) => return Ok((tokio::fs::File::from_std(file), TempPath::scratch(path))),
+                Err(err)
+                    if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
+                {
+                    tries += 1;
+                }
+                Err(err) => {
+                    return Err(CacheError::counted_io(
+                        "create temporary cache file",
+                        &path,
+                        err,
+                    ));
+                }
             }
         }
-    }
+    })
+    .await
+    .expect("scratch file creation task failed")
 }
 
 /// The `tmp/` sibling of the eventual rename target
@@ -1046,6 +1049,35 @@ mod tests {
         );
         assert_eq!(report.matches("(os error").count(), 1, "{report}");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before + 1);
+    }
+
+    #[cfg(feature = "splice")]
+    #[test]
+    fn cancelled_scratch_open_unlinks_the_uncollected_file() {
+        use std::task::{Context, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("volatile");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let resume = pause_blocking_pool(&runtime);
+        runtime.block_on(async {
+            let mut opening = Box::pin(tokio_tempfile(path.as_path().into(), 0o640));
+            assert!(
+                opening
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(resume);
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+            drop(opening);
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        });
     }
 
     #[test]
