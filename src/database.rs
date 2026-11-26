@@ -1140,7 +1140,12 @@ impl Database {
                         .push_bind(&row.fields.architecture);
                 });
                 qb.push(suffix);
-                qb.build().persistent(false).execute(&mut *tx).await?;
+                // Deduplication often leaves a single scope. Reuse those two
+                // statements without filling the cache with other batch sizes.
+                qb.build()
+                    .persistent(chunk.len() == 1)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
         tx.commit().await
@@ -1683,6 +1688,43 @@ mod retention_tests {
                 architecture: "amd64".to_owned(),
             },
             create: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn origin_flush_caches_only_single_row_statements() {
+        use sqlx::Connection as _;
+
+        // SQLite's statement cache belongs to the connection.
+        let db = Database {
+            conn: sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect("sqlite::memory:")
+                .await
+                .unwrap(),
+        };
+        db.init_tables().await.unwrap();
+        let mirror = insert_mirror(&db, "debian").await;
+        db.conn
+            .acquire()
+            .await
+            .unwrap()
+            .clear_cached_statements()
+            .await
+            .unwrap();
+
+        let mut rows = [origin(mirror, "stable"), origin(mirror, "sid")];
+        for (create, expected_cached) in [(true, 1), (false, 2)] {
+            for row in &mut rows {
+                row.create = create;
+            }
+            for chunk in [&rows[..1], &rows[..], &rows[1..]] {
+                db.batch_upsert_origins(chunk).await.unwrap();
+                assert_eq!(
+                    db.conn.acquire().await.unwrap().cached_statements_size(),
+                    expected_cached
+                );
+            }
         }
     }
 
