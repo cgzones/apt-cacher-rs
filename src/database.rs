@@ -1335,22 +1335,21 @@ impl Database {
                     *alias != main_host,
                     "alias group {main_host} lists itself as an alias; Config::validate must refuse it"
                 );
+                // Re-read for each alias: an earlier member of this group
+                // may already have supplied the main row for this path and port.
                 let alias_rows = query!(
-                    r"SELECT id, port, path FROM mirrors_v2 WHERE host = ?;",
+                    r#"SELECT a.id, a.path, m.id AS "main_id?"
+                       FROM mirrors_v2 AS a
+                       LEFT JOIN mirrors_v2 AS m
+                         ON m.host = ? AND m.port = a.port AND m.path = a.path
+                       WHERE a.host = ?;"#,
+                    main_host,
                     alias
                 )
                 .fetch_all(&mut *tx)
                 .await?;
                 for alias_row in alias_rows {
-                    let main_row = query!(
-                        r"SELECT id FROM mirrors_v2 WHERE host = ? AND port = ? AND path = ?;",
-                        main_host,
-                        alias_row.port,
-                        alias_row.path
-                    )
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    match main_row {
+                    match alias_row.main_id {
                         None => {
                             query!(
                                 r"UPDATE mirrors_v2 SET host = ? WHERE id = ?;",
@@ -1364,7 +1363,7 @@ impl Database {
                                 alias_row.path
                             );
                         }
-                        Some(main_row) => {
+                        Some(main_id) => {
                             query!(
                                 r"INSERT INTO origins (mirror_id, distribution, component, architecture, first_seen, last_seen)
                                 SELECT ?, distribution, component, architecture, first_seen, last_seen
@@ -1372,7 +1371,7 @@ impl Database {
                                 ON CONFLICT (mirror_id, distribution, component, architecture)
                                 DO UPDATE SET first_seen = MIN(origins.first_seen, excluded.first_seen),
                                               last_seen = MAX(origins.last_seen, excluded.last_seen);",
-                                main_row.id,
+                                main_id,
                                 alias_row.id
                             )
                             .execute(&mut *tx)
@@ -1382,14 +1381,14 @@ impl Database {
                                 .await?;
                             query!(
                                 r"UPDATE downloads SET mirror_id = ? WHERE mirror_id = ?;",
-                                main_row.id,
+                                main_id,
                                 alias_row.id
                             )
                             .execute(&mut *tx)
                             .await?;
                             query!(
                                 r"UPDATE deliveries SET mirror_id = ? WHERE mirror_id = ?;",
-                                main_row.id,
+                                main_id,
                                 alias_row.id
                             )
                             .execute(&mut *tx)
@@ -1857,6 +1856,34 @@ mod retention_tests {
                 ("ubuntu".to_owned(), "noble".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn later_alias_finds_the_main_row_renamed_on_its_port() {
+        let (_dir, db) = Database::temp().await;
+        let main_id = db.insert_mirror_host("main.example", "debian").await;
+        query("UPDATE mirrors_v2 SET port = 8080 WHERE id = ?")
+            .bind(main_id)
+            .execute(&db.conn)
+            .await
+            .unwrap();
+        let first_id = db.insert_mirror_host("first.example", "debian").await;
+        db.insert_mirror_host("second.example", "debian").await;
+        let aliases = [Alias {
+            main: ClientHost::new("main.example").unwrap().into_cache_host(),
+            aliases: vec![
+                ClientHost::new("first.example").unwrap(),
+                ClientHost::new("second.example").unwrap(),
+            ],
+            remap: false,
+        }];
+        assert_eq!(db.merge_alias_rows(&aliases).await.unwrap(), 2);
+        let main: Vec<(i64, i64)> =
+            query_as("SELECT id, port FROM mirrors_v2 WHERE host = 'main.example' ORDER BY port")
+                .fetch_all(&db.conn)
+                .await
+                .unwrap();
+        assert_eq!(main, [(first_id, 0), (main_id, 8080)]);
     }
 
     #[tokio::test]
