@@ -2056,23 +2056,21 @@ pub(crate) fn stream_hash_algo_for_download(
 /// URL leaf carries no extension. Falls back to `Raw`: a corrupt or
 /// unexpected payload then yields zero stanzas.
 ///
-/// Reads `file` from its start and rewinds it after, so the caller parses
-/// the same descriptor.
-async fn sniff_packages_compression(
-    file: &mut tokio::fs::File,
-) -> std::io::Result<PackagesCompression> {
-    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+/// Read at offset zero so the decoder starts at the first byte of this descriptor.
+fn sniff_packages_compression(file: &std::fs::File) -> std::io::Result<PackagesCompression> {
+    use std::os::unix::fs::FileExt as _;
     // Tolerate short reads and early EOF (a tiny raw `Packages` file is
     // valid and classifies as `Raw`, not an error).
     let mut buf = [0u8; 6];
     let mut n = 0;
     while n < buf.len() {
-        match file.read(&mut buf[n..]).await? {
-            0 => break,
-            read => n += read,
+        match file.read_at(&mut buf[n..], n as u64) {
+            Ok(0) => break,
+            Ok(read) => n += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
     }
-    file.rewind().await?;
     // gzip: 1F 8B; xz: FD 37 7A 58 5A 00.
     if n >= 2 && buf[0] == 0x1F && buf[1] == 0x8B {
         Ok(PackagesCompression::Gz)
@@ -2099,18 +2097,18 @@ async fn ingest_packages_file(
     compression: Option<PackagesCompression>,
     buffer_size: usize,
 ) -> std::io::Result<()> {
-    let mut file = nofollow_nonblock_options()
-        .read(true)
-        .open_async(path)
-        .await?;
-    let metadata = file.metadata().await?;
-    // Before sniffing or decoding: a FIFO would block the read.
-    require_regular_index(&metadata)?;
-    let compression = match compression {
-        Some(compression) => compression,
-        None => sniff_packages_compression(&mut file).await?,
-    };
-    let compressed_size = metadata.len();
+    let owned_path = path.to_owned();
+    let (file, compressed_size, compression) = tokio::task::spawn_blocking(move || {
+        let (file, metadata) = open_regular_index(&owned_path)?;
+        let compression = match compression {
+            Some(known) => known,
+            None => sniff_packages_compression(&file)?,
+        };
+        Ok::<_, std::io::Error>((file, metadata.len(), compression))
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let file = tokio::fs::File::from_std(file);
     limits::check_packages_file_size(compression, compressed_size)?;
     let reader = limits::packages_reader(
         limits::PackagesInput::File(file),
@@ -2175,12 +2173,18 @@ async fn read_release(path: &Path) -> std::io::Result<(String, std::time::System
         .unwrap_or_else(|err| Err(std::io::Error::other(err)))
 }
 
-fn read_release_sync(path: &Path) -> std::io::Result<(String, std::time::SystemTime)> {
-    use std::io::Read as _;
-
+// Validate the opened descriptor before sniffing or decoding: a FIFO would block the read.
+fn open_regular_index(path: &Path) -> std::io::Result<(std::fs::File, Metadata)> {
     let file = nofollow_nonblock_options().read(true).open(path)?;
     let metadata = file.metadata()?;
     require_regular_index(&metadata)?;
+    Ok((file, metadata))
+}
+
+fn read_release_sync(path: &Path) -> std::io::Result<(String, std::time::SystemTime)> {
+    use std::io::Read as _;
+
+    let (file, metadata) = open_regular_index(path)?;
     let mtime = metadata
         .modified()
         .expect("Platform should support modification timestamps via setup check");
