@@ -1107,54 +1107,40 @@ impl Database {
         tx.commit().await
     }
 
-    /// UPSERT a batch of origin rows in a single transaction. The per-row
-    /// `ON CONFLICT DO UPDATE last_seen` clause prevents a true multi-row
-    /// VALUES form, but transaction grouping still amortises the commit.
-    ///
-    /// A `create == false` row is refreshed only: it bumps `last_seen` if the
-    /// origin exists and is a no-op otherwise, so an unverified scope cannot
-    /// enter the table.
+    /// Flush verified sightings and cache hits in one transaction. Only a
+    /// verified sighting can create a scope; a cache hit refreshes it if present.
     pub(crate) async fn batch_upsert_origins(&self, rows: &[OriginRow]) -> Result<(), Error> {
+        const CHUNK_SIZE: usize = SQLITE_MAX_BIND_PARAMETERS / 4;
         if rows.is_empty() {
             return Ok(());
         }
 
+        let (verified, hits): (Vec<_>, Vec<_>) = rows.iter().partition(|row| row.create);
         let mut tx = self.conn.begin().await?;
-        for row in rows {
-            if row.create {
-                query!(
-                    r"
-                    INSERT INTO origins
-                    (mirror_id, distribution, component, architecture)
-                    VALUES
-                    (?, ?, ?, ?)
-                    ON CONFLICT (mirror_id, distribution, component, architecture)
-                    DO UPDATE SET last_seen = unixepoch(CURRENT_TIMESTAMP);
-                ",
-                    row.mirror_id,
-                    row.fields.distribution,
-                    row.fields.component,
-                    row.fields.architecture,
-                )
-                .execute(&mut *tx)
-                .await?;
-            } else {
-                query!(
-                    r"
-                    UPDATE origins
-                    SET last_seen = unixepoch(CURRENT_TIMESTAMP)
-                    WHERE mirror_id = ?
-                      AND distribution = ?
-                      AND component = ?
-                      AND architecture = ?;
-                ",
-                    row.mirror_id,
-                    row.fields.distribution,
-                    row.fields.component,
-                    row.fields.architecture,
-                )
-                .execute(&mut *tx)
-                .await?;
+        for (group, prefix, suffix) in [
+            (
+                verified,
+                "INSERT INTO origins (mirror_id, distribution, component, architecture) ",
+                " ON CONFLICT (mirror_id, distribution, component, architecture)
+                  DO UPDATE SET last_seen = unixepoch(CURRENT_TIMESTAMP)",
+            ),
+            (
+                hits,
+                "UPDATE origins SET last_seen = unixepoch(CURRENT_TIMESTAMP)
+                 WHERE (mirror_id, distribution, component, architecture) IN (",
+                ")",
+            ),
+        ] {
+            for chunk in group.chunks(CHUNK_SIZE) {
+                let mut qb = sqlx::QueryBuilder::<Sqlite>::new(prefix);
+                qb.push_values(chunk, |mut b, row| {
+                    b.push_bind(row.mirror_id)
+                        .push_bind(&row.fields.distribution)
+                        .push_bind(&row.fields.component)
+                        .push_bind(&row.fields.architecture);
+                });
+                qb.push(suffix);
+                qb.build().persistent(false).execute(&mut *tx).await?;
             }
         }
         tx.commit().await
@@ -1699,6 +1685,43 @@ mod retention_tests {
             },
             create: true,
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_origin_batch_refreshes_conflicts_and_skips_unverified_scopes() {
+        let (_dir, db) = Database::temp().await;
+        let mirror = insert_mirror(&db, "debian").await;
+        let mut existing: Vec<_> = (0..500)
+            .map(|i| origin(mirror, &format!("suite-{i}")))
+            .collect();
+        db.batch_upsert_origins(&existing).await.unwrap();
+        query("UPDATE origins SET first_seen = 1, last_seen = 1")
+            .execute(&db.conn)
+            .await
+            .unwrap();
+        for (i, row) in existing.iter_mut().enumerate() {
+            row.create = i.is_multiple_of(2);
+        }
+        existing.push(origin(mirror, "new"));
+        existing.push(OriginRow {
+            create: false,
+            ..origin(mirror, "absent")
+        });
+        db.batch_upsert_origins(&existing).await.unwrap();
+
+        let refreshed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM origins WHERE first_seen = 1 AND last_seen > 1",
+        )
+        .fetch_one(&db.conn)
+        .await
+        .unwrap();
+        assert_eq!(refreshed, 500);
+        let created: Vec<String> =
+            sqlx::query_scalar("SELECT distribution FROM origins WHERE first_seen > 1")
+                .fetch_all(&db.conn)
+                .await
+                .unwrap();
+        assert_eq!(created, ["new"]);
     }
 
     #[test]
