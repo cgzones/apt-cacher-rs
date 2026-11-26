@@ -275,13 +275,16 @@ async fn prepare_partial_resume_at(
     mirror: &deb_mirror::Mirror,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, PartialOpenFailure> {
-    let Some(claim) = PartialClaim::acquire(path.clone()) else {
-        metrics::PARTIAL_CLAIM_CONTENDED.increment();
-        warn_once_or_info!(
-            "{} download {path} for {debname} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
-            speaker.lead("partial")
-        );
-        return Ok(PartialDownload::Scratch);
+    let claim = match PartialClaim::acquire(path) {
+        Ok(claim) => claim,
+        Err(path) => {
+            metrics::PARTIAL_CLAIM_CONTENDED.increment();
+            warn_once_or_info!(
+                "{} download {path} for {debname} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
+                speaker.lead("partial")
+            );
+            return Ok(PartialDownload::Scratch);
+        }
     };
     match open_partial_file(claim, quota).await {
         Ok((file, size, guard)) if size > 0 => {
@@ -771,6 +774,7 @@ mod tests {
 
     use super::*;
     use crate::cache_quota::QUOTA_BLOCK_SIZE;
+    use crate::partial_claim::is_claimed;
     use crate::{test_support::structured_mirror, xattr_helpers::tests::plant_raw};
 
     /// `TempPath::drop` unlinks on the blocking pool; wait for it to land.
@@ -840,18 +844,11 @@ mod tests {
             .expect("no partial is a fresh download");
         let reserved = resume.reserved_partial().expect("a kept partial");
         let guard = expect_fresh(resume, "no partial on disk");
-        assert!(
-            PartialClaim::acquire(path.clone().into()).is_none(),
-            "claimed"
-        );
-
+        assert!(is_claimed(&path), "claimed");
         drop(guard);
-        assert!(
-            PartialClaim::acquire(path.clone().into()).is_none(),
-            "the reservation still measures the path"
-        );
+        assert!(is_claimed(&path), "the reservation still measures the path");
         drop(reserved);
-        assert!(PartialClaim::acquire(path.into()).is_some(), "released");
+        assert!(!is_claimed(&path), "released");
     }
 
     #[tokio::test]
@@ -1006,10 +1003,7 @@ mod tests {
         let returned = guard.remove_blocking();
         assert_eq!(returned.as_ref(), path);
         assert!(!path.exists(), "remove unlinks regardless of OnDrop");
-        assert!(
-            PartialClaim::acquire(path.into()).is_some(),
-            "the removed guard's claim is released"
-        );
+        assert!(!is_claimed(&path), "the removed guard's claim is released");
     }
 
     // The xattr read runs through `block_in_place`, which needs the

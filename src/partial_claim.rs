@@ -53,14 +53,13 @@ struct Claimed {
 }
 
 impl PartialClaim {
-    /// `None` when another download still owns `path`. Blocks for at most
+    /// Returns the path on contention. Blocks for at most
     /// one of cleanup's unlinks ([`reap_unclaimed`]).
-    #[must_use]
-    pub(crate) fn acquire(path: CachePath) -> Option<Self> {
+    pub(crate) fn acquire(path: CachePath) -> Result<Self, CachePath> {
         if !CLAIMED.lock().insert(path.clone()) {
-            return None;
+            return Err(path);
         }
-        Some(Self(Arc::new(Claimed { path })))
+        Ok(Self(Arc::new(Claimed { path })))
     }
 
     #[must_use]
@@ -207,15 +206,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b.partial");
         let claim = PartialClaim::acquire(path.clone().into()).expect("unclaimed");
-        assert!(
-            PartialClaim::acquire(path.clone().into()).is_none(),
-            "a second claim is refused, not a panic"
-        );
+        let contended = PartialClaim::acquire(path.as_path().into()).expect_err("already claimed");
+        assert_eq!(contended.as_ref(), path);
         drop(claim);
-        assert!(
-            PartialClaim::acquire(path.into()).is_some(),
-            "released on drop"
-        );
+        assert!(PartialClaim::acquire(contended).is_ok(), "released on drop");
     }
 
     #[test]
