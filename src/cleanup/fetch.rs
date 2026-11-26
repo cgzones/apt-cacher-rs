@@ -25,6 +25,7 @@ use crate::{
     deb_mirror::Mirror,
     error::UpstreamFetchError,
     limits::{PackagesCompression, PackagesInput},
+    log_value::Quoted,
     precise_instant::PreciseInstant,
 };
 
@@ -117,7 +118,7 @@ pub(crate) enum IndexAnswer<B> {
 pub(super) struct FetchedPackages {
     pub(super) compression: PackagesCompression,
     /// Identifies the origin's index in the reduce's log lines.
-    pub(super) name: String,
+    pub(super) name: Quoted<String>,
     /// The whole index: hyper's memfd, rewound to offset 0, or the bridge's
     /// bytes.
     pub(super) input: PackagesInput,
@@ -145,7 +146,7 @@ pub(super) async fn fetch_packages(
             resource_kind: debname.resource_kind(),
             origin_fields: None,
         };
-        let name = debname.index_name(compression);
+        let name = Quoted(debname.index_name(compression));
         fetch_format(conn_details, uri, compression, name, appstate, buffer_size)
     })
     .await
@@ -213,7 +214,7 @@ mod via_hyper {
     use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _, BufWriter};
     use tracing::{debug, error};
 
-    use super::{FetchFailure, FetchedPackages, IndexAnswer};
+    use super::{FetchFailure, FetchedPackages, IndexAnswer, Quoted};
     use crate::{
         AppState,
         cache_layout::ConnectionDetails,
@@ -235,7 +236,7 @@ mod via_hyper {
         conn_details: ConnectionDetails,
         uri: Uri,
         compression: PackagesCompression,
-        name: String,
+        name: Quoted<String>,
         appstate: &AppState,
         buffer_size: usize,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {
@@ -275,14 +276,19 @@ mod via_hyper {
             .and_then(|s| s.parse::<u64>().ok());
 
         // `packages_body_to_memfd` already logged the cause.
-        let Ok((file, len)) =
-            packages_body_to_memfd(&name, compression, response.body_mut(), buffer_size).await
+        let Ok((file, len)) = packages_body_to_memfd(
+            Quoted(name.as_str()),
+            compression,
+            response.body_mut(),
+            buffer_size,
+        )
+        .await
         else {
             return Err(BODY_FAILURE);
         };
         if body_is_incomplete(announced, len) {
             debug!(
-                "Packages index `{name}` truncated (announced {}, buffered {len}); treating as fetch failure",
+                "Packages index {name} truncated (announced {}, buffered {len}); treating as fetch failure",
                 announced.unwrap_or(0)
             );
             return Err(BODY_FAILURE);
@@ -369,14 +375,14 @@ mod via_hyper {
     }
 
     async fn packages_body_to_memfd(
-        memfdname: &str,
+        memfdname: Quoted<&str>,
         compression: PackagesCompression,
         body: &mut ProxyCacheBody,
         buffer_size: usize,
     ) -> Result<(tokio::fs::File, u64), PackagesBufferError> {
-        let file = memfd_file(memfdname).map_err(|err| {
+        let file = memfd_file(&memfdname).map_err(|err| {
             error!(
-                "Failed to create in-memory file `{memfdname}` for the Packages index; skipping this mirror's reconcile this cycle:  {}",
+                "Failed to create in-memory file {memfdname} for the Packages index; skipping this mirror's reconcile this cycle:  {}",
                 ErrorReport(&err)
             );
             PackagesBufferError::Memfd(err)
@@ -385,7 +391,7 @@ mod via_hyper {
             .await
             .inspect_err(|err| {
                 error!(
-                    "Failed to write the Packages response to in-memory file `{memfdname}`; skipping this mirror's reconcile this cycle:  {}",
+                    "Failed to write the Packages response to in-memory file {memfdname}; skipping this mirror's reconcile this cycle:  {}",
                     ErrorReport(err)
                 );
             })
@@ -417,7 +423,7 @@ mod via_hyper {
             let mut body = full_body(bytes::Bytes::from_static(payload));
 
             let (mut file, written) = packages_body_to_memfd(
-                "apt_cacher_rs_test_count",
+                Quoted("apt_cacher_rs_test_count"),
                 PackagesCompression::Raw,
                 &mut body,
                 BUFFER_SIZE,
@@ -469,7 +475,7 @@ mod via_hyper {
 mod via_bridge {
     use http::Uri;
 
-    use super::{FetchFailure, FetchedPackages, IndexAnswer};
+    use super::{FetchFailure, FetchedPackages, IndexAnswer, Quoted};
     use crate::{
         AppState,
         cache_layout::ConnectionDetails,
@@ -481,7 +487,7 @@ mod via_bridge {
         conn_details: ConnectionDetails,
         uri: Uri,
         compression: PackagesCompression,
-        name: String,
+        name: Quoted<String>,
         _appstate: &AppState,
         _buffer_size: usize,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {

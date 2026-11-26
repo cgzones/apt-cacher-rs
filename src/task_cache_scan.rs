@@ -21,7 +21,7 @@ use hashbrown::HashMap;
 use tracing::{debug, error, trace};
 
 use crate::{
-    cache_paths::{CachePaths, SUBDIR_SCRATCH},
+    cache_paths::{CachePath, CachePaths, SUBDIR_SCRATCH},
     cache_quota::accounted_size,
     cache_tree::{DirRole, Level, classify_dir, is_unexpected_file},
     cache_walk::{
@@ -34,7 +34,9 @@ use crate::{
         nested_paths_per_row,
     },
     error::ErrorReport,
-    global_config, healthcheck, metrics,
+    global_config, healthcheck,
+    log_value::LogPathExt as _,
+    metrics,
     partial_claim::is_claimed,
     partial_file::PARTIAL_SUFFIX,
     sqlite_error::SqlxErrorReport,
@@ -160,7 +162,7 @@ pub(crate) async fn task_cache_scan(database: &Database) -> Result<ScanTotals, C
     let paths = CachePaths::new(&config.cache_directory);
     let cache_path = paths.root();
 
-    trace!("Scanning directory `{}`...", cache_path.display());
+    trace!("Scanning directory {}...", cache_path.log_path());
 
     // Keyed by the alias-resolved host directory name.
     let nested = nested_paths_per_row(&mirrors);
@@ -258,11 +260,11 @@ pub(crate) async fn task_cache_scan(database: &Database) -> Result<ScanTotals, C
 #[must_use]
 async fn scan_mirror_dir(
     cache_root: &Path,
-    mirror_path: &Path,
+    mirror_path: &CachePath,
     mirror: &MirrorEntry,
     nested: &[String],
 ) -> ScanTotals {
-    trace!("Scanning mirror directory `{}`...", mirror_path.display());
+    trace!("Scanning mirror directory {mirror_path}...");
 
     let (outcome, totals) = scan_tree(
         cache_root,
@@ -281,24 +283,18 @@ async fn scan_mirror_dir(
         // `<host>/<mirror_path>/`. For `Structured` rows the absence is
         // potentially a real inconsistency.
         if mirror.kind() == MirrorKind::Flat {
-            debug!(
-                "Mirror directory `{}` not found (flat-kind mirror, expected)",
-                mirror_path.display()
-            );
+            debug!("Mirror directory {mirror_path} not found (flat-kind mirror, expected)");
         } else {
             warn_once_or_info!(
-                "Structured mirror directory `{}` not found; counting this mirror as empty in the cache size",
-                mirror_path.display()
+                "Structured mirror directory {mirror_path} not found; counting this mirror as empty in the cache size"
             );
         }
         return ScanTotals::default();
     }
 
     trace!(
-        "Size of mirror directory `{}`: {} in {} files",
-        mirror_path.display(),
-        totals.bytes,
-        totals.files
+        "Size of mirror directory {mirror_path}: {} in {} files",
+        totals.bytes, totals.files
     );
 
     totals
@@ -370,12 +366,12 @@ fn classify_mirror_subdir(entry: &Entry<'_, Level>, mirror_path: &str, nested: &
     let expected = mirror_relative_path(mirror_path, name_str);
     match nested_mirror_relation(&expected, nested) {
         NestedMirrorRelation::Boundary => trace!(
-            "Skipping `{}` - it is a sub-mirror of `{mirror_path}`",
-            entry.path().display()
+            "Skipping {} - it is a sub-mirror of `{mirror_path}`",
+            entry.path()
         ),
         NestedMirrorRelation::Container => trace!(
-            "Skipping `{}` - intermediate dir for a nested sub-mirror under `{mirror_path}`",
-            entry.path().display()
+            "Skipping {} - intermediate dir for a nested sub-mirror under `{mirror_path}`",
+            entry.path()
         ),
         NestedMirrorRelation::Unrelated => {
             entry.report_unexpected("not counting it or its contents towards the cache size");
@@ -460,7 +456,7 @@ mod tests {
         std::fs::write(mirror.join("tmp/left_1.0_amd64.deb.partial"), b"12345").expect("partial");
         std::fs::write(mirror.join("tmp/stray.txt"), b"1").expect("foreign");
         std::fs::write(mirror.join("pool_1.0_amd64.deb.partial"), b"1").expect("misplaced");
-        let claim = PartialClaim::acquire(held).expect("unclaimed");
+        let claim = PartialClaim::acquire(held.into()).expect("unclaimed");
 
         let (_outcome, totals) = scan_debian(dir.path(), &[]).await;
         assert_eq!(totals.files, 4);

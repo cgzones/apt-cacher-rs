@@ -25,7 +25,10 @@ use nix::libc;
 use tracing::warn;
 use xattr::FileExt;
 
-use crate::{error::ErrorReport, log_once::warn_once_or_info_gated, warn_once_or_debug};
+use crate::{
+    error::ErrorReport, log_once::warn_once_or_info_gated, log_value::LogPathExt as _,
+    warn_once_or_debug,
+};
 
 /// Wrapper to implement [`xattr::FileExt`] for [`tokio::fs::File`]. Issues
 /// the syscall directly; see the module doc's blocking section.
@@ -109,8 +112,8 @@ fn remove<V: XattrValue>(file: &impl FileExt, display_path: &Path, why: Removal)
             Removal::Stale => "stale",
         };
         warn!(
-            "Failed to remove {what} xattr from `{}` for key `{}`; the {what} value stays on the file:  {}",
-            display_path.display(),
+            "Failed to remove {what} xattr from {} for key `{}`; the {what} value stays on the file:  {}",
+            display_path.log_path(),
             V::KEY,
             ErrorReport(&err)
         );
@@ -153,8 +156,8 @@ pub(crate) fn try_read<V: XattrValue>(
             // the persistent failure class (LSM denial, EIO) on a
             // per-request path: warn once, then degrade.
             warn_once_or_debug!(
-                "Failed to read xattr from `{}` for key `{}`; treating the value as absent for this read:  {}",
-                display_path.display(),
+                "Failed to read xattr from {} for key `{}`; treating the value as absent for this read:  {}",
+                display_path.log_path(),
                 V::KEY,
                 ErrorReport(&err)
             );
@@ -169,9 +172,9 @@ pub(crate) fn try_read<V: XattrValue>(
         warn_once_or_info_gated(
             V::discard_gate(),
             format_args!(
-                "Discarding malformed {} from `{}`: `{}`",
+                "Discarding malformed {} from {}: `{}`",
                 V::LABEL,
-                display_path.display(),
+                display_path.log_path(),
                 String::from_utf8_lossy(&raw).escape_debug()
             ),
         );
@@ -197,8 +200,8 @@ pub(crate) fn write<V: XattrValue>(file: &impl FileExt, display_path: &Path, val
         && err.kind() != io::ErrorKind::Unsupported
     {
         warn_once_or_debug!(
-            "Failed to write xattr to `{}` for key `{}`; {}:  {}",
-            display_path.display(),
+            "Failed to write xattr to {} for key `{}`; {}:  {}",
+            display_path.log_path(),
             V::KEY,
             V::WRITE_FAILURE_CONSEQUENCE,
             ErrorReport(&err)

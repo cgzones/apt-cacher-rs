@@ -24,6 +24,7 @@ use crate::{
     deb_mirror::is_deb_package,
     error::ErrorReport,
     humanfmt::HumanFmt,
+    log_value::LogPathExt as _,
     metrics,
     mirror_health::MirrorHealth,
     mirror_indexes::{self, MirrorIndexes},
@@ -217,8 +218,8 @@ where
         Ok(stats) => stats,
         Err(err) => {
             error!(
-                "Failed to walk mirror directory `{}` for the dashboard; reporting it as empty:  {}",
-                key.display(),
+                "Failed to walk mirror directory {} for the dashboard; reporting it as empty:  {}",
+                key.log_path(),
                 ErrorReport(&err)
             );
             DirStats::default()

@@ -1,17 +1,18 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::num::NonZero;
-use std::path::Path;
 
 use hashbrown::HashMap;
 use tracing::{debug, error, warn};
 
 use crate::{
     cache_layout::CacheLayout,
+    cache_paths::CachePath,
     deb_mirror::Mirror,
     error::ErrorReport,
     index_parser::{Stanza, StanzaStream, hex_encode, structured_lookup_key},
     limits::{PackagesCompression, check_packages_file_size, decompressed_limit, packages_reader},
+    log_value::Quoted,
     metrics,
     mirror_health::{self, MirrorFault},
 };
@@ -48,7 +49,7 @@ impl KeyMapper<'_> {
 
 pub(super) struct ReduceContext<'a> {
     /// Tree root the candidate keys are relative to.
-    pub(super) root: &'a Path,
+    pub(super) root: &'a CachePath,
     pub(super) mirror: &'a Mirror,
     pub(super) layout: CacheLayout,
     /// The unit's running tally; checksum-mismatch evictions are accounted
@@ -91,8 +92,7 @@ async fn process_stanza(
         Verdict::Match => {}
         Verdict::NonRegular => {
             warn!(
-                "Cache file `{}` changed to non-regular between cleanup-collect and verify (concurrent swap); retaining without verification",
-                path.display(),
+                "Cache file {path} changed to non-regular between cleanup-collect and verify (concurrent swap); retaining without verification"
             );
         }
         Verdict::Mismatch {
@@ -100,8 +100,7 @@ async fn process_stanza(
             size: pre_size,
         } => {
             warn!(
-                "Cache file `{}` failed {} verification (expected {}, computed {}); removing it",
-                path.display(),
+                "Cache file {path} failed {} verification (expected {}, computed {}); removing it",
                 expected.algo().as_str(),
                 hex_encode(&expected),
                 hex_encode(&computed),
@@ -110,8 +109,7 @@ async fn process_stanza(
                 ctx.tally.io_failures += 1;
                 metrics::CACHE_IO_FAILURE.increment();
                 error!(
-                    "Failed to remove checksum-mismatched cache file `{}`; retaining it:  {}",
-                    path.display(),
+                    "Failed to remove checksum-mismatched cache file {path}; retaining it:  {}",
                     ErrorReport(&err)
                 );
             } else {
@@ -122,23 +120,18 @@ async fn process_stanza(
             }
         }
         Verdict::Vanished => {
-            debug!(
-                "Cache entry `{}` vanished before it could be verified; skipping it",
-                path.display(),
-            );
+            debug!("Cache entry {path} vanished before it could be verified; skipping it");
         }
         Verdict::Raced => {
             warn!(
-                "Cache file `{}` changed during {} verification; retaining (concurrent re-cache)",
-                path.display(),
+                "Cache file {path} changed during {} verification; retaining (concurrent re-cache)",
                 expected.algo().as_str(),
             );
         }
         Verdict::IoError(err) => {
             ctx.tally.io_failures += 1;
             error!(
-                "Failed to verify cache file `{}` against its {} digest; retaining it:  {}",
-                path.display(),
+                "Failed to verify cache file {path} against its {} digest; retaining it:  {}",
                 expected.algo().as_str(),
                 ErrorReport(&err),
             );
@@ -153,20 +146,20 @@ async fn process_stanza(
 pub(super) enum ReduceError {
     /// A gzip/xz index of zero bytes is malformed (both formats need at least
     /// a header), never "no stanzas" - only a raw index may be empty.
-    #[error("compressed Packages index `{filename}` is zero bytes")]
-    ZeroSizeCompressed { filename: String },
+    #[error("compressed Packages index {filename} is zero bytes")]
+    ZeroSizeCompressed { filename: Quoted<String> },
     /// Larger than `limits::packages_file_cap` allows; refused undecoded.
-    #[error("Packages index `{filename}` is too large to decode")]
+    #[error("Packages index {filename} is too large to decode")]
     TooLarge {
-        filename: String,
+        filename: Quoted<String>,
         #[source]
         source: io::Error,
     },
     /// Decode/read failure, including the decompressed-size and line caps
     /// and a decompression bomb.
-    #[error("failed to read Packages index `{filename}` (may exceed the size or line limit)")]
+    #[error("failed to read Packages index {filename} (may exceed the size or line limit)")]
     Read {
-        filename: String,
+        filename: Quoted<String>,
         #[source]
         source: io::Error,
     },
@@ -222,7 +215,7 @@ pub(super) async fn reduce_file_list(
     // `filename` is the synthetic index name, so name the mirror as well.
     let mut stanzas = StanzaStream::new(
         reader,
-        Stanza::new().with_source(format!("mirror {} index `{filename}`", ctx.mirror)),
+        Stanza::new().with_source(format!("mirror {} index {filename}", ctx.mirror)),
     );
     loop {
         match stanzas.next().await {
@@ -242,6 +235,7 @@ pub(super) async fn reduce_file_list(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     const BUFFER_SIZE: usize = 32 * 1024;
 
     use super::*;
@@ -261,7 +255,7 @@ mod tests {
         let len = file.metadata().await.expect("stat fixture").len();
         FetchedPackages {
             compression,
-            name: name.to_owned(),
+            name: Quoted(name.to_owned()),
             input: PackagesInput::File(file),
             len,
         }
@@ -306,7 +300,7 @@ mod tests {
 
         {
             let mut ctx = ReduceContext {
-                root: Path::new("/tmp/cache"),
+                root: &CachePath::from("/tmp/cache"),
                 mirror: &mirror,
                 layout: CacheLayout::Flat,
                 tally: &mut tally,
@@ -323,7 +317,7 @@ mod tests {
         // With no SHA advertised, the stanza retains the file unverified.
         {
             let mut ctx = ReduceContext {
-                root: Path::new("/tmp/cache"),
+                root: &CachePath::from("/tmp/cache"),
                 mirror: &mirror,
                 layout: CacheLayout::Flat,
                 tally: &mut tally,
@@ -455,7 +449,7 @@ mod tests {
             }
             Via::Bytes => FetchedPackages {
                 compression,
-                name: "packages".to_owned(),
+                name: Quoted("packages".to_owned()),
                 len: bytes.len() as u64,
                 input: PackagesInput::Bytes(bytes),
             },
@@ -473,7 +467,7 @@ mod tests {
         let mut file_list = cands(keys);
         let mut tally = UnitStats::default();
         let mut ctx = ReduceContext {
-            root,
+            root: &CachePath::from(root),
             mirror: &mirror,
             layout: CacheLayout::StructuredPool,
             tally: &mut tally,
@@ -607,7 +601,7 @@ mod tests {
                 assert!(
                     matches!(
                         &result,
-                        Err(ReduceError::ZeroSizeCompressed { filename }) if filename == "packages"
+                        Err(ReduceError::ZeroSizeCompressed { filename }) if filename.as_str() == "packages"
                     ),
                     "{compression:?} via {via:?}: {result:?}"
                 );
@@ -635,7 +629,7 @@ mod tests {
             assert!(
                 matches!(
                     &result,
-                    Err(ReduceError::Read { filename, .. }) if filename == "packages"
+                    Err(ReduceError::Read { filename, .. }) if filename.as_str() == "packages"
                 ),
                 "via {via:?}: {result:?}"
             );
@@ -656,7 +650,7 @@ mod tests {
             assert!(
                 matches!(
                     &result,
-                    Err(ReduceError::TooLarge { filename, .. }) if filename == "packages"
+                    Err(ReduceError::TooLarge { filename, .. }) if filename.as_str() == "packages"
                 ),
                 "via {via:?}: {result:?}"
             );

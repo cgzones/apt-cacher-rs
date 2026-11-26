@@ -54,18 +54,13 @@
 //!
 //! The path joins themselves live in [`crate::cache_paths`].
 
-use std::{
-    borrow::Cow,
-    path::{Path, PathBuf},
-    str::Utf8Error,
-    sync::Arc,
-};
+use std::{borrow::Cow, path::Path, str::Utf8Error, sync::Arc};
 
 use hashbrown::Equivalent;
 use tracing::trace;
 
 use crate::{
-    cache_paths::{CachePaths, MirrorSite},
+    cache_paths::{CachePath, CachePaths, MirrorSite},
     client_info::ClientInfo,
     config::ClientHost,
     database_task::{DatabaseCommand, send_db_command_nonblocking},
@@ -597,7 +592,7 @@ impl ConnectionDetails {
     }
 
     #[must_use]
-    pub(crate) fn cache_file_path(&self) -> PathBuf {
+    pub(crate) fn cache_file_path(&self) -> CachePath {
         CachePaths::global().entry_file(self.layout(), self.site(), Path::new(&self.debname))
     }
 }

@@ -21,12 +21,14 @@ use http::StatusCode;
 #[cfg(feature = "sendfile")]
 use crate::humanfmt::HumanFmt;
 use crate::{
+    cache_paths::CachePath,
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
     deb_mirror::Mirror,
     error::{ErrorReport, is_io_timed_out_in_chain, is_peer_disconnect},
     fs_open::count_cache_failure,
     log_once::{KeyedGate, Logged, Reported},
+    log_value::Quoted,
     metrics::{self, Signal},
     mirror_health::{self, MirrorFault},
     rate_checker::InsufficientRate,
@@ -213,7 +215,7 @@ struct UpstreamFailure {
 #[derive(Clone, Debug)]
 pub(crate) struct UpstreamError {
     failure: Arc<UpstreamFailure>,
-    target: Option<Arc<str>>,
+    target: Option<Quoted<Arc<str>>>,
 }
 
 impl fmt::Display for UpstreamError {
@@ -234,7 +236,7 @@ impl fmt::Display for UpstreamError {
             | UpstreamKind::BodyRate => failure.fmt(f)?,
         }
         if let Some(target) = target {
-            write!(f, " for `{target}`")?;
+            write!(f, " for {target}")?;
         }
         Ok(())
     }
@@ -261,7 +263,7 @@ impl UpstreamError {
     }
 
     pub(crate) fn with_target(mut self, target: impl Into<Arc<str>>) -> Self {
-        self.target = Some(target.into());
+        self.target = Some(Quoted(target.into()));
         self
     }
 
@@ -463,9 +465,9 @@ impl CacheError {
     /// (`fs_open::count_cache_failure`).
     pub(crate) fn counted_io(operation: &'static str, path: &Path, error: io::Error) -> Self {
         #[derive(Debug, thiserror::Error)]
-        #[error("`{}`", path.display())]
+        #[error("{path}")]
         struct CacheIoError {
-            path: std::path::PathBuf,
+            path: CachePath,
             source: io::Error,
         }
 
@@ -475,7 +477,7 @@ impl CacheError {
             io::Error::new(
                 error.kind(),
                 CacheIoError {
-                    path: path.to_owned(),
+                    path: path.into(),
                     source: error,
                 },
             ),

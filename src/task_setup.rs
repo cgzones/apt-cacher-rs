@@ -6,13 +6,17 @@
 
 use std::fs::TryLockError;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use tracing::{debug, error, info, warn};
 use xattr::FileExt as _;
 
 use crate::{
-    cache_paths::CachePaths, error::ErrorReport, fs_open::nofollow_options, global_config,
+    cache_paths::{CachePath, CachePaths},
+    error::ErrorReport,
+    fs_open::nofollow_options,
+    global_config,
+    log_value::LogPathExt as _,
     xattr_helpers::disable_xattr_support,
 };
 
@@ -20,28 +24,25 @@ use crate::{
 /// [`std::error::Error::source`], so log it via [`crate::error::ErrorReport`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SetupError {
-    #[error("Failed to {action} `{}`", path.display())]
+    #[error("Failed to {action} {path}")]
     Io {
         action: &'static str,
-        path: PathBuf,
+        path: CachePath,
         source: std::io::Error,
     },
-    #[error("Cache directory `{}` is not a directory", .0.display())]
-    NotADirectory(PathBuf),
+    #[error("Cache directory {0} is not a directory")]
+    NotADirectory(CachePath),
     #[error("No file modification timestamp (mtime) support")]
     NoMtimeSupport(#[source] std::io::Error),
-    #[error(
-        "Cache directory `{}` is already in use by another apt-cacher-rs instance{holder}",
-        path.display()
-    )]
-    LockInUse { path: PathBuf, holder: String },
+    #[error("Cache directory {path} is already in use by another apt-cacher-rs instance{holder}")]
+    LockInUse { path: CachePath, holder: String },
 }
 
 impl SetupError {
     fn io(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> Self {
         move |source| Self::Io {
             action,
-            path: path.to_path_buf(),
+            path: path.into(),
             source,
         }
     }
@@ -79,8 +80,8 @@ fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
                 .and_then(|()| writeln!(&file, "{}", std::process::id()));
             if let Err(err) = stamp {
                 debug!(
-                    "Failed to stamp the PID into lock file `{}`; continuing without it:  {}",
-                    lock_path.display(),
+                    "Failed to stamp the PID into lock file {}; continuing without it:  {}",
+                    lock_path.log_path(),
                     ErrorReport(&err)
                 );
             }
@@ -96,7 +97,7 @@ fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
                 .and_then(|content| content.trim().parse::<u32>().ok())
                 .map_or_else(String::new, |pid| format!(" (process {pid})"));
             Err(SetupError::LockInUse {
-                path: cache_path.to_path_buf(),
+                path: cache_path.into(),
                 holder,
             })
         }
@@ -116,15 +117,15 @@ fn remove_dir_contents(path: &Path) -> Result<usize, SetupError> {
             .file_type();
 
         if file_type.is_dir() {
-            debug!("Removing directory `{}`", entry_path.display());
+            debug!("Removing directory {}", entry_path.log_path());
             std::fs::remove_dir_all(&entry_path)
                 .map_err(SetupError::io("remove directory", &entry_path))?;
         } else if file_type.is_symlink() {
-            debug!("Removing symlink `{}`", entry_path.display());
+            debug!("Removing symlink {}", entry_path.log_path());
             std::fs::remove_file(&entry_path)
                 .map_err(SetupError::io("remove symlink", &entry_path))?;
         } else {
-            debug!("Removing file `{}`", entry_path.display());
+            debug!("Removing file {}", entry_path.log_path());
             std::fs::remove_file(&entry_path)
                 .map_err(SetupError::io("remove file", &entry_path))?;
         }
@@ -143,7 +144,7 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     let mdata =
         std::fs::metadata(cache_path).map_err(SetupError::io("inspect directory", cache_path))?;
     if !mdata.file_type().is_dir() {
-        return Err(SetupError::NotADirectory(cache_path.to_path_buf()));
+        return Err(SetupError::NotADirectory(cache_path.into()));
     }
 
     // Locked before anything below mutates the cache (the xattr probe write,
@@ -152,8 +153,8 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     mdata.modified().map_err(SetupError::NoMtimeSupport)?;
     if let Err(err) = mdata.created() {
         warn!(
-            "No file creation timestamp (btime) support on `{}`; volatile index files cannot have their freshness window refreshed and are revalidated upstream more often:  {}",
-            cache_path.display(),
+            "No file creation timestamp (btime) support on {}; volatile index files cannot have their freshness window refreshed and are revalidated upstream more often:  {}",
+            cache_path.log_path(),
             ErrorReport(&err)
         );
     }
@@ -186,8 +187,8 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
         drop(xattr_probe_file);
         if let Err(err) = std::fs::remove_file(&xattr_probe_path) {
             error!(
-                "Failed to remove extended attribute probe file `{}`; leaving it in the cache directory:  {}",
-                xattr_probe_path.display(),
+                "Failed to remove extended attribute probe file {}; leaving it in the cache directory:  {}",
+                xattr_probe_path.log_path(),
                 ErrorReport(&err)
             );
         }
@@ -197,15 +198,15 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
             }
             Ok(val) => {
                 warn!(
-                    "Failed to verify extended attribute support on `{}` (got {val:?}, expected `probe`); disabling ETag/Last-Modified revalidation and cleanup checksum memoization",
-                    xattr_probe_path.display()
+                    "Failed to verify extended attribute support on {} (got {val:?}, expected `probe`); disabling ETag/Last-Modified revalidation and cleanup checksum memoization",
+                    xattr_probe_path.log_path()
                 );
                 disable_xattr_support();
             }
             Err(err) => {
                 warn!(
-                    "No extended file attribute support on `{}`; disabling ETag/Last-Modified revalidation and cleanup checksum memoization (mount the cache filesystem with user_xattr support):  {}",
-                    cache_path.display(),
+                    "No extended file attribute support on {}; disabling ETag/Last-Modified revalidation and cleanup checksum memoization (mount the cache filesystem with user_xattr support):  {}",
+                    cache_path.log_path(),
                     ErrorReport(&err)
                 );
                 disable_xattr_support();
@@ -221,10 +222,7 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     // Leftovers are partial downloads of a previous run that never committed.
     let purged = remove_dir_contents(&cache_tmp_path)?;
     if purged > 0 {
-        info!(
-            "Purged {purged} leftover entries from `{}`",
-            cache_tmp_path.display()
-        );
+        info!("Purged {purged} leftover entries from {cache_tmp_path}");
     }
 
     // Read after `main` exported its default, so this is the directory
@@ -256,29 +254,26 @@ fn remove_legacy_scratch_dir(cache_path: &Path, sqlite_tmpdir: Option<&Path>) {
     let path = cache_path.join(LEGACY_SCRATCH_DIR);
     if sqlite_tmpdir.is_some_and(|tmpdir| same_dir(tmpdir, &path)) {
         info!(
-            "Keeping former scratch directory `{}`: SQLITE_TMPDIR points at it",
-            path.display()
+            "Keeping former scratch directory {}: SQLITE_TMPDIR points at it",
+            path.log_path()
         );
         return;
     }
     // `rmdir(2)` never follows a symlink, it fails with `ENOTDIR` instead.
     match std::fs::remove_dir(&path) {
-        Ok(()) => info!(
-            "Removed empty former scratch directory `{}`",
-            path.display()
-        ),
+        Ok(()) => info!("Removed empty former scratch directory {}", path.log_path()),
         Err(err)
             if matches!(
                 err.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
             ) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotADirectory => warn!(
-            "Former scratch directory `{}` is not a directory; leaving it in place for manual inspection",
-            path.display()
+            "Former scratch directory {} is not a directory; leaving it in place for manual inspection",
+            path.log_path()
         ),
         Err(err) => warn!(
-            "Failed to remove former scratch directory `{}`; leaving it in place:  {}",
-            path.display(),
+            "Failed to remove former scratch directory {}; leaving it in place:  {}",
+            path.log_path(),
             ErrorReport(&err)
         ),
     }

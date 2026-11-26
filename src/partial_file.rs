@@ -14,17 +14,13 @@
 //! so cleanup's `tmp/` reap leaves the file alone for as long as the download
 //! may still use it.
 
-use std::{
-    fmt,
-    ops::Deref,
-    path::{Path, PathBuf},
-};
+use std::{fmt, ops::Deref, path::Path};
 
 use tracing::{debug, error, info, warn};
 
 use crate::{
     cache_metadata::{TargetFile, UpstreamMetadata},
-    cache_paths::CachePaths,
+    cache_paths::{CachePath, CachePaths},
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
     deb_mirror,
     error::ErrorReport,
@@ -273,7 +269,7 @@ impl ResumeLog {
 
 /// [`prepare_partial_resume`] free of the global lookups, for unit tests.
 async fn prepare_partial_resume_at(
-    path: PathBuf,
+    path: CachePath,
     quota: Option<CacheQuota>,
     debname: &str,
     mirror: &deb_mirror::Mirror,
@@ -282,9 +278,8 @@ async fn prepare_partial_resume_at(
     let Some(claim) = PartialClaim::acquire(path.clone()) else {
         metrics::PARTIAL_CLAIM_CONTENDED.increment();
         warn_once_or_info!(
-            "{} download `{}` for {debname} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
-            speaker.lead("partial"),
-            path.display()
+            "{} download {path} for {debname} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
+            speaker.lead("partial")
         );
         return Ok(PartialDownload::Scratch);
     };
@@ -351,9 +346,8 @@ async fn prepare_partial_resume_at(
         Err(PartialOpenError::HardLinked { nlink, guard }) => {
             metrics::PARTIAL_HARDLINKED.increment();
             warn!(
-                "{} download `{}` for {debname} from mirror {mirror} has {nlink} hard links instead of one, discarding instead of resuming to leave the other links untouched",
-                speaker.lead("partial"),
-                guard.display()
+                "{} download {guard} for {debname} from mirror {mirror} has {nlink} hard links instead of one, discarding instead of resuming to leave the other links untouched",
+                speaker.lead("partial")
             );
             Ok(PartialDownload::Fresh(guard.renew().await))
         }
@@ -400,7 +394,7 @@ enum OnDrop {
 
 /// A guard over a temporary file path.
 pub(crate) struct TempPath {
-    path: Option<PathBuf>,
+    path: Option<CachePath>,
     on_drop: OnDrop,
     /// The quota a kept `.partial` is accounted in: an explicit removal
     /// releases its bytes there. `None` for a scratch file, which is never
@@ -411,13 +405,13 @@ pub(crate) struct TempPath {
 impl TempPath {
     fn keeping(claim: PartialClaim, quota: Option<CacheQuota>) -> Self {
         Self {
-            path: Some(claim.path().to_path_buf()),
+            path: Some(claim.path().clone()),
             on_drop: OnDrop::Keep(claim),
             quota,
         }
     }
 
-    fn scratch(path: PathBuf) -> Self {
+    fn scratch(path: CachePath) -> Self {
         Self {
             path: Some(path),
             on_drop: OnDrop::Remove,
@@ -434,7 +428,7 @@ impl TempPath {
         }
     }
 
-    pub(crate) fn defuse(mut self) -> PathBuf {
+    pub(crate) fn defuse(mut self) -> CachePath {
         std::mem::take(&mut self.path).expect("path has not been taken yet")
     }
 
@@ -448,7 +442,7 @@ impl TempPath {
     ///
     /// Blocking, for a caller already running in a blocking job; the claim
     /// on the path is released only after the unlink.
-    pub(crate) fn remove_blocking(mut self) -> PathBuf {
+    pub(crate) fn remove_blocking(mut self) -> CachePath {
         let path = std::mem::take(&mut self.path).expect("path has not been taken yet");
         remove_and_release(&path, self.quota.as_ref());
         path
@@ -482,7 +476,7 @@ fn unlink_and_release(path: &Path, quota: Option<&CacheQuota>) -> std::io::Resul
     Ok(())
 }
 
-fn remove_and_release(path: &Path, quota: Option<&CacheQuota>) {
+fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) {
     if let Err(err) = unlink_and_release(path, quota) {
         // NotFound is still a WARN here: the path is supposed to exist for the
         // lifetime of the TempPath guard, so a missing file means something
@@ -490,15 +484,13 @@ fn remove_and_release(path: &Path, quota: Option<&CacheQuota>) {
         // claimed partial alone.
         if err.kind() == std::io::ErrorKind::NotFound {
             warn!(
-                "Failed to remove partial file `{}`; continuing without it:  {}",
-                path.display(),
+                "Failed to remove partial file {path}; continuing without it:  {}",
                 ErrorReport(&err)
             );
         } else {
             count_cache_failure(&err);
             error!(
-                "Failed to remove partial file `{}`; it stays on disk:  {}",
-                path.display(),
+                "Failed to remove partial file {path}; it stays on disk:  {}",
                 ErrorReport(&err)
             );
         }
@@ -524,10 +516,7 @@ impl Drop for TempPath {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
             if matches!(self.on_drop, OnDrop::Keep(_)) {
-                debug!(
-                    "Keeping partial download file `{}` for future resumption",
-                    path.display()
-                );
+                debug!("Keeping partial download file {path} for future resumption");
                 return;
             }
             tokio::task::spawn_blocking(move || {
@@ -538,12 +527,11 @@ impl Drop for TempPath {
                         count_cache_failure(&err);
                     }
                     error!(
-                        "Failed to remove temporary file `{}`; it stays on disk:  {}",
-                        path.display(),
+                        "Failed to remove temporary file {path}; it stays on disk:  {}",
                         ErrorReport(&err)
                     );
                 } else {
-                    debug!("Removed temporary file `{}`", path.display());
+                    debug!("Removed temporary file {path}");
                 }
             });
         }
@@ -551,10 +539,16 @@ impl Drop for TempPath {
 }
 
 impl Deref for TempPath {
-    type Target = Path;
+    type Target = CachePath;
 
     fn deref(&self) -> &Self::Target {
-        self.path.as_deref().expect("path has not been taken yet")
+        self.path.as_ref().expect("path has not been taken yet")
+    }
+}
+
+impl fmt::Display for TempPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.deref().fmt(f)
     }
 }
 
@@ -601,7 +595,7 @@ pub(crate) async fn tokio_tempfile(
             .open_async(&buf)
             .await
         {
-            Ok(file) => return Ok((file, TempPath::scratch(buf))),
+            Ok(file) => return Ok((file, TempPath::scratch(buf.into()))),
             Err(err)
                 if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
             {
@@ -626,7 +620,7 @@ pub(crate) async fn tokio_tempfile(
 /// main host exactly like `ConnectionDetails::site` does for the rename
 /// target; using the same host on both sides is what keeps the sibling
 /// guarantee.
-fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> PathBuf {
+fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> CachePath {
     let filename = format!("{debname}{PARTIAL_SUFFIX}", debname = ibarrier.debname());
     paths.partial_file(ibarrier.layout(), ibarrier.site(), Path::new(&filename))
 }
@@ -656,7 +650,7 @@ async fn open_partial_file(
         Failed(CacheError),
     }
 
-    async fn file_ops(path: &Path) -> Result<(tokio::fs::File, u64), FileOpsError> {
+    async fn file_ops(path: &CachePath) -> Result<(tokio::fs::File, u64), FileOpsError> {
         let mut file = nofollow_options()
             .write(true)
             .read(true)
@@ -681,7 +675,7 @@ async fn open_partial_file(
             metrics::CACHE_NON_REGULAR.increment();
             return Err(FileOpsError::Failed(CacheError::invalid(
                 "partial file metadata",
-                format!("{} is not a regular file", path.display()),
+                format!("{path} is not a regular file"),
             )));
         }
         if mdata.nlink() != 1 {
@@ -772,6 +766,7 @@ async fn create_partial_file(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt as _;
@@ -806,7 +801,7 @@ mod tests {
     ) -> Result<PartialDownload, PartialOpenFailure> {
         let mirror = structured_mirror("deb.example.org", "debian");
         prepare_partial_resume_at(
-            path.to_path_buf(),
+            path.into(),
             quota,
             "foo_1.0_amd64.deb",
             &mirror,
@@ -825,7 +820,7 @@ mod tests {
     }
 
     fn claim(path: &Path) -> PartialClaim {
-        PartialClaim::acquire(path.to_path_buf()).expect("unclaimed partial")
+        PartialClaim::acquire(path.into()).expect("unclaimed partial")
     }
 
     #[test]
@@ -847,15 +842,18 @@ mod tests {
             .expect("no partial is a fresh download");
         let reserved = resume.reserved_partial().expect("a kept partial");
         let guard = expect_fresh(resume, "no partial on disk");
-        assert!(PartialClaim::acquire(path.clone()).is_none(), "claimed");
+        assert!(
+            PartialClaim::acquire(path.clone().into()).is_none(),
+            "claimed"
+        );
 
         drop(guard);
         assert!(
-            PartialClaim::acquire(path.clone()).is_none(),
+            PartialClaim::acquire(path.clone().into()).is_none(),
             "the reservation still measures the path"
         );
         drop(reserved);
-        assert!(PartialClaim::acquire(path).is_some(), "released");
+        assert!(PartialClaim::acquire(path.into()).is_some(), "released");
     }
 
     #[tokio::test]
@@ -987,7 +985,7 @@ mod tests {
             }
         }
         .expect("no partial exists yet");
-        assert_eq!(&*guard, path.as_path());
+        assert_eq!(guard.as_ref(), path.as_path());
 
         let (mut file, guard) = create_partial_file(guard, 0o640)
             .await
@@ -1006,10 +1004,10 @@ mod tests {
         drop(file);
 
         let returned = guard.remove_blocking();
-        assert_eq!(returned, path);
+        assert_eq!(returned.as_ref(), path);
         assert!(!path.exists(), "remove unlinks regardless of OnDrop");
         assert!(
-            PartialClaim::acquire(path).is_some(),
+            PartialClaim::acquire(path.into()).is_some(),
             "the removed guard's claim is released"
         );
     }
@@ -1032,7 +1030,7 @@ mod tests {
         let (file, guard) = create_partial_file(TempPath::keeping(claim(&path), None), 0o640)
             .await
             .expect("create over a leftover");
-        assert_eq!(&*guard, path.as_path());
+        assert_eq!(guard.as_ref(), path.as_path());
         assert_ne!(
             file.metadata().await.expect("stat new").ino(),
             old_ino,
@@ -1092,7 +1090,11 @@ mod tests {
         assert_eq!(resume.if_range(), None);
         let guard = expect_fresh(resume, "a shared inode is never resumed");
         assert!(!path.exists(), "the partial's own name is unlinked");
-        assert_eq!(&*guard, path.as_path(), "the guard still reserves the path");
+        assert_eq!(
+            guard.as_ref(),
+            path.as_path(),
+            "the guard still reserves the path"
+        );
 
         let other_meta = std::fs::metadata(&other).expect("the other name stays");
         assert_eq!(other_meta.nlink(), 1, "only the partial's link is gone");
@@ -1118,7 +1120,11 @@ mod tests {
         assert_eq!(resume.if_range(), None);
         let guard = expect_fresh(resume, "no ETag means no resume");
         assert!(!path.exists(), "the stale partial is unlinked");
-        assert_eq!(&*guard, path.as_path(), "the guard still reserves the path");
+        assert_eq!(
+            guard.as_ref(),
+            path.as_path(),
+            "the guard still reserves the path"
+        );
     }
 
     // The xattr read runs through `block_in_place`, which needs the

@@ -1,3 +1,4 @@
+use crate::cache_paths::CachePath;
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -15,17 +16,16 @@ use crate::metrics;
 
 /// Unlink a symlink / FIFO / socket / device the walker reported (the walker
 /// already warned and counted it).  Returns whether the entry is gone.
-pub(super) async fn remove_non_regular(path: &Path) -> bool {
+pub(super) async fn remove_non_regular(path: &CachePath) -> bool {
     match tokio::fs::remove_file(path).await {
         Ok(()) => {
-            debug!("Removed non-regular entry `{}`", path.display());
+            debug!("Removed non-regular entry {path}");
             true
         }
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to remove non-regular entry `{}`; retaining it:  {}",
-                path.display(),
+                "Failed to remove non-regular entry {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
             false
@@ -36,17 +36,16 @@ pub(super) async fn remove_non_regular(path: &Path) -> bool {
 /// Recursively remove a stray directory from `tmp/` - the one place cleanup
 /// removes a directory rather than retaining it.  The caller has already
 /// reported it.  Returns whether the entry is gone.
-pub(super) async fn remove_stray_dir(path: &Path) -> bool {
+pub(super) async fn remove_stray_dir(path: &CachePath) -> bool {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => {
-            debug!("Removed directory tmp entry `{}`", path.display());
+            debug!("Removed directory tmp entry {path}");
             true
         }
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to remove directory tmp entry `{}`; retaining it:  {}",
-                path.display(),
+                "Failed to remove directory tmp entry {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
             false
@@ -131,8 +130,8 @@ pub(super) async fn scan_candidates(
                         let candidate = mirror_relative_path(mirror_path, &rel);
                         match nested_mirror_relation(&candidate, boundaries) {
                             NestedMirrorRelation::Boundary => trace!(
-                                "Skipping `{}` during flat cleanup: nested mirror root for `{candidate}`",
-                                entry.path().display(),
+                                "Skipping {} during flat cleanup: nested mirror root for `{candidate}`",
+                                entry.path(),
                             ),
                             NestedMirrorRelation::Container | NestedMirrorRelation::Unrelated => {
                                 entry.descend(());
@@ -190,7 +189,7 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), cache.path().join("mirror.test/debian"))
             .expect("symlink");
         let tree = TreeSpec {
-            root: cache.path().join("mirror.test/debian"),
+            root: cache.path().join("mirror.test/debian").into(),
             walk: Walk::Shallow,
         };
         let scanned = scan_candidates(cache.path(), &tree, "debian")
@@ -212,7 +211,7 @@ mod tests {
             .await
             .expect("nested");
         let tree = TreeSpec {
-            root: dir.path().to_path_buf(),
+            root: dir.path().into(),
             walk: Walk::Shallow,
         };
         let map = scan_candidates(dir.path(), &tree, "debian")
@@ -247,7 +246,7 @@ mod tests {
             .await
             .expect("tmp deb");
         let tree = TreeSpec {
-            root: dir.path().to_path_buf(),
+            root: dir.path().into(),
             walk: Walk::Recursive {
                 skip_subdirs: &[SUBDIR_FLAT_BYHASH, SUBDIR_TMP],
                 boundaries: Vec::new(),
@@ -273,7 +272,7 @@ mod tests {
                 .expect("deb");
         }
         let tree = TreeSpec {
-            root: dir.path().to_path_buf(),
+            root: dir.path().into(),
             walk: Walk::Recursive {
                 skip_subdirs: &[],
                 boundaries: vec!["apt/amd64/special".to_owned()],
@@ -301,7 +300,7 @@ mod tests {
             .await
             .expect("symlink");
         let tree = TreeSpec {
-            root: dir.path().to_path_buf(),
+            root: dir.path().into(),
             walk: Walk::Shallow,
         };
         let map = scan_candidates(dir.path(), &tree, "debian")
@@ -317,7 +316,7 @@ mod tests {
     async fn scan_candidates_absent_root_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tree = TreeSpec {
-            root: dir.path().join("absent"),
+            root: dir.path().join("absent").into(),
             walk: Walk::Shallow,
         };
         let map = scan_candidates(dir.path(), &tree, "debian")

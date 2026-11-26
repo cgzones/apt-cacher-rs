@@ -42,13 +42,7 @@ pub(crate) use simple_proxy::splice_simple_proxy;
 pub(crate) use upstream::TLS_CLIENT_CONFIG;
 pub(crate) use upstream::pool_reaper;
 
-use std::{
-    io::ErrorKind,
-    num::NonZero,
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io::ErrorKind, num::NonZero, path::Path, sync::Arc, time::Duration};
 
 use ::http::StatusCode;
 use tokio::net::TcpStream;
@@ -87,6 +81,7 @@ use crate::{
     AppState,
     active_downloads::{ActiveDownloadStatus, Admission, Declined},
     cache_metadata::{self, write_upstream_metadata},
+    cache_paths::CachePath,
     client_counter,
     content_type::{content_type_for_cached_file, warn_on_content_type_mismatch},
     global_cache_quota, global_config, metrics, mirror_perf, static_assert, verify_throttle,
@@ -324,7 +319,7 @@ struct CacheTarget {
     writer: CacheWriter,
     dbarrier: DownloadBarrier,
     temppath: TempPath,
-    dest_path: PathBuf,
+    dest_path: CachePath,
     /// The validators the response head carries and a client `If-Range` is
     /// resolved against.
     validators: HeadValidators,
@@ -527,7 +522,7 @@ async fn prepare_cache_target(
     );
     let (_settled, dbarrier) = ibarrier
         .download(
-            temppath.to_path_buf(),
+            temppath.clone(),
             ContentLength::Exact(total_content_length),
             reservation,
             Arc::new(download_meta),
@@ -648,7 +643,7 @@ async fn open_partial_resume(
 /// key's commit.
 struct StaleCopy {
     file: tokio::fs::File,
-    path: PathBuf,
+    path: CachePath,
     /// Taken before the request went upstream, and so before the freshness
     /// touch a `304` applies.
     metadata: std::fs::Metadata,

@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use hashbrown::HashMap;
@@ -11,7 +11,7 @@ use crate::cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, Walker
 use crate::deb_mirror::{Mirror, is_deb_package};
 use crate::error::ErrorReport;
 use crate::humanfmt::HumanFmt;
-use crate::{cache_metadata, info_once, metrics, warn_once_or_info};
+use crate::{cache_metadata, cache_paths::CachePath, info_once, metrics, warn_once_or_info};
 
 use super::engine::{SpanClass, UnitStats};
 use super::model::MetadataUnit;
@@ -26,7 +26,7 @@ use super::scan::remove_non_regular;
 /// cleanup mirror's registered path. A deb nested *below* that path whose own
 /// mirror row is missing is keyed under the wrong `Mirror.path` and the
 /// invalidation misses; that only leaks an in-memory entry until restart.
-pub(super) fn invalidate_metadata_for(path: &Path, mirror: &Mirror, layout: CacheLayout) {
+pub(super) fn invalidate_metadata_for(path: &CachePath, mirror: &Mirror, layout: CacheLayout) {
     if let Some(debname) = path.file_name().and_then(|n| n.to_str()) {
         cache_metadata::store().invalidate(&CacheEntryKeyRef::new(mirror, debname, layout));
     }
@@ -53,11 +53,10 @@ impl SpanTable {
 
 /// The reference time for age-based eviction of a cached file: birthtime,
 /// falling back to mtime on filesystems without birthtime support.
-fn age_reference_time(meta: &std::fs::Metadata, path: &Path) -> SystemTime {
+fn age_reference_time(meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
     meta.created().unwrap_or_else(|created_err| {
         info_once!(
-            "Failed to get create timestamp for file `{}`; falling back to the modify timestamp:  {}",
-            path.display(),
+            "Failed to get create timestamp for file {path}; falling back to the modify timestamp:  {}",
             ErrorReport(&created_err)
         );
         mtime_of(meta)
@@ -85,7 +84,7 @@ impl AgeSweep {
     /// Only where the filesystem has birthtime: without it the touch is
     /// skipped (`Renewal::NoBirthTime`), both times are the unchanged mtime,
     /// and a revalidated index still ages from its last content change.
-    fn reference_time(self, meta: &std::fs::Metadata, path: &Path) -> SystemTime {
+    fn reference_time(self, meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
         let created = age_reference_time(meta, path);
         match self {
             Self::Candidates => created,
@@ -98,7 +97,7 @@ impl AgeSweep {
     /// kept.
     fn is_due(
         self,
-        path: &Path,
+        path: &CachePath,
         meta: &std::fs::Metadata,
         keep_span: Duration,
         now: SystemTime,
@@ -109,8 +108,7 @@ impl AgeSweep {
             Ok(existing_for) if existing_for < keep_span => {
                 match self {
                     Self::Candidates => debug!(
-                        "Keeping cached file `{}` since it is too new ({}, threshold={})",
-                        path.display(),
+                        "Keeping cached file {path} since it is too new ({}, threshold={})",
                         HumanFmt::Time(existing_for),
                         HumanFmt::Time(keep_span)
                     ),
@@ -122,13 +120,11 @@ impl AgeSweep {
             Err(err) => {
                 match self {
                     Self::Candidates => warn_once_or_info!(
-                        "Cache file `{}` has a future timestamp; skipping its removal:  {}",
-                        path.display(),
+                        "Cache file {path} has a future timestamp; skipping its removal:  {}",
                         ErrorReport(&err)
                     ),
                     Self::Metadata => warn_once_or_info!(
-                        "Metadata file `{}` has a future timestamp; skipping its removal:  {}",
-                        path.display(),
+                        "Metadata file {path} has a future timestamp; skipping its removal:  {}",
                         ErrorReport(&err)
                     ),
                 }
@@ -141,7 +137,7 @@ impl AgeSweep {
     /// Returns whether the file was removed.
     fn settle_unlink(
         self,
-        path: &Path,
+        path: &CachePath,
         unlinked: std::io::Result<()>,
         size: u64,
         mirror: &Mirror,
@@ -157,8 +153,7 @@ impl AgeSweep {
             stats.io_failures += 1;
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to remove {noun} `{}`; retaining it:  {}",
-                path.display(),
+                "Failed to remove {noun} {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
             return false;
@@ -166,7 +161,7 @@ impl AgeSweep {
 
         invalidate_metadata_for(path, mirror, layout);
 
-        debug!("Removed {noun} `{}`", path.display());
+        debug!("Removed {noun} {path}");
 
         stats.bytes_removed += accounted_size(size);
         stats.removed += 1;
@@ -193,7 +188,7 @@ const SWEEP_BATCH: usize = 256;
 /// `now` is injected because birthtime is not backdatable on Linux, so tests
 /// could not otherwise exercise removal.
 pub(super) async fn sweep_candidates(
-    root: &Path,
+    root: &CachePath,
     candidates: &HashMap<OsString, SpanClass>,
     spans: SpanTable,
     now: SystemTime,
@@ -204,7 +199,7 @@ pub(super) async fn sweep_candidates(
     let mut candidates = candidates.iter();
 
     loop {
-        let batch: Vec<(PathBuf, SpanClass)> = candidates
+        let batch: Vec<(CachePath, SpanClass)> = candidates
             .by_ref()
             .take(SWEEP_BATCH)
             .map(|(name, &class)| (root.join(name), class))
@@ -234,7 +229,7 @@ pub(super) async fn sweep_candidates(
 /// lstat runs right before the unlink, never earlier: a stale stat would turn
 /// a concurrent removal into a reported unlink failure.
 fn sweep_candidate(
-    path: &Path,
+    path: &CachePath,
     class: SpanClass,
     spans: SpanTable,
     now: SystemTime,
@@ -252,27 +247,20 @@ fn sweep_candidate(
         Ok(d) if d.file_type().is_file() => d,
         Ok(_) => {
             metrics::CACHE_NON_REGULAR.increment();
-            warn!(
-                "Cache file `{}` is not a regular file; retaining",
-                path.display(),
-            );
+            warn!("Cache file {path} is not a regular file; retaining");
             return;
         }
         // Listed by the scan, removed since (a download replacing it,
         // another cleanup unit): not an I/O failure.
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            debug!(
-                "Cache entry `{}` vanished before it could be inspected; skipping it",
-                path.display()
-            );
+            debug!("Cache entry {path} vanished before it could be inspected; skipping it");
             return;
         }
         Err(err) => {
             stats.io_failures += 1;
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to inspect cached file `{}`; retaining it:  {}",
-                path.display(),
+                "Failed to inspect cached file {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
             return;
@@ -418,7 +406,7 @@ mod tests {
             byhash_uncovered: Duration::from_hours(200 * 24),
         };
         let res = sweep_candidates(
-            dir.path(),
+            &dir.path().into(),
             &candidates,
             spans,
             now,
@@ -455,7 +443,7 @@ mod tests {
                 .collect();
         let io_failure = metrics::CACHE_IO_FAILURE.get();
         let res = sweep_candidates(
-            dir.path(),
+            &dir.path().into(),
             &candidates,
             SpanTable::uniform(Duration::ZERO),
             SystemTime::now(),
@@ -481,7 +469,7 @@ mod tests {
         let now = SystemTime::now() + Duration::from_hours(91 * 24);
         let res = sweep_aged_metadata(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().to_owned()),
+            &MetadataUnit::new(CacheLayout::Dists, dir.path().into()),
             now,
             &mirror,
         )
@@ -503,7 +491,7 @@ mod tests {
         let now = SystemTime::now() + Duration::from_hours(24);
         let res = sweep_aged_metadata(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().to_owned()),
+            &MetadataUnit::new(CacheLayout::Dists, dir.path().into()),
             now,
             &mirror,
         )
@@ -526,7 +514,7 @@ mod tests {
         std::fs::write(dir.path().join(PATCH), b"p").expect("write patch");
         std::fs::write(dir.path().join("sid_Release"), b"r").expect("write release");
 
-        let unit = MetadataUnit::new(CacheLayout::Dists, dir.path().to_owned());
+        let unit = MetadataUnit::new(CacheLayout::Dists, dir.path().into());
         let sweep = |now| sweep_aged_metadata(dir.path(), &unit, now, &mirror);
         let res = sweep(SystemTime::now() + Duration::from_hours(24)).await;
         assert_eq!(res.removed, 0);
@@ -542,7 +530,7 @@ mod tests {
         std::fs::write(flat.path().join(flat_name), b"t").expect("write flat file");
         let res = sweep_aged_metadata(
             flat.path(),
-            &MetadataUnit::new(CacheLayout::Flat, flat.path().to_owned()),
+            &MetadataUnit::new(CacheLayout::Flat, flat.path().into()),
             SystemTime::now() + Duration::from_hours(3 * 24),
             &mirror,
         )
@@ -572,7 +560,7 @@ mod tests {
 
         let res = sweep_aged_metadata(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().to_owned()),
+            &MetadataUnit::new(CacheLayout::Dists, dir.path().into()),
             now,
             &test_mirror(),
         )
@@ -599,7 +587,7 @@ mod tests {
 
         let res = sweep_aged_metadata(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Flat, dir.path().to_owned()),
+            &MetadataUnit::new(CacheLayout::Flat, dir.path().into()),
             now,
             &mirror,
         )
@@ -618,7 +606,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let res = sweep_aged_metadata(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().join("does-not-exist")),
+            &MetadataUnit::new(CacheLayout::Dists, dir.path().join("does-not-exist").into()),
             SystemTime::now() + Duration::from_hours(91 * 24),
             &test_mirror(),
         )

@@ -17,7 +17,6 @@ use model::classify_mirror;
 pub(crate) use verify::{Verdict, verify_cache_file};
 
 use std::{
-    path::Path,
     sync::atomic::{AtomicBool, AtomicI64, Ordering},
     time::Duration,
 };
@@ -28,7 +27,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     AppState,
-    cache_paths::CachePaths,
+    cache_paths::{CachePath, CachePaths},
     config::Config,
     database::Database,
     database_task,
@@ -48,7 +47,7 @@ use crate::{
 ///
 /// An I/O failure other than "absent" answers `true`: the row is the only
 /// record of where those files live, so dropping it would orphan the tree.
-fn cache_tree_exists(path: &Path) -> bool {
+fn cache_tree_exists(path: &CachePath) -> bool {
     match path.try_exists() {
         Ok(exists) => exists,
         Err(err) => {
@@ -56,8 +55,7 @@ fn cache_tree_exists(path: &Path) -> bool {
             // Once-gated: one unreadable cache root would otherwise emit two
             // lines per origin-less mirror row per cleanup run.
             warn_once_or_debug!(
-                "Failed to check whether the cache directory `{}` exists; retaining its mirror row:  {}",
-                path.display(),
+                "Failed to check whether the cache directory {path} exists; retaining its mirror row:  {}",
                 ErrorReport(&err)
             );
             true

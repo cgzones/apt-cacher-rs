@@ -21,6 +21,7 @@ use crate::cache_metadata;
 use crate::http_helpers::find_header;
 use crate::{
     cache_metadata::UpstreamMetadata,
+    cache_paths::CachePath,
     client_info::ClientInfo,
     http_etag::{ETag, if_none_match},
     http_last_modified::LastModified,
@@ -32,7 +33,7 @@ use crate::{
 
 /// The age of a volatile cache file still fresh enough to serve at `now`.
 pub(crate) fn volatile_file_freshness(
-    path: &Path,
+    path: &CachePath,
     metadata: &std::fs::Metadata,
     now: SystemTime,
 ) -> Result<Duration, MissReason> {
@@ -43,13 +44,12 @@ pub(crate) fn volatile_file_freshness(
 }
 
 pub(crate) fn check_volatile_hit(
-    path: &Path,
+    path: &CachePath,
     metadata: &std::fs::Metadata,
 ) -> Result<(), MissReason> {
     let age = volatile_file_freshness(path, metadata, SystemTime::now())?;
     debug!(
-        "Volatile file `{}` age {} is within the {} freshness window, serving cached version...",
-        path.display(),
+        "Volatile file {path} age {} is within the {} freshness window, serving cached version...",
         HumanFmt::Time(age),
         HumanFmt::Time(VOLATILE_CACHE_MAX_AGE)
     );
@@ -60,15 +60,13 @@ pub(crate) fn check_volatile_hit(
 /// timestamps: HTTP-date rounding can turn subsecond mtimes into future dates.
 /// Future timestamps are stale, so clock skew cannot freeze an index in cache.
 fn volatile_freshness(
-    path: &Path,
+    path: &CachePath,
     modified: SystemTime,
     now: SystemTime,
 ) -> Result<Duration, MissReason> {
     let age = now.duration_since(modified).map_err(|_future| {
         warn_once_or_info!(
-            "Volatile file `{}` was modified in the future; treating it as stale and refetching from upstream",
-            path.display()
-        );
+            "Volatile file {path} was modified in the future; treating it as stale and refetching from upstream");
         MissReason::FutureTimestamp
     })?;
     if age < VOLATILE_CACHE_MAX_AGE {
@@ -403,20 +401,32 @@ mod tests {
             Duration::from_nanos(29_999_999_999),
         ] {
             assert_eq!(
-                volatile_freshness(Path::new("index"), now - age, now),
+                volatile_freshness(&CachePath::from("index"), now - age, now),
                 Ok(age)
             );
         }
         assert_eq!(
-            volatile_freshness(Path::new("index"), now - Duration::from_secs(30), now),
+            volatile_freshness(
+                &CachePath::from("index"),
+                now - Duration::from_secs(30),
+                now
+            ),
             Err(MissReason::Expired)
         );
         assert_eq!(
-            volatile_freshness(Path::new("index"), now - Duration::from_secs(31), now),
+            volatile_freshness(
+                &CachePath::from("index"),
+                now - Duration::from_secs(31),
+                now
+            ),
             Err(MissReason::Expired)
         );
         assert_eq!(
-            volatile_freshness(Path::new("index"), now + Duration::from_nanos(1), now),
+            volatile_freshness(
+                &CachePath::from("index"),
+                now + Duration::from_nanos(1),
+                now
+            ),
             Err(MissReason::FutureTimestamp)
         );
     }

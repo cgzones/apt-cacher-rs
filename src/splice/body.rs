@@ -15,7 +15,6 @@ use std::{
     num::NonZero,
     ops::Range,
     os::fd::{AsFd as _, OwnedFd},
-    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     task::Poll,
     time::Duration,
@@ -40,8 +39,8 @@ use crate::sendfile_conn::{
     wait_readable_rated, wait_writable_rated,
 };
 use crate::{
-    Never, active_downloads::ActiveDownloadStatus, client_counter, client_info::ClientInfo,
-    global_config, metrics, static_assert, sticky, warn_once_or_info,
+    Never, active_downloads::ActiveDownloadStatus, cache_paths::CachePath, client_counter,
+    client_info::ClientInfo, global_config, metrics, static_assert, sticky, warn_once_or_info,
 };
 
 use super::upstream::UpstreamConn;
@@ -276,7 +275,7 @@ pub(super) struct CacheWriter {
 
 pub(super) struct CacheWriterCore {
     tempfile: tokio::fs::File,
-    path: PathBuf,
+    path: CachePath,
     // Duplicate once, before the first write. Blocking jobs retain their own
     // Arc so cancellation cannot close their file or release the write lease.
     file: Arc<CacheFile>,
@@ -366,7 +365,7 @@ impl CacheWriter {
         file_offset: i64,
         mode: CacheWriteMode,
         dbarrier: &DownloadBarrier,
-        path: &Path,
+        path: &CachePath,
     ) -> Result<Self, DownloadFailure> {
         use tokio::io::AsyncWriteExt as _;
         tempfile
@@ -384,7 +383,7 @@ impl CacheWriter {
         Ok(Self {
             core: CacheWriterCore {
                 tempfile,
-                path: path.to_owned(),
+                path: path.clone(),
                 file: Arc::new(CacheFile {
                     fd,
                     _write_lease: dbarrier.write_lease(),
@@ -485,8 +484,8 @@ impl CacheWriter {
         };
         if let Err(err) = landed {
             let _logged = Logged::cache_io_failure(format_args!(
-                "splice proxy: failed to land the last received bytes of `{}` in the partial file; a later attempt resumes from a shorter partial:  {}",
-                self.path.display(),
+                "splice proxy: failed to land the last received bytes of {} in the partial file; a later attempt resumes from a shorter partial:  {}",
+                self.path,
                 ErrorReport(&err)
             ));
         }
@@ -1053,8 +1052,8 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
         let client_total = self.range_filter.send;
         let client_sent = client_total - self.client_remaining;
         failure.conclude(self.peer.as_ref(), format_args!(
-            "splice proxy: delivery of `{}` stopped after {} of the {} streamed past the body prefix; continuing cache-only",
-            self.cache.path.display(),
+            "splice proxy: delivery of {} stopped after {} of the {} streamed past the body prefix; continuing cache-only",
+            self.cache.path,
             HumanFmt::Size(client_sent),
             HumanFmt::Size(client_total),
         ))
@@ -1082,8 +1081,8 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
         #[expect(clippy::cast_precision_loss, reason = "only for display purpose")]
         let demote_remaining_percent = 100.0 * demote_remaining as f32 / client_total as f32;
         info!(
-            "splice proxy: demoting slow client to file-serve of `{}` at cache offset {} with {} remaining out of {} ({:.1}%): {trigger}",
-            self.cache.path.display(),
+            "splice proxy: demoting slow client to file-serve of {} at cache offset {} with {} remaining out of {} ({:.1}%): {trigger}",
+            self.cache.path,
             HumanFmt::Size(demote_pos),
             HumanFmt::Size(demote_remaining),
             HumanFmt::Size(client_total),
@@ -1734,7 +1733,7 @@ async fn write_client_or_demote<'a>(
 fn prepare_file_serve(
     client: &TcpStream,
     cache_file: &tokio::fs::File,
-    cache_path: &Path,
+    cache_path: &CachePath,
     content_start: u64,
     content_length: u64,
     receiver: tokio::sync::watch::Receiver<()>,
@@ -1748,7 +1747,7 @@ fn prepare_file_serve(
     std_stream.set_nonblocking(true)?;
     let client_stream = TcpStream::from_std(std_stream)?;
 
-    let cache_path = cache_path.to_path_buf();
+    let cache_path = cache_path.clone();
 
     // Retain the writer's inode directly: pathname replacement, rename and
     // unlink cannot change which bytes this client receives. Duplicate only
@@ -1774,7 +1773,7 @@ fn prepare_file_serve(
 struct PreparedFileServe {
     client: TcpStream,
     file: tokio::fs::File,
-    cache_path: PathBuf,
+    cache_path: CachePath,
     content_start: u64,
     content_length: u64,
     receiver: tokio::sync::watch::Receiver<()>,
@@ -1805,8 +1804,7 @@ async fn serve_remaining_from_file(
         status,
     } = prepared;
     debug!(
-        "splice proxy: starting to serve remaining bytes of `{}` from the cache file for the demoted client at offset {content_start} ({content_length} bytes remaining)",
-        cache_path.display()
+        "splice proxy: starting to serve remaining bytes of {cache_path} from the cache file for the demoted client at offset {content_start} ({content_length} bytes remaining)"
     );
 
     // The final size is unknown (file still growing), so always hint.
@@ -1836,8 +1834,7 @@ async fn serve_remaining_from_file(
             // it fills the cache. Dropping this task's dup alone sends no FIN.
             shutdown_client_write(&client);
             DeliveryEnd::Aborted(failure.conclude(peer.as_ref(), format_args!(
-                "splice proxy: demoted client delivery of `{}` stopped at cache offset {}; the client did not get the full body",
-                cache_path.display(),
+                "splice proxy: demoted client delivery of {cache_path} stopped at cache offset {}; the client did not get the full body",
                 content_start + transferred,
             )))
         }
@@ -2738,7 +2735,7 @@ mod tests {
     /// A cache file for the salvage tests, plus its contents so far.
     struct ScratchFile {
         _dir: tempfile::TempDir,
-        path: PathBuf,
+        path: CachePath,
         file: tokio::fs::File,
     }
 
@@ -2756,7 +2753,7 @@ mod tests {
             );
             Self {
                 _dir: dir,
-                path,
+                path: path.into(),
                 file,
             }
         }
@@ -2773,14 +2770,14 @@ mod tests {
         offset: i64,
         mode: CacheWriteMode,
         barrier: &DownloadBarrier,
-        path: &Path,
+        path: &CachePath,
     ) -> CacheWriter {
         CacheWriter::new(file, offset, mode, barrier, path)
             .await
             .expect("a fresh descriptor duplicates and flushes")
     }
 
-    async fn cache_barrier(path: &Path) -> DownloadBarrier {
+    async fn cache_barrier(path: &CachePath) -> DownloadBarrier {
         use crate::{
             active_downloads::ActiveDownloads, cache_metadata::UpstreamMetadata,
             cache_quota::CacheQuota, guards::InitBarrier, upstream_head::ContentLength,
@@ -2795,7 +2792,7 @@ mod tests {
             .expect("unlimited quota");
         InitBarrier::new(origination, active.clone(), &details, "/debian/writer.deb")
             .download(
-                path.to_owned(),
+                path.clone(),
                 length,
                 quota,
                 Arc::new(UpstreamMetadata::default()),

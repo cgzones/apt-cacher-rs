@@ -21,7 +21,9 @@ use crate::{
     database_task::{DatabaseCommand, send_db_command},
     error::ErrorReport,
     fs_open::nofollow_nonblock_options,
-    global_cache_quota, global_config, swrite, warn_once_or_debug, warn_once_or_info,
+    global_cache_quota, global_config,
+    log_value::LogPathExt as _,
+    swrite, warn_once_or_debug, warn_once_or_info,
 };
 
 /// Transient cache-writability probe at the cache-directory root.
@@ -134,8 +136,8 @@ fn fs_space_from(path: &Path, joined: Result<nix::Result<Statvfs>, JoinError>) -
         Ok(result) => result,
         Err(err) => {
             warn_once_or_debug!(
-                "Failed to join the statvfs(3) probe of `{}`; treating the free space as unknown:  {}",
-                path.display(),
+                "Failed to join the statvfs(3) probe of {}; treating the free space as unknown:  {}",
+                path.log_path(),
                 ErrorReport(&err)
             );
             return None;
@@ -144,8 +146,8 @@ fn fs_space_from(path: &Path, joined: Result<nix::Result<Statvfs>, JoinError>) -
     let stat = result
         .inspect_err(|err| {
             warn_once_or_debug!(
-                "Failed to statvfs(3) the filesystem holding `{}`; treating the free space as unknown:  {}",
-                path.display(),
+                "Failed to statvfs(3) the filesystem holding {}; treating the free space as unknown:  {}",
+                path.log_path(),
                 ErrorReport(err)
             );
         })
@@ -425,8 +427,8 @@ fn probe_write(probe: &Path) -> std::io::Result<()> {
         .open(probe)?;
     if !file.metadata()?.file_type().is_file() {
         return Err(std::io::Error::other(format!(
-            "`{}` is not a regular file",
-            probe.display()
+            "{} is not a regular file",
+            probe.log_path()
         )));
     }
     // A synchronous write, so a full disk surfaces here rather than parked in
@@ -437,8 +439,8 @@ fn probe_write(probe: &Path) -> std::io::Result<()> {
     // and rewritten by the next probe.
     if let Err(err) = std::fs::remove_file(probe) {
         debug!(
-            "Failed to remove healthcheck probe `{}`; the next probe rewrites it:  {}",
-            probe.display(),
+            "Failed to remove healthcheck probe {}; the next probe rewrites it:  {}",
+            probe.log_path(),
             ErrorReport(&err)
         );
     }

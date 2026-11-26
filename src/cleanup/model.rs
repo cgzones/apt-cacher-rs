@@ -2,7 +2,7 @@
 //! how leftovers are retained. No I/O — classification and the sweep decision
 //! are unit-testable truth tables.
 
-use std::path::PathBuf;
+use crate::cache_paths::CachePath;
 use std::time::Duration;
 
 use http::StatusCode;
@@ -109,7 +109,7 @@ pub(super) struct ReconcileUnit {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ByHashUnit {
     pub layout: CacheLayout,
-    pub root: PathBuf,
+    pub root: CachePath,
     pub grace: Duration,
     pub backstop: Duration,
 }
@@ -130,7 +130,7 @@ impl ByHashUnit {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct MetadataUnit {
     pub layout: CacheLayout,
-    pub root: PathBuf,
+    pub root: CachePath,
     pub span: Duration,
     /// The shorter span for a cached pdiff patch, if this tree can hold
     /// one: the structured `dists/` tree does, the flat tree does not (no
@@ -139,7 +139,7 @@ pub(super) struct MetadataUnit {
 }
 
 impl MetadataUnit {
-    pub(super) fn new(layout: CacheLayout, root: PathBuf) -> Self {
+    pub(super) fn new(layout: CacheLayout, root: CachePath) -> Self {
         Self {
             layout,
             root,
@@ -153,14 +153,14 @@ impl MetadataUnit {
 /// `tmp/` scratch files never enter the metadata store.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PartialsUnit {
-    pub root: PathBuf,
+    pub root: CachePath,
     pub span: Duration,
 }
 
 /// Where a [`ReconcileUnit`] scans on disk and how the walk is bounded.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TreeSpec {
-    pub root: PathBuf,
+    pub root: CachePath,
     pub walk: Walk,
 }
 
@@ -182,7 +182,7 @@ pub(super) enum Walk {
 }
 
 impl TreeSpec {
-    fn shallow(root: PathBuf) -> Self {
+    fn shallow(root: CachePath) -> Self {
         Self {
             root,
             walk: Walk::Shallow,
@@ -492,6 +492,7 @@ pub(super) fn classify_mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn ff(code: u16) -> FetchFailure {
         FetchFailure {
@@ -624,16 +625,16 @@ mod tests {
             units,
             vec![
                 CleanupUnit::Partials(PartialsUnit {
-                    root: PathBuf::from("/cache/deb.debian.org/debian/tmp"),
+                    root: CachePath::from("/cache/deb.debian.org/debian/tmp"),
                     span: PARTIALS_KEEP_SPAN,
                 }),
                 CleanupUnit::Partials(PartialsUnit {
-                    root: PathBuf::from("/cache/deb.debian.org/flat/debian/tmp"),
+                    root: CachePath::from("/cache/deb.debian.org/flat/debian/tmp"),
                     span: PARTIALS_KEEP_SPAN,
                 }),
                 CleanupUnit::Reconcile(ReconcileUnit {
                     facet: ReconcileFacet::StructuredPool,
-                    tree: TreeSpec::shallow(PathBuf::from("/cache/deb.debian.org/debian")),
+                    tree: TreeSpec::shallow(CachePath::from("/cache/deb.debian.org/debian")),
                     groups: vec![IndexSource::SelfOrigins],
                     policy: ReconcilePolicy::ReferencedOrBail {
                         grace: UNREFERENCED_KEEP_SPAN,
@@ -642,7 +643,7 @@ mod tests {
                 CleanupUnit::Reconcile(ReconcileUnit {
                     facet: ReconcileFacet::FlatTree,
                     tree: TreeSpec {
-                        root: PathBuf::from("/cache/deb.debian.org/flat/debian"),
+                        root: CachePath::from("/cache/deb.debian.org/flat/debian"),
                         walk: Walk::Recursive {
                             skip_subdirs: &[SUBDIR_FLAT_BYHASH, SUBDIR_TMP],
                             boundaries: Vec::new(),
@@ -658,25 +659,25 @@ mod tests {
                 }),
                 CleanupUnit::Metadata(MetadataUnit {
                     layout: CacheLayout::Dists,
-                    root: PathBuf::from("/cache/deb.debian.org/debian/dists"),
+                    root: CachePath::from("/cache/deb.debian.org/debian/dists"),
                     span: METADATA_KEEP_SPAN,
                     pdiff_span: Some(Duration::from_hours(48)),
                 }),
                 CleanupUnit::Metadata(MetadataUnit {
                     layout: CacheLayout::Flat,
-                    root: PathBuf::from("/cache/deb.debian.org/flat/debian"),
+                    root: CachePath::from("/cache/deb.debian.org/flat/debian"),
                     span: METADATA_KEEP_SPAN,
                     pdiff_span: None,
                 }),
                 CleanupUnit::ByHash(ByHashUnit {
                     layout: CacheLayout::DistsByHash,
-                    root: PathBuf::from("/cache/deb.debian.org/debian/dists/by-hash"),
+                    root: CachePath::from("/cache/deb.debian.org/debian/dists/by-hash"),
                     grace: UNREFERENCED_KEEP_SPAN,
                     backstop,
                 }),
                 CleanupUnit::ByHash(ByHashUnit {
                     layout: CacheLayout::FlatByHash,
-                    root: PathBuf::from("/cache/deb.debian.org/flat/debian/by-hash"),
+                    root: CachePath::from("/cache/deb.debian.org/flat/debian/by-hash"),
                     grace: UNREFERENCED_KEEP_SPAN,
                     backstop,
                 }),
@@ -701,7 +702,7 @@ mod tests {
         };
         assert_eq!(
             paths.mirror_dir(site),
-            PathBuf::from("/cache/deb.debian.org/debian")
+            CachePath::from("/cache/deb.debian.org/debian")
         );
 
         let units = classify_mirror(&entry, Vec::new(), &config);
@@ -718,8 +719,7 @@ mod tests {
                         units.iter().any(
                             |u| matches!(u, CleanupUnit::Metadata(m) if m.root == release_dir)
                         ),
-                        "{} is a Metadata unit's root",
-                        release_dir.display()
+                        "{release_dir} is a Metadata unit's root"
                     );
                 }
                 CleanupUnit::Metadata(m) => {
@@ -730,7 +730,7 @@ mod tests {
                         p.root == paths.tmp_dir(CacheLayout::StructuredPool, site)
                             || p.root == paths.tmp_dir(CacheLayout::Flat, site),
                         "partials root {} is a layout tmp dir",
-                        p.root.display()
+                        p.root
                     );
                 }
             }

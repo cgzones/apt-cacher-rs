@@ -3,7 +3,8 @@
 //! index bytes (a fresh enough cached copy, or an uncached upstream fetch), or
 //! with the status or failure that ended the attempt.
 
-use std::{io::ErrorKind, num::NonZero, path::Path, time::SystemTime};
+use crate::cache_paths::CachePath;
+use std::{io::ErrorKind, num::NonZero, time::SystemTime};
 
 use http::{StatusCode, Uri, uri::PathAndQuery};
 use tokio::io::AsyncReadExt as _;
@@ -40,7 +41,7 @@ const CACHE_FAILURE: IndexAnswer<Vec<u8>> = IndexAnswer::Status(StatusCode::INTE
 /// either the cached bytes or a 500 on cache anomalies.
 async fn read_cached_index(
     file: tokio::fs::File,
-    cache_path: &Path,
+    cache_path: &CachePath,
     max_bytes: NonZero<u64>,
     now: SystemTime,
 ) -> Option<IndexAnswer<Vec<u8>>> {
@@ -55,8 +56,7 @@ async fn read_cached_index(
 
     if mdata.len() > max_bytes.get() {
         warn_once_or_info!(
-            "splice cleanup: cached file `{}` exceeds the {max_bytes} byte buffering cap; refetching from upstream",
-            cache_path.display()
+            "splice cleanup: cached file {cache_path} exceeds the {max_bytes} byte buffering cap; refetching from upstream"
         );
         return None;
     }
@@ -73,8 +73,7 @@ async fn read_cached_index(
     {
         Ok(_bytes) => {
             debug!(
-                "splice cleanup: serving `{}` from cache (age {} within {})",
-                cache_path.display(),
+                "splice cleanup: serving {cache_path} from cache (age {} within {})",
                 HumanFmt::Time(elapsed),
                 HumanFmt::Time(VOLATILE_CACHE_MAX_AGE)
             );
@@ -83,8 +82,7 @@ async fn read_cached_index(
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "splice cleanup: failed to read cached file `{}`; returning 500:  {}",
-                cache_path.display(),
+                "splice cleanup: failed to read cached file {cache_path}; returning 500:  {}",
                 ErrorReport(&err)
             );
             Some(CACHE_FAILURE)
@@ -122,8 +120,7 @@ pub(crate) async fn cleanup_index_fetch(
         Err(err) => {
             count_cache_failure(&err);
             error!(
-                "splice cleanup: failed to open cached file `{}`; returning 500:  {}",
-                cache_path.display(),
+                "splice cleanup: failed to open cached file {cache_path}; returning 500:  {}",
                 ErrorReport(&err)
             );
             return Ok(CACHE_FAILURE);
@@ -238,7 +235,7 @@ mod tests {
             .expect("runtime");
         for grown_size in [4, 5, 1024] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("Packages");
+            let path = CachePath::from(dir.path().join("Packages"));
             std::fs::write(&path, b"x").expect("initial index");
             let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
             let file = runtime.block_on(tokio::fs::File::open(&path)).unwrap();
@@ -275,7 +272,7 @@ mod tests {
     async fn freshness_uses_thirty_seconds_regardless_of_the_request() {
         use std::time::Duration;
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("Packages");
+        let path = CachePath::from(dir.path().join("Packages"));
         std::fs::write(&path, b"index").expect("index");
         let modified = std::fs::metadata(&path)
             .expect("metadata")
@@ -308,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn an_oversized_fresh_copy_is_refetched() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("Packages.xz");
+        let path = CachePath::from(dir.path().join("Packages.xz"));
         std::fs::write(&path, b"12345").expect("index");
         let modified = std::fs::metadata(&path)
             .expect("metadata")

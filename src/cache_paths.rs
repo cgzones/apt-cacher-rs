@@ -31,7 +31,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{cache_layout::CacheLayout, config::CacheHost, global_config};
+use crate::{
+    cache_layout::CacheLayout, config::CacheHost, global_config, log_value::LogPathExt as _,
+};
 
 // TODO: convert these to `&'static Path` constants once `Path::new` is
 // stable as a `const fn` in static context (tracking issue
@@ -127,6 +129,50 @@ impl std::fmt::Display for MirrorSite<'_> {
     }
 }
 
+/// An owned filesystem path in the cache. Display is for daemon diagnostics;
+/// filesystem operations use the original native path through `AsRef` or `Deref`.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) struct CachePath(PathBuf);
+
+impl<T: Into<PathBuf>> From<T> for CachePath {
+    fn from(path: T) -> Self {
+        Self(path.into())
+    }
+}
+
+impl std::borrow::Borrow<Path> for CachePath {
+    fn borrow(&self) -> &Path {
+        self.as_ref()
+    }
+}
+
+impl AsRef<Path> for CachePath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for CachePath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.as_ref()
+    }
+}
+
+impl std::fmt::Display for CachePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().log_path().fmt(f)
+    }
+}
+
+impl CachePath {
+    #[must_use]
+    pub(crate) fn join(&self, path: impl AsRef<Path>) -> Self {
+        Self(self.0.join(path))
+    }
+}
+
 /// Path derivation below one cache root.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CachePaths<'a> {
@@ -153,20 +199,20 @@ impl<'a> CachePaths<'a> {
     /// `{root}/.apt-cacher-rs.tmp/`: scratch space for volatile downloads, which are
     /// written to a random temp file rather than a per-mirror `.partial`.
     #[must_use]
-    pub(crate) fn scratch_dir(self) -> PathBuf {
+    pub(crate) fn scratch_dir(self) -> CachePath {
         self.assemble([Some(Path::new(SUBDIR_SCRATCH))])
     }
 
     /// `{root}/.apt-cacher-rs.tmp/{leaf}`.
     #[must_use]
-    pub(crate) fn scratch_file(self, leaf: &Path) -> PathBuf {
+    pub(crate) fn scratch_file(self, leaf: &Path) -> CachePath {
         self.assemble([Some(Path::new(SUBDIR_SCRATCH)), Some(leaf)])
     }
 
     /// `{root}/{host[:port]}/`: the directory holding every structured
     /// mirror of one cache host plus its `flat/` sibling.
     #[must_use]
-    pub(crate) fn host_dir(self, host: &CacheHost, port: Option<NonZero<u16>>) -> PathBuf {
+    pub(crate) fn host_dir(self, host: &CacheHost, port: Option<NonZero<u16>>) -> CachePath {
         let host_dir = host.format_authority(port);
         self.assemble([Some(Path::new(host_dir.as_ref()))])
     }
@@ -174,7 +220,7 @@ impl<'a> CachePaths<'a> {
     /// `{root}/{host[:port]}/flat/`: the host-level anchor of every flat
     /// repository served from `host`, scanned once per host.
     #[must_use]
-    pub(crate) fn flat_root(self, host: &CacheHost, port: Option<NonZero<u16>>) -> PathBuf {
+    pub(crate) fn flat_root(self, host: &CacheHost, port: Option<NonZero<u16>>) -> CachePath {
         let host_dir = host.format_authority(port);
         self.assemble([
             Some(Path::new(host_dir.as_ref())),
@@ -185,7 +231,7 @@ impl<'a> CachePaths<'a> {
     /// `{root}/{host[:port]}/{mirror_path}/`: the structured anchor of a
     /// mirror - where its pool lives and what `dists/` and `tmp/` hang off.
     #[must_use]
-    pub(crate) fn mirror_dir(self, site: MirrorSite<'_>) -> PathBuf {
+    pub(crate) fn mirror_dir(self, site: MirrorSite<'_>) -> CachePath {
         self.below_anchor(Anchor::Structured, site, None, None)
     }
 
@@ -193,7 +239,7 @@ impl<'a> CachePaths<'a> {
     /// cached a mirror's flat-repository files.  Nothing reads or writes
     /// it any more; startup probes it to warn about reclaimable space.
     #[must_use]
-    pub(crate) fn legacy_flat_dir(self, site: MirrorSite<'_>) -> PathBuf {
+    pub(crate) fn legacy_flat_dir(self, site: MirrorSite<'_>) -> CachePath {
         // The legacy `flat/` sits *below* the mirror path, not at the host
         // level, so the anchor stays structured.
         self.below_anchor(Anchor::Structured, site, Some(Path::new(SUBDIR_FLAT)), None)
@@ -202,7 +248,7 @@ impl<'a> CachePaths<'a> {
     /// The directory a `layout`'s cache entries live in directly (see the
     /// module-level table).
     #[must_use]
-    pub(crate) fn entry_dir(self, layout: CacheLayout, site: MirrorSite<'_>) -> PathBuf {
+    pub(crate) fn entry_dir(self, layout: CacheLayout, site: MirrorSite<'_>) -> CachePath {
         self.below_anchor(
             Anchor::for_layout(layout),
             site,
@@ -218,7 +264,7 @@ impl<'a> CachePaths<'a> {
         layout: CacheLayout,
         site: MirrorSite<'_>,
         leaf: &Path,
-    ) -> PathBuf {
+    ) -> CachePath {
         self.below_anchor(
             Anchor::for_layout(layout),
             site,
@@ -231,7 +277,7 @@ impl<'a> CachePaths<'a> {
     /// `layout`, a sibling of the layout's entries so the final `rename(2)`
     /// stays on one filesystem.
     #[must_use]
-    pub(crate) fn tmp_dir(self, layout: CacheLayout, site: MirrorSite<'_>) -> PathBuf {
+    pub(crate) fn tmp_dir(self, layout: CacheLayout, site: MirrorSite<'_>) -> CachePath {
         self.below_anchor(
             Anchor::for_layout(layout),
             site,
@@ -247,7 +293,7 @@ impl<'a> CachePaths<'a> {
         layout: CacheLayout,
         site: MirrorSite<'_>,
         leaf: &Path,
-    ) -> PathBuf {
+    ) -> CachePath {
         self.below_anchor(
             Anchor::for_layout(layout),
             site,
@@ -263,7 +309,7 @@ impl<'a> CachePaths<'a> {
         site: MirrorSite<'_>,
         tail: Option<&Path>,
         leaf: Option<&Path>,
-    ) -> PathBuf {
+    ) -> CachePath {
         let MirrorSite { host, port, path } = site;
         let host_dir = host.format_authority(port);
         self.assemble([
@@ -287,7 +333,7 @@ impl<'a> CachePaths<'a> {
         reason = "the auto-suggestion `.join()` allocates a fresh PathBuf per part and \
                   throws away the with_capacity sizing we want here"
     )]
-    fn assemble<const N: usize>(self, parts: [Option<&Path>; N]) -> PathBuf {
+    fn assemble<const N: usize>(self, parts: [Option<&Path>; N]) -> CachePath {
         let mut capacity = self.root.as_os_str().len();
         for part in parts.iter().flatten() {
             assert!(
@@ -306,7 +352,7 @@ impl<'a> CachePaths<'a> {
         for part in parts.into_iter().flatten() {
             path.push(part);
         }
-        path
+        CachePath(path)
     }
 }
 
@@ -334,11 +380,11 @@ mod tests {
         };
         assert_eq!(
             PATHS().mirror_dir(site),
-            PathBuf::from("/cache/deb.debian.org/debian")
+            CachePath::from("/cache/deb.debian.org/debian")
         );
         assert_eq!(
             PATHS().entry_dir(CacheLayout::StructuredPool, site),
-            PathBuf::from("/cache/deb.debian.org/debian")
+            CachePath::from("/cache/deb.debian.org/debian")
         );
         assert_eq!(
             PATHS().entry_file(
@@ -346,19 +392,19 @@ mod tests {
                 site,
                 Path::new("foo_1.0_amd64.deb")
             ),
-            PathBuf::from("/cache/deb.debian.org/debian/foo_1.0_amd64.deb")
+            CachePath::from("/cache/deb.debian.org/debian/foo_1.0_amd64.deb")
         );
         assert_eq!(
             PATHS().entry_file(CacheLayout::Dists, site, Path::new("sid_InRelease")),
-            PathBuf::from("/cache/deb.debian.org/debian/dists/sid_InRelease")
+            CachePath::from("/cache/deb.debian.org/debian/dists/sid_InRelease")
         );
         assert_eq!(
             PATHS().entry_file(CacheLayout::DistsByHash, site, Path::new("4f88")),
-            PathBuf::from("/cache/deb.debian.org/debian/dists/by-hash/4f88")
+            CachePath::from("/cache/deb.debian.org/debian/dists/by-hash/4f88")
         );
         assert_eq!(
             PATHS().tmp_dir(CacheLayout::Dists, site),
-            PathBuf::from("/cache/deb.debian.org/debian/tmp")
+            CachePath::from("/cache/deb.debian.org/debian/tmp")
         );
         assert_eq!(
             PATHS().partial_file(
@@ -366,11 +412,11 @@ mod tests {
                 site,
                 Path::new("foo_1.0_amd64.deb.partial")
             ),
-            PathBuf::from("/cache/deb.debian.org/debian/tmp/foo_1.0_amd64.deb.partial")
+            CachePath::from("/cache/deb.debian.org/debian/tmp/foo_1.0_amd64.deb.partial")
         );
         assert_eq!(
             PATHS().legacy_flat_dir(site),
-            PathBuf::from("/cache/deb.debian.org/debian/flat")
+            CachePath::from("/cache/deb.debian.org/debian/flat")
         );
     }
 
@@ -385,36 +431,48 @@ mod tests {
         };
         assert_eq!(
             PATHS().host_dir(&host, port),
-            PathBuf::from("/cache/apt.example.org:8080")
+            CachePath::from("/cache/apt.example.org:8080")
         );
         assert_eq!(
             PATHS().flat_root(&host, port),
-            PathBuf::from("/cache/apt.example.org:8080/flat")
+            CachePath::from("/cache/apt.example.org:8080/flat")
         );
         assert_eq!(
             PATHS().entry_dir(CacheLayout::Flat, site),
-            PathBuf::from("/cache/apt.example.org:8080/flat/apt/amd64")
+            CachePath::from("/cache/apt.example.org:8080/flat/apt/amd64")
         );
         assert_eq!(
             PATHS().entry_file(CacheLayout::Flat, site, Path::new("twilio_5.0.0_amd64.deb")),
-            PathBuf::from("/cache/apt.example.org:8080/flat/apt/amd64/twilio_5.0.0_amd64.deb")
+            CachePath::from("/cache/apt.example.org:8080/flat/apt/amd64/twilio_5.0.0_amd64.deb")
         );
         assert_eq!(
             PATHS().entry_file(CacheLayout::FlatByHash, site, Path::new("4f88")),
-            PathBuf::from("/cache/apt.example.org:8080/flat/apt/amd64/by-hash/4f88")
+            CachePath::from("/cache/apt.example.org:8080/flat/apt/amd64/by-hash/4f88")
         );
         assert_eq!(
             PATHS().tmp_dir(CacheLayout::FlatByHash, site),
-            PathBuf::from("/cache/apt.example.org:8080/flat/apt/amd64/tmp")
+            CachePath::from("/cache/apt.example.org:8080/flat/apt/amd64/tmp")
         );
         assert_eq!(
             PATHS().partial_file(CacheLayout::Flat, site, Path::new("x.deb.partial")),
-            PathBuf::from("/cache/apt.example.org:8080/flat/apt/amd64/tmp/x.deb.partial")
+            CachePath::from("/cache/apt.example.org:8080/flat/apt/amd64/tmp/x.deb.partial")
         );
         // The structured anchor of the same site ignores the flat root.
         assert_eq!(
             PATHS().mirror_dir(site),
-            PathBuf::from("/cache/apt.example.org:8080/apt/amd64")
+            CachePath::from("/cache/apt.example.org:8080/apt/amd64")
+        );
+    }
+
+    #[test]
+    fn cache_paths_display_quoted_and_preserve_native_filename_bytes() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+        let leaf = OsStr::from_bytes(b"a file-\xff");
+        let path = PATHS().scratch_file(Path::new(leaf));
+        assert_eq!(path.file_name(), Some(leaf));
+        assert_eq!(
+            format!("{path}"),
+            "`/cache/.apt-cacher-rs.tmp/a file-\u{fffd}`"
         );
     }
 
@@ -426,11 +484,11 @@ mod tests {
         );
         assert_eq!(
             PATHS().scratch_dir(),
-            PathBuf::from("/cache/.apt-cacher-rs.tmp")
+            CachePath::from("/cache/.apt-cacher-rs.tmp")
         );
         assert_eq!(
             PATHS().scratch_file(Path::new("sid_InRelease")),
-            PathBuf::from("/cache/.apt-cacher-rs.tmp/sid_InRelease")
+            CachePath::from("/cache/.apt-cacher-rs.tmp/sid_InRelease")
         );
         assert_eq!(PATHS().root(), Path::new("/cache"));
     }
@@ -477,7 +535,7 @@ mod tests {
         let paths = CachePaths::new(Path::new("/cache/"));
         assert_eq!(
             paths.host_dir(&host, None),
-            PathBuf::from("/cache/deb.debian.org")
+            CachePath::from("/cache/deb.debian.org")
         );
     }
 
@@ -518,15 +576,15 @@ mod tests {
         };
         assert_eq!(
             PATHS().host_dir(&host, None),
-            PathBuf::from("/cache/[2001:db8::1]")
+            CachePath::from("/cache/[2001:db8::1]")
         );
         assert_eq!(
             PATHS().mirror_dir(site),
-            PathBuf::from("/cache/[2001:db8::1]:8080/debian")
+            CachePath::from("/cache/[2001:db8::1]:8080/debian")
         );
         assert_eq!(
             PATHS().flat_root(&host, NonZero::new(8080)),
-            PathBuf::from("/cache/[2001:db8::1]:8080/flat")
+            CachePath::from("/cache/[2001:db8::1]:8080/flat")
         );
         assert_eq!(site.to_string(), "[2001:db8::1]:8080/debian");
 
@@ -538,7 +596,7 @@ mod tests {
         );
         assert_eq!(
             PATHS().host_dir(&longer, None),
-            PathBuf::from("/cache/[2001:db8::1:8080]")
+            CachePath::from("/cache/[2001:db8::1:8080]")
         );
     }
 

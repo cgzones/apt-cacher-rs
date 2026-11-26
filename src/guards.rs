@@ -34,7 +34,6 @@
 
 use std::{
     fmt,
-    path::PathBuf,
     sync::{Arc, LazyLock},
 };
 
@@ -47,7 +46,7 @@ use crate::{
     },
     cache_layout::{CacheEntryKey, CacheEntryKeyRef, CacheLayout, ConnectionDetails, ResourceKind},
     cache_metadata::{self, UpstreamMetadata},
-    cache_paths::MirrorSite,
+    cache_paths::{CachePath, MirrorSite},
     cache_quota::QuotaReservation,
     deb_mirror::Mirror,
     global_verify_throttle,
@@ -266,7 +265,7 @@ impl InitBarrier {
     /// file remains valid).  No upstream metadata is published; readers
     /// that observe `Finished { meta: None }` fall through to the cache,
     /// which lazy-loads it from the xattrs.
-    pub(crate) async fn finished(&mut self, path: PathBuf) -> Settled {
+    pub(crate) async fn finished(&mut self, path: CachePath) -> Settled {
         self.settle(ActiveDownloadStatus::Finished { path, meta: None })
             .await
     }
@@ -300,7 +299,7 @@ impl InitBarrier {
 
     pub(crate) async fn download(
         &mut self,
-        path: PathBuf,
+        path: CachePath,
         content_length: ContentLength,
         quota_reservation: QuotaReservation,
         meta: Arc<UpstreamMetadata>,
@@ -674,7 +673,7 @@ impl RenameBarrier {
         mut self,
         finished: integrity::FinishedCacheFile,
         temp_path: TempPath,
-        dest_path: PathBuf,
+        dest_path: CachePath,
     ) -> Result<(), CommitError> {
         let data = self.data_mut();
         let plan = RenamePlan {
@@ -932,7 +931,7 @@ mod tests {
                     .await
                     .expect("unlimited quota");
                 let mut transition = Box::pin(barrier.download(
-                    PathBuf::from("test.partial"),
+                    CachePath::from("test.partial"),
                     length,
                     quota,
                     Arc::new(UpstreamMetadata::default()),
@@ -945,7 +944,7 @@ mod tests {
                 );
                 drop(transition);
             } else {
-                let mut transition = Box::pin(barrier.finished(PathBuf::from("test.deb")));
+                let mut transition = Box::pin(barrier.finished(CachePath::from("test.deb")));
                 assert!(
                     transition
                         .as_mut()
@@ -1240,7 +1239,7 @@ mod tests {
             "/debian/pool/test.deb",
         )
         .download(
-            PathBuf::from("test.partial"),
+            CachePath::from("test.partial"),
             length,
             quota,
             Arc::new(UpstreamMetadata::default()),
@@ -1342,7 +1341,7 @@ mod tests {
             .expect("unlimited quota");
         let (_settled, download) = init
             .download(
-                PathBuf::from("test.partial"),
+                CachePath::from("test.partial"),
                 length,
                 quota,
                 Arc::new(UpstreamMetadata::default()),
@@ -1383,7 +1382,7 @@ mod tests {
         );
         let result = barrier
             .run(async |barrier| {
-                let _settled = barrier.finished(PathBuf::from("test.deb")).await;
+                let _settled = barrier.finished(CachePath::from("test.deb")).await;
                 Err::<(), _>(DownloadFailure::Cancelled)
             })
             .await;

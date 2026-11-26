@@ -13,7 +13,7 @@ use crate::fs_open::count_cache_failure;
 use crate::index_parser::{ByHashRef, HashAlgo, hex_decode_exact, parse_release_byhash_digests};
 use crate::integrity::read_release_to_string;
 use crate::log_once::Logged;
-use crate::{metrics, warn_once_or_debug};
+use crate::{cache_paths::CachePath, metrics, warn_once_or_debug};
 
 use super::engine::CleanupUnitError;
 
@@ -93,7 +93,7 @@ static RELEASE_WALK: WalkContext = WalkContext {
 /// otherwise invisible here. Pass an empty slice for the flat tree.
 pub(super) async fn build_byhash_reference_set(
     cache_root: &Path,
-    release_dir: &Path,
+    release_dir: &CachePath,
     layout: CacheLayout,
     expected_dists: &[&str],
 ) -> Option<ByHashReferenceSet> {
@@ -134,8 +134,7 @@ pub(super) async fn build_byhash_reference_set(
                     count_cache_failure(&err);
                 }
                 warn!(
-                    "Failed to read Release file `{}` for by-hash reconciliation; falling back to age-based retention:  {}",
-                    path.display(),
+                    "Failed to read Release file {path} for by-hash reconciliation; falling back to age-based retention:  {}",
                     ErrorReport(&err)
                 );
                 return None;
@@ -152,8 +151,7 @@ pub(super) async fn build_byhash_reference_set(
             Ok(parsed) => parsed,
             Err(reason) => {
                 warn!(
-                    "Failed to parse Release file `{}` for by-hash reconciliation; falling back to age-based retention: {reason}",
-                    path.display()
+                    "Failed to parse Release file {path} for by-hash reconciliation; falling back to age-based retention: {reason}"
                 );
                 return None;
             }
@@ -181,8 +179,7 @@ pub(super) async fn build_byhash_reference_set(
     for &dist in expected_dists {
         if !coverage.contains_key(dist) {
             debug!(
-                "by-hash reconciliation for `{}`: Release for distribution `{dist}` is absent; falling back to age-based retention",
-                release_dir.display()
+                "by-hash reconciliation for {release_dir}: Release for distribution `{dist}` is absent; falling back to age-based retention"
             );
             return None;
         }
@@ -192,8 +189,7 @@ pub(super) async fn build_byhash_reference_set(
         // The by-hash tree exists but no Release names it, so the whole tree
         // drops to the age backstop instead of the 3-day grace.
         warn_once_or_debug!(
-            "No Release files in `{}` for by-hash reconciliation; falling back to age-based retention",
-            release_dir.display()
+            "No Release files in {release_dir} for by-hash reconciliation; falling back to age-based retention"
         );
         return None;
     }
@@ -226,28 +222,21 @@ pub(super) fn active_origin_distributions(origins: Option<&[OriginEntry]>) -> Op
 /// so a hostile symlink cannot redirect the walk outside the cache tree. A
 /// symlinked or non-directory root is absent with a warning; a hard I/O
 /// error abandons the unit.
-pub(super) async fn byhash_dir_present(path: &Path) -> Result<bool, CleanupUnitError> {
+pub(super) async fn byhash_dir_present(path: &CachePath) -> Result<bool, CleanupUnitError> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(md) if md.file_type().is_dir() => Ok(true),
         Ok(md) if md.file_type().is_symlink() => {
             metrics::CACHE_NON_REGULAR.increment();
-            warn!(
-                "Skipping by-hash cleanup because root is a symlink: `{}`",
-                path.display()
-            );
+            warn!("Skipping by-hash cleanup because root is a symlink: {path}");
             Ok(false)
         }
         Ok(_) => {
-            warn!(
-                "Skipping by-hash cleanup because root is not a directory: `{}`",
-                path.display()
-            );
+            warn!("Skipping by-hash cleanup because root is not a directory: {path}");
             Ok(false)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(CleanupUnitError(Logged::cache_io_failure(format_args!(
-            "Failed to probe by-hash directory `{}`; abandoning its by-hash cleanup this cycle:  {}",
-            path.display(),
+            "Failed to probe by-hash directory {path}; abandoning its by-hash cleanup this cycle:  {}",
             ErrorReport(&err)
         )))),
     }
@@ -268,6 +257,16 @@ mod tests {
             distribution.to_owned(),
             i64::try_from(now.saturating_sub(age.as_secs())).expect("in range"),
         )
+    }
+
+    async fn dists_references(root: &Path, expected: &[&str]) -> Option<ByHashReferenceSet> {
+        build_byhash_reference_set(
+            root,
+            &CachePath::from(root),
+            CacheLayout::DistsByHash,
+            expected,
+        )
+        .await
     }
 
     #[test]
@@ -387,14 +386,9 @@ mod tests {
         ] {
             std::fs::write(dir.path().join("sid_Release"), malformed).expect("sid");
             assert!(
-                build_byhash_reference_set(
-                    dir.path(),
-                    dir.path(),
-                    CacheLayout::DistsByHash,
-                    &["stable", "sid"]
-                )
-                .await
-                .is_none(),
+                dists_references(dir.path(), &["stable", "sid"])
+                    .await
+                    .is_none(),
                 "a valid sibling cannot hide malformed references"
             );
         }
@@ -411,9 +405,7 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("absent"), dir.path().join("sid_InRelease"))
             .expect("symlink");
         assert!(
-            build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &["sid"])
-                .await
-                .is_none(),
+            dists_references(dir.path(), &["sid"]).await.is_none(),
             "unreadable signed sibling forces age retention"
         );
     }
@@ -433,14 +425,9 @@ mod tests {
             "Archive: sid\n",
         )
         .expect("component");
-        let set = build_byhash_reference_set(
-            dir.path(),
-            dir.path(),
-            CacheLayout::DistsByHash,
-            &["sid", "stable"],
-        )
-        .await
-        .expect("valid distributions");
+        let set = dists_references(dir.path(), &["sid", "stable"])
+            .await
+            .expect("valid distributions");
         assert!(!set.covers(HashAlgo::Sha256));
         assert!(!set.covers(HashAlgo::Sha512));
         std::fs::write(
@@ -448,9 +435,7 @@ mod tests {
             release_with_sha256(&[[0xcc; 32]]),
         )
         .expect("additional complete algorithm");
-        let set = build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &[])
-            .await
-            .expect("set");
+        let set = dists_references(dir.path(), &[]).await.expect("set");
         assert!(set.covers(HashAlgo::Sha256));
         assert!(!set.covers(HashAlgo::Sha512));
     }
@@ -470,7 +455,7 @@ mod tests {
         std::fs::write(dir.path().join("sid_main_binary-amd64_Packages.xz"), b"x")
             .expect("write pkg");
 
-        let set = build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &[])
+        let set = dists_references(dir.path(), &[])
             .await
             .expect("reference set built");
         assert!(set.sha256.contains(&a));
@@ -489,32 +474,25 @@ mod tests {
 
         let expected = ["sid", "trixie"];
         assert!(
-            build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &expected)
-                .await
-                .is_none(),
+            dists_references(dir.path(), &expected).await.is_none(),
             "missing `trixie` Release must force age-based retention"
         );
 
         let only_sid = ["sid"];
-        let set =
-            build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &only_sid)
-                .await
-                .expect("reference set built when every expected dist is present");
+        let set = dists_references(dir.path(), &only_sid)
+            .await
+            .expect("reference set built when every expected dist is present");
         assert!(set.sha256.contains(&a));
     }
 
     #[tokio::test]
     async fn build_reference_set_empty_or_missing_is_none() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(
-            build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &[])
-                .await
-                .is_none()
-        );
+        assert!(dists_references(dir.path(), &[]).await.is_none());
         assert!(
             build_byhash_reference_set(
                 dir.path(),
-                &dir.path().join("absent"),
+                &dir.path().join("absent").into(),
                 CacheLayout::DistsByHash,
                 &[]
             )
@@ -528,11 +506,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("sid_InRelease"), [0xff, 0xfe, 0xfd]).expect("write");
         let io_failure = metrics::CACHE_IO_FAILURE.get();
-        assert!(
-            build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &[])
-                .await
-                .is_none()
-        );
+        assert!(dists_references(dir.path(), &[]).await.is_none());
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
     }
 
@@ -551,11 +525,7 @@ mod tests {
             .set_len(MAX_RELEASE_SIZE.get() + 1)
             .expect("size oversized Release");
         assert!(read_release_to_string(&path).await.is_err());
-        assert!(
-            build_byhash_reference_set(dir.path(), dir.path(), CacheLayout::DistsByHash, &[])
-                .await
-                .is_none()
-        );
+        assert!(dists_references(dir.path(), &[]).await.is_none());
     }
 
     #[tokio::test]
@@ -574,12 +544,13 @@ mod tests {
             (&dir.path().join("absent"), false),
             (&file, false),
         ] {
-            let got = byhash_dir_present(path).await.expect("probed");
-            assert_eq!(got, present, "{}", path.display());
+            let path = CachePath::from(path);
+            let got = byhash_dir_present(&path).await.expect("probed");
+            assert_eq!(got, present, "{path}");
         }
         assert_eq!(metrics::CACHE_NON_REGULAR.get(), non_regular);
 
-        let got = byhash_dir_present(&link).await.expect("probed");
+        let got = byhash_dir_present(&link.into()).await.expect("probed");
         assert!(!got, "a symlinked root is absent");
         assert_eq!(metrics::CACHE_NON_REGULAR.get(), non_regular + 1);
     }

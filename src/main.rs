@@ -62,6 +62,7 @@ mod ingest_ledger;
 mod integrity;
 mod limits;
 mod log_once;
+mod log_value;
 mod logstore;
 mod macros;
 mod main_loop;
@@ -114,6 +115,7 @@ mod write_stall;
 mod xattr_helpers;
 mod xz_stream;
 
+use crate::log_value::LogPathExt as _;
 use std::{
     convert::Infallible as Never,
     fmt::Debug,
@@ -284,8 +286,8 @@ impl std::io::Write for ReopenableLogFile {
             && let Err(err) = self.reopen()
         {
             eprintln!(
-                "Failed to reopen log file `{}`; continuing to write to the previously opened file:  {}",
-                self.control.path.display(),
+                "Failed to reopen log file {}; continuing to write to the previously opened file:  {}",
+                self.control.path.log_path(),
                 error::ErrorReport(&err)
             );
         }
@@ -497,7 +499,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         // `getenv` on another thread races it. The process is still
         // single-threaded here: config load, `LogTracer::init` and clap
         // spawn nothing, and the log appender's worker starts below.
-        unsafe { std::env::set_var("SQLITE_TMPDIR", path) };
+        unsafe { std::env::set_var("SQLITE_TMPDIR", path.as_os_str()) };
     }
 
     // Also before the first thread: `mallopt(3)` is MT-unsafe. Reported once
@@ -566,16 +568,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
                 Ok(file) => file,
                 Err(err) if err.raw_os_error() == Some(nix::libc::ELOOP) => {
                     eprintln!(
-                        "Failed to open log file `{}` (symlinks are not supported); exiting:  {}",
-                        path.display(),
+                        "Failed to open log file {} (symlinks are not supported); exiting:  {}",
+                        path.log_path(),
                         error::ErrorReport(&err)
                     );
                     return Ok(std::process::ExitCode::FAILURE);
                 }
                 Err(err) => {
                     eprintln!(
-                        "Failed to open log file `{}`; exiting:  {}",
-                        path.display(),
+                        "Failed to open log file {}; exiting:  {}",
+                        path.log_path(),
                         error::ErrorReport(&err)
                     );
                     return Ok(std::process::ExitCode::FAILURE);
@@ -664,13 +666,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
 
     if defaults_used {
         info!(
-            "Default configuration file `{}` not found, using defaults",
-            args.config_file.display()
+            "Default configuration file {} not found, using defaults",
+            args.config_file.log_path()
         );
     }
 
     for warning in config_warnings {
-        warn!("Configuration `{}`: {warning}", args.config_file.display());
+        warn!("Configuration {}: {warning}", args.config_file.log_path());
     }
 
     debug!("Configuration: {:?}", global_config());
@@ -690,16 +692,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     }
 
     info!(
-        "Using cache directory `{}`",
-        global_config().cache_directory.display()
+        "Using cache directory {}",
+        global_config().cache_directory.log_path()
     );
 
     if let Some(path) = &exported_sqlite_tmpdir {
-        debug!("Using `{}` for SQLite temporary files", path.display());
+        debug!("Using {path} for SQLite temporary files");
     } else if let Some(inherited) = &inherited_sqlite_tmpdir {
         debug!(
-            "Keeping the inherited SQLITE_TMPDIR `{}` for SQLite temporary files",
-            inherited.display()
+            "Keeping the inherited SQLITE_TMPDIR {} for SQLite temporary files",
+            Path::new(inherited).log_path()
         );
     }
 

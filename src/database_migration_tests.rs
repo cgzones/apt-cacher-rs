@@ -15,7 +15,7 @@ fn migrations(keep: impl Fn(i64) -> bool) -> Migrator {
 
 async fn legacy_database() -> (tempfile::TempDir, Database) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = Database::connect(&dir.path().join("legacy.db"), Duration::from_secs(5))
+    let db = Database::connect(&dir.path().join("legacy.db").into(), Duration::from_secs(5))
         .await
         .expect("connect");
     db.create_legacy_tables().await.expect("legacy schema");
@@ -82,7 +82,7 @@ async fn restart_between_compatibility_and_historical_migrations_is_safe() {
         .expect("stage");
     assert_preserved(&db).await;
     db.conn.close().await;
-    let reopened = Database::connect(&dir.path().join("legacy.db"), Duration::from_secs(5))
+    let reopened = Database::connect(&dir.path().join("legacy.db").into(), Duration::from_secs(5))
         .await
         .expect("reopen");
     reopened.init_tables().await.expect("finish upgrade");

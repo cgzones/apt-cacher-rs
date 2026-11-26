@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::{
     net::{IpAddr, Ipv6Addr},
     num::{NonZero, TryFromIntError},
-    path::{Path, PathBuf},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -17,7 +17,7 @@ use tracing::{debug, info, trace, warn};
 use crate::{
     cache_paths::MirrorSite,
     client_info::CLEANUP_CLIENT_ADDR,
-    config::{Alias, ClientHost, DomainName},
+    config::{Alias, ClientHost, DatabasePath, DomainName},
     deb_mirror::{Mirror, MirrorKind, OriginFields},
     error::ErrorReport,
     flat_blocklist,
@@ -391,13 +391,12 @@ async fn delete_mirror_rows(tx: &mut SqliteConnection, id: i64) -> Result<(), Er
 /// sidecar, which in WAL mode can hold a sizeable share of the rows (an
 /// unclean shutdown leaves it uncheckpointed). `None` when the main file
 /// cannot be stat'ed; a missing/unreadable WAL simply contributes zero.
-async fn database_file_size(path: &Path) -> Option<u64> {
+async fn database_file_size(path: &DatabasePath) -> Option<u64> {
     let main = tokio::fs::metadata(path)
         .await
         .inspect_err(|err| {
             warn!(
-                "Failed to stat database `{}`; reporting its on-disk size as unknown:  {}",
-                path.display(),
+                "Failed to stat database {path}; reporting its on-disk size as unknown:  {}",
                 ErrorReport(err)
             );
         })
@@ -414,11 +413,11 @@ async fn database_file_size(path: &Path) -> Option<u64> {
 }
 
 impl Database {
-    pub(crate) async fn connect(path: &Path, slow_timeout: Duration) -> Result<Self, Error> {
-        debug!(
-            "Opening database `{}` with slow timeout of {slow_timeout:?}...",
-            path.display()
-        );
+    pub(crate) async fn connect(
+        path: &DatabasePath,
+        slow_timeout: Duration,
+    ) -> Result<Self, Error> {
+        debug!("Opening database {path} with slow timeout of {slow_timeout:?}...");
 
         // WAL lets readers (web interface, cleanup) run concurrently with
         // the batch-flush writer instead of excluding it across pool
@@ -444,13 +443,9 @@ impl Database {
         let conn = SqlitePool::connect_with(opts).await?;
 
         if let Some(size) = database_file_size(path).await {
-            info!(
-                "Database `{}` opened (size: {})",
-                path.display(),
-                HumanFmt::Size(size)
-            );
+            info!("Database {path} opened (size: {})", HumanFmt::Size(size));
         } else {
-            info!("Database `{}` opened", path.display());
+            info!("Database {path} opened");
         }
 
         Ok(Self { conn })
@@ -1552,7 +1547,7 @@ impl Database {
     /// returned guard.
     pub(crate) async fn temp() -> (tempfile::TempDir, Self) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db = Self::connect(&dir.path().join("t.db"), Duration::from_secs(5))
+        let db = Self::connect(&dir.path().join("t.db").into(), Duration::from_secs(5))
             .await
             .expect("connect");
         db.init_tables().await.expect("schema");
@@ -1603,7 +1598,7 @@ mod path_check_tests {
 mod connect_tests {
     use std::time::Duration;
 
-    use super::Database;
+    use super::{Database, DatabasePath};
 
     /// `?` and `%` are plain filename bytes: a URL-parsed path would cut
     /// at `?` into connection parameters (`mode=memory` opening a database
@@ -1612,7 +1607,11 @@ mod connect_tests {
     async fn opens_the_file_at_the_exact_path() {
         const NAME: &str = "odd?mode=memory%41.db";
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join(NAME);
+        let path = DatabasePath::from(dir.path().join(NAME));
+        assert_eq!(
+            path.to_string(),
+            format!("`{}`", dir.path().join(NAME).to_string_lossy())
+        );
 
         let db = Database::connect(&path, Duration::from_secs(5))
             .await
@@ -1621,7 +1620,7 @@ mod connect_tests {
         let id = db.insert_mirror_host("deb.example.org", "debian").await;
         db.conn.close().await;
 
-        assert!(path.is_file(), "the database lives at {}", path.display());
+        assert!(path.is_file(), "the database lives at {path}");
         for entry in std::fs::read_dir(dir.path()).expect("read_dir") {
             let name = entry.expect("dir entry").file_name();
             assert!(

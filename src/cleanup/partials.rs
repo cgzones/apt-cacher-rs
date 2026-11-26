@@ -5,6 +5,7 @@
 //! only through `partial_claim::reap_unclaimed`, which skips a path a download
 //! claims and re-checks the file under the claim lock.
 
+use crate::cache_paths::CachePath;
 use std::fs::Metadata;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -113,8 +114,8 @@ pub(super) async fn cleanup_tmp_dir(
             true
         } else {
             debug!(
-                "Keeping unexpected tmp entry `{}` (not yet past foreign cutoff)",
-                entry.path().display()
+                "Keeping unexpected tmp entry {} (not yet past foreign cutoff)",
+                entry.path()
             );
             false
         };
@@ -132,14 +133,13 @@ pub(super) async fn cleanup_tmp_dir(
             EntryKind::File if is_partial => reap_partial(&path, &mdata, cutoffs),
             EntryKind::File => match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
-                    debug!("Removed stale tmp entry `{}`", path.display());
+                    debug!("Removed stale tmp entry {path}");
                     Reaped::Removed(mdata.len())
                 }
                 Err(err) => {
                     metrics::CACHE_IO_FAILURE.increment();
                     error!(
-                        "Failed to remove stale tmp entry `{}`; retaining it:  {}",
-                        path.display(),
+                        "Failed to remove stale tmp entry {path}; retaining it:  {}",
                         ErrorReport(&err)
                     );
                     Reaped::Failed
@@ -193,7 +193,7 @@ impl Reaped {
 ///
 /// A removal carries the length from the final `lstat(2)` under the claim
 /// lock, not from the walk: it is what the unlink took off the disk.
-fn reap_partial(path: &Path, walked: &Metadata, cutoffs: PartialCutoffs) -> Reaped {
+fn reap_partial(path: &CachePath, walked: &Metadata, cutoffs: PartialCutoffs) -> Reaped {
     let reap = tokio::task::block_in_place(|| {
         reap_unclaimed(path, FileId::of(walked), |now| {
             cutoffs.is_stale(now.len(), mtime_of(now))
@@ -201,28 +201,23 @@ fn reap_partial(path: &Path, walked: &Metadata, cutoffs: PartialCutoffs) -> Reap
     });
     match reap {
         Reap::Removed { len } => {
-            debug!("Removed stale tmp entry `{}`", path.display());
+            debug!("Removed stale tmp entry {path}");
             Reaped::Removed(len)
         }
         Reap::Claimed => {
-            debug!(
-                "Keeping stale partial `{}`: a download is using it",
-                path.display()
-            );
+            debug!("Keeping stale partial {path}: a download is using it");
             Reaped::Kept
         }
         Reap::Changed => {
             debug!(
-                "Skipping stale partial `{}`: it was replaced, removed or written to since the walk",
-                path.display()
+                "Skipping stale partial {path}: it was replaced, removed or written to since the walk"
             );
             Reaped::Kept
         }
         Reap::StatFailed(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to stat stale tmp entry `{}` before removing it; retaining it:  {}",
-                path.display(),
+                "Failed to stat stale tmp entry {path} before removing it; retaining it:  {}",
                 ErrorReport(&err)
             );
             Reaped::Failed
@@ -230,8 +225,7 @@ fn reap_partial(path: &Path, walked: &Metadata, cutoffs: PartialCutoffs) -> Reap
         Reap::RemoveFailed(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to remove stale tmp entry `{}`; retaining it:  {}",
-                path.display(),
+                "Failed to remove stale tmp entry {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
             Reaped::Failed
@@ -253,6 +247,7 @@ pub(super) struct TmpReap {
 
 #[cfg(test)]
 mod tests {
+    use crate::cache_paths::CachePath;
     use std::fs::{FileTimes, set_times};
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -338,7 +333,7 @@ mod tests {
         let tmp = dir.path();
         let now = SystemTime::now();
         plant_file(tmp, "resumed.partial", b"resume", now, PARTIAL_MAX_AGE * 2);
-        let claim = PartialClaim::acquire(tmp.join("resumed.partial")).expect("unclaimed");
+        let claim = PartialClaim::acquire(tmp.join("resumed.partial").into()).expect("unclaimed");
 
         let reaped = cleanup_tmp_dir(dir.path(), tmp, now, PARTIAL_MAX_AGE).await;
         assert_eq!(reaped, TmpReap::default(), "a download is using it");
@@ -361,7 +356,7 @@ mod tests {
     async fn reap_partial_rechecks_the_file_the_walk_judged() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tmp = dir.path();
-        let path = tmp.join("rechecked.partial");
+        let path = CachePath::from(tmp.join("rechecked.partial"));
         let now = SystemTime::now();
         let cutoffs = PartialCutoffs::new(now, PARTIAL_MAX_AGE);
         let stat = || std::fs::symlink_metadata(&path).expect("stat");

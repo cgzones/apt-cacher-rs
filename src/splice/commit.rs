@@ -32,7 +32,7 @@
 
 use std::fmt;
 use std::num::NonZero;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -48,7 +48,7 @@ use crate::integrity::FinishedCacheFile;
 use crate::partial_file::TempPath;
 use crate::precise_instant::PreciseInstant;
 use crate::transfer_error::ReportedDownloadFailure;
-use crate::{metrics, mirror_perf, rate_log};
+use crate::{cache_paths::CachePath, log_value::LogPathExt as _, metrics, mirror_perf, rate_log};
 
 use super::CacheTarget;
 use super::RateTimestamps;
@@ -144,7 +144,7 @@ impl CacheTarget {
 pub(super) struct CommitTail {
     tempfile: FinishedCacheFile,
     temppath: TempPath,
-    dest_path: PathBuf,
+    dest_path: CachePath,
     rbarrier: RenameBarrier,
     conn_details: ConnectionDetails,
     conn_label: ConnLabel,
@@ -386,8 +386,8 @@ fn sync_cache_file(file: &std::fs::File, path: &Path) {
     if let Err(err) = file.sync_all() {
         metrics::CACHE_IO_FAILURE.increment();
         error!(
-            "splice proxy: failed to sync cache file `{}`; committing it to the cache anyway:  {}",
-            path.display(),
+            "splice proxy: failed to sync cache file {}; committing it to the cache anyway:  {}",
+            path.log_path(),
             ErrorReport(&err)
         );
     }

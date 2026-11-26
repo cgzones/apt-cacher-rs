@@ -33,7 +33,7 @@ use std::fmt;
 use std::fs::Metadata;
 use std::hash::BuildHasher as _;
 use std::num::NonZero;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -54,7 +54,7 @@ use crate::{
     cache_layout::{
         ByHashContent, CacheEntryKey, CacheLayout, ConnectionDetails, ResourceKind, dists_debname,
     },
-    cache_paths::CachePaths,
+    cache_paths::{CachePath, CachePaths},
     cache_quota::QuotaReservation,
     cleanup::{Verdict, verify_cache_file},
     database::Database,
@@ -62,6 +62,7 @@ use crate::{
     guards::DownloadWriteLease,
     humanfmt::HumanFmt,
     index_parser::{self, Digest, HashAlgo, ReleaseHeader, StanzaStream, StreamedDigest},
+    log_value::LogPathExt as _,
     metrics,
     mirror_indexes::{self, SuiteIndex},
     partial_file::TempPath,
@@ -194,8 +195,8 @@ fn verify_temp_file(input: &VerifyInput<'_>) -> Result<(), CommitError> {
             Err(err) => {
                 metrics::CACHE_IO_FAILURE.increment();
                 error!(
-                    "Failed to read `{}` for {} verification; discarding the download, not caching:  {}",
-                    input.temp_path.display(),
+                    "Failed to read {} for {} verification; discarding the download, not caching:  {}",
+                    input.temp_path.log_path(),
                     algo.as_str(),
                     ErrorReport(&err),
                 );
@@ -254,9 +255,9 @@ fn reuse_streamed_digest<'a>(
     }
     if on_disk != streamed.bytes {
         error!(
-            "Streamed {} digest of `{}` covered {} bytes but the file holds {}; re-reading the file instead of trusting the digest",
+            "Streamed {} digest of {} covered {} bytes but the file holds {}; re-reading the file instead of trusting the digest",
             algo.as_str(),
-            path.display(),
+            path.log_path(),
             streamed.bytes,
             on_disk,
         );
@@ -284,7 +285,7 @@ fn hash_file(
 
 /// Rename paths and resource identity for `verify_and_rename`.
 pub(crate) struct RenamePlan {
-    pub(crate) dest_path: PathBuf,
+    pub(crate) dest_path: CachePath,
     pub(crate) resource_kind: ResourceKind,
     /// The download's cache entry, shared with its write lease.
     ///
@@ -1240,7 +1241,7 @@ pub(crate) async fn verify_and_rename(
     // operation that cannot exist.
     let file = file.into_std().await;
     // For the rename-failure line of a job that died with the guard.
-    let temp_path = guard.to_path_buf();
+    let temp_path = guard.clone();
 
     // Set just before the rename, so a job that dies is attributed to the
     // step it died in: the two keep their distinct messages and variants.
@@ -1259,8 +1260,7 @@ pub(crate) async fn verify_and_rename(
                 Err(err) => {
                     metrics::CACHE_IO_FAILURE.increment();
                     error!(
-                        "Failed to stat temp file `{}` before rename; discarding the download, not caching:  {}",
-                        guard.display(),
+                        "Failed to stat temp file {guard} before rename; discarding the download, not caching:  {}",
                         ErrorReport(&err)
                     );
                     return Err((CommitError::VerifyIo(err), guard));
@@ -1338,9 +1338,8 @@ pub(crate) async fn verify_and_rename(
             // `CACHE_IO_FAILURE`.
             count_cache_failure(io_err);
             error!(
-                "Failed to rename temp file `{}` to `{}`; leaving the download uncached:  {}",
-                temp_path.display(),
-                plan.dest_path.display(),
+                "Failed to rename temp file {temp_path} to {}; leaving the download uncached:  {}",
+                plan.dest_path,
                 ErrorReport(io_err)
             );
         }
@@ -1456,8 +1455,8 @@ fn schedule_ingest(file: &IndexFile<'_>) -> bool {
         Admission::Refused => {
             metrics::INGEST_SKIPPED_QUEUE_FULL.increment();
             warn_once_or_debug!(
-                "Skipping registry ingest of index `{}` for host {authority} mirror {mirror_path} (ingest queue full); retrying on its next request",
-                file.path.display(),
+                "Skipping registry ingest of index {} for host {authority} mirror {mirror_path} (ingest queue full); retrying on its next request",
+                file.path.log_path(),
             );
             return false;
         }
@@ -1632,7 +1631,7 @@ async fn ingest_cached_suite(
     } else {
         format!("{mirror_path}/dists/{distribution}")
     };
-    let mut release: Option<(PathBuf, String, Option<i64>)> = None;
+    let mut release: Option<(CachePath, String, Option<i64>)> = None;
     for leaf in ["InRelease", "Release"] {
         let path = cache.entry_file(
             CacheLayout::Dists,
@@ -1646,8 +1645,7 @@ async fn ingest_cached_suite(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 warn!(
-                    "Not using cached index `{}` to register digests at startup:  {}",
-                    path.display(),
+                    "Not using cached index {path} to register digests at startup:  {}",
                     ErrorReport(&err)
                 );
                 continue;
@@ -1776,18 +1774,18 @@ fn log_ingest_result(
         (Err(err), Outcome::Failed) => {
             metrics::INGEST_FAILED_MARKED.increment();
             warn_once_or_debug!(
-                "Failed to ingest index `{}` for host {authority} mirror {mirror_path}; not retried until the file changes:  {}",
-                dest.display(),
+                "Failed to ingest index {} for host {authority} mirror {mirror_path}; not retried until the file changes:  {}",
+                dest.log_path(),
                 ErrorReport(err),
             );
         }
         (Err(err), Outcome::Ingested | Outcome::Retry) => warn_once_or_debug!(
-            "Failed to ingest index `{}` for host {authority} mirror {mirror_path}; retrying on its next request:  {}",
-            dest.display(),
+            "Failed to ingest index {} for host {authority} mirror {mirror_path}; retrying on its next request:  {}",
+            dest.log_path(),
             ErrorReport(err),
         ),
         // Sync point for `wait_for_log("Index ingestion completed")`; keep the wording stable.
-        (Ok(()), _) => debug!("Index ingestion completed for `{}`", dest.display()),
+        (Ok(()), _) => debug!("Index ingestion completed for {}", dest.log_path()),
     }
 }
 
@@ -2125,8 +2123,8 @@ async fn ingest_packages_file(
     let mut stanzas = StanzaStream::new(
         reader,
         index_parser::Stanza::new_sha256_only().with_source(format!(
-            "{authority}/{mirror_path} index `{}`",
-            path.display(),
+            "{authority}/{mirror_path} index {}",
+            path.log_path(),
         )),
     );
     let mut pending = PendingDigests::default();
@@ -2144,8 +2142,8 @@ async fn ingest_packages_file(
             Err(err) => {
                 pending.flush(registry, authority, mirror_path);
                 warn_once_or_debug!(
-                    "Failed to read `{}` during Packages ingestion (may exceed size/line limits); aborting the ingest of this index:  {}",
-                    path.display(),
+                    "Failed to read {} during Packages ingestion (may exceed size/line limits); aborting the ingest of this index:  {}",
+                    path.log_path(),
                     ErrorReport(&err),
                 );
                 return Err(err);
@@ -2264,8 +2262,8 @@ async fn ingest_release_file(
     .collect();
     if !registry.insert_release(authority, mirror_path, release_dir, date, &slots) {
         debug!(
-            "Not registering index `{}` for host {authority} mirror {mirror_path}; a newer Release/InRelease of `{release_dir}` is already registered",
-            path.display(),
+            "Not registering index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of `{release_dir}` is already registered",
+            path.log_path(),
         );
     }
     Ok(SuiteIndex {
@@ -2335,6 +2333,7 @@ mod tests {
     use crate::fs_open::nofollow_options;
     use crate::test_support::{gzip, structured_mirror};
     use std::io::Write as _;
+    use std::path::PathBuf;
 
     fn temp_file_with(content: &[u8]) -> tempfile::NamedTempFile {
         let mut f = tempfile::NamedTempFile::new().expect("create temp file");

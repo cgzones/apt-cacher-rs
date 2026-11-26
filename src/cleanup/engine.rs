@@ -11,7 +11,7 @@ use tracing::{debug, error, info, trace, warn};
 use crate::{
     AppState,
     cache_layout::CacheLayout,
-    cache_paths::CachePaths,
+    cache_paths::{CachePath, CachePaths},
     cache_quota::accounted_size,
     cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker},
     config::Config,
@@ -360,10 +360,10 @@ async fn run_partials_unit(unit: &PartialsUnit, ctx: &MirrorCtx<'_>) -> UnitStat
 
     if reaped.entries > 0 {
         info!(
-            "Removed {} stale tmp entries ({}) for mirror {mirror} in `{}`",
+            "Removed {} stale tmp entries ({}) for mirror {mirror} in {}",
             reaped.entries,
             HumanFmt::Size(reaped.bytes),
-            unit.root.display()
+            unit.root
         );
     }
 
@@ -380,8 +380,8 @@ async fn run_metadata_unit(unit: &MetadataUnit, ctx: &MirrorCtx<'_>) -> UnitStat
     let mirror = ctx.mirror;
 
     debug!(
-        "Sweeping aged index metadata for mirror {mirror} in `{}`",
-        unit.root.display()
+        "Sweeping aged index metadata for mirror {mirror} in {}",
+        unit.root
     );
 
     let swept = sweep_aged_metadata(&ctx.config.cache_directory, unit, ctx.now, mirror).await;
@@ -485,7 +485,7 @@ static BYHASH_WALK: WalkContext = WalkContext {
 )]
 async fn sweep_byhash_dir(
     cache_root: &Path,
-    byhash_path: &Path,
+    byhash_path: &CachePath,
     reference: Option<&ByHashReferenceSet>,
     grace: Duration,
     backstop: Duration,
@@ -1066,7 +1066,7 @@ mod tests {
     ) -> UnitStats {
         sweep_byhash_dir(
             dir,
-            dir,
+            &dir.into(),
             reference,
             Duration::from_secs(3 * DAY),
             Duration::from_secs(90 * DAY),
@@ -1136,7 +1136,7 @@ mod tests {
             }
             let references = build_byhash_reference_set(
                 releases.path(),
-                releases.path(),
+                &releases.path().into(),
                 CacheLayout::DistsByHash,
                 &["stable", "sid"],
             )

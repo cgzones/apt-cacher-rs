@@ -9,7 +9,7 @@
 
 use std::{os::unix::fs::MetadataExt as _, path::Path, time::Duration};
 
-use crate::{error::ErrorReport, metrics, warn_once_or_debug};
+use crate::{error::ErrorReport, log_value::LogPathExt as _, metrics, warn_once_or_debug};
 
 pub(crate) const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -41,8 +41,8 @@ fn listed_fds(dir: &Path) -> Option<u64> {
         Ok(entries) => entries,
         Err(err) => {
             warn_once_or_debug!(
-                "Failed to list `{}`; the dashboard reports the open file descriptors as N/A:  {}",
-                dir.display(),
+                "Failed to list {}; the dashboard reports the open file descriptors as N/A:  {}",
+                dir.log_path(),
                 ErrorReport(&err)
             );
             return None;

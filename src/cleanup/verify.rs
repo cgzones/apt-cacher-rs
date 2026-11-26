@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use crate::cache_paths::CachePath;
+use std::path::Path;
 
 use crate::fs_open::{
     hint_sequential_read, is_non_regular_errno, nofollow_nonblock_options, release_page_cache,
@@ -168,7 +169,7 @@ static VERIFY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 /// mirrors' microsecond marker checks. The hash job keeps the descriptor the
 /// first job opened, so its type and identity checks still hold for the file
 /// it reads.
-pub(crate) async fn verify_cache_file(path: PathBuf, expected: Digest) -> Verdict {
+pub(crate) async fn verify_cache_file(path: CachePath, expected: Digest) -> Verdict {
     let (opened, path, expected) = match tokio::task::spawn_blocking(move || {
         let opened = open_and_check_marker(&path, &expected);
         (opened, path, expected)

@@ -30,16 +30,17 @@
 use std::{
     fs::Metadata,
     os::unix::fs::MetadataExt as _,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, LazyLock},
 };
 
+use crate::cache_paths::CachePath;
 use hashbrown::HashSet;
 
 /// The partial paths some download currently owns. Held across cleanup's
 /// whole check-and-unlink, so it is a sync mutex taken for syscall-short
 /// sections only, never across an `.await`.
-static CLAIMED: LazyLock<parking_lot::Mutex<HashSet<PathBuf>>> =
+static CLAIMED: LazyLock<parking_lot::Mutex<HashSet<CachePath>>> =
     LazyLock::new(|| parking_lot::Mutex::new(HashSet::new()));
 
 /// A download's ownership of its `.partial` path. Cloning shares the one
@@ -48,14 +49,14 @@ static CLAIMED: LazyLock<parking_lot::Mutex<HashSet<PathBuf>>> =
 pub(crate) struct PartialClaim(Arc<Claimed>);
 
 struct Claimed {
-    path: PathBuf,
+    path: CachePath,
 }
 
 impl PartialClaim {
     /// `None` when another download still owns `path`. Blocks for at most
     /// one of cleanup's unlinks ([`reap_unclaimed`]).
     #[must_use]
-    pub(crate) fn acquire(path: PathBuf) -> Option<Self> {
+    pub(crate) fn acquire(path: CachePath) -> Option<Self> {
         if !CLAIMED.lock().insert(path.clone()) {
             return None;
         }
@@ -63,7 +64,7 @@ impl PartialClaim {
     }
 
     #[must_use]
-    pub(crate) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &CachePath {
         &self.0.path
     }
 }
@@ -161,6 +162,7 @@ pub(crate) fn reap_unclaimed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn plant(dir: &tempfile::TempDir, name: &str) -> (PathBuf, FileId) {
         let path = dir.path().join(name);
@@ -173,7 +175,7 @@ mod tests {
     fn a_claimed_path_is_not_reaped() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (path, id) = plant(&dir, "a.partial");
-        let claim = PartialClaim::acquire(path.clone()).expect("unclaimed");
+        let claim = PartialClaim::acquire(path.clone().into()).expect("unclaimed");
 
         assert!(matches!(reap_unclaimed(&path, id, |_| true), Reap::Claimed));
         assert!(path.exists(), "a download owns it");
@@ -194,7 +196,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("e.partial");
         assert!(!is_claimed(&path));
-        let claim = PartialClaim::acquire(path.clone()).expect("unclaimed");
+        let claim = PartialClaim::acquire(path.clone().into()).expect("unclaimed");
         assert!(is_claimed(&path));
         drop(claim);
         assert!(!is_claimed(&path));
@@ -204,13 +206,16 @@ mod tests {
     fn a_path_is_claimed_once() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("b.partial");
-        let claim = PartialClaim::acquire(path.clone()).expect("unclaimed");
+        let claim = PartialClaim::acquire(path.clone().into()).expect("unclaimed");
         assert!(
-            PartialClaim::acquire(path.clone()).is_none(),
+            PartialClaim::acquire(path.clone().into()).is_none(),
             "a second claim is refused, not a panic"
         );
         drop(claim);
-        assert!(PartialClaim::acquire(path).is_some(), "released on drop");
+        assert!(
+            PartialClaim::acquire(path.into()).is_some(),
+            "released on drop"
+        );
     }
 
     #[test]

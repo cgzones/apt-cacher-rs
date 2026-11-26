@@ -30,6 +30,7 @@ use crate::{
     healthcheck::{CHECK_TIMEOUT, ProbeSlot, ProbedSpace, probe_filesystem_space},
     humanfmt::HumanFmt,
     integrity,
+    log_value::LogPathExt as _,
     main_loop::LISTEN_ADDR,
     mem_usage::{self, Footprint, ProcessMemory},
     metrics, mirror_health, mirror_indexes, mirror_perf,
@@ -236,16 +237,16 @@ where
         ProbedSpace::Measured(space) => space.map(|space| space.free_bytes),
         ProbedSpace::TimedOut => {
             warn_once_or_debug!(
-                "Failed to measure the free space of the filesystem holding `{}` within {}; showing it as unknown on the dashboard",
-                cache_dir.display(),
+                "Failed to measure the free space of the filesystem holding {} within {}; showing it as unknown on the dashboard",
+                cache_dir.log_path(),
                 HumanFmt::Time(CHECK_TIMEOUT)
             );
             None
         }
         ProbedSpace::StillBlocked => {
             warn_once_or_debug!(
-                "Failed to measure the free space of the filesystem holding `{}`: an earlier statvfs(3) of it has not returned; showing it as unknown on the dashboard",
-                cache_dir.display()
+                "Failed to measure the free space of the filesystem holding {}: an earlier statvfs(3) of it has not returned; showing it as unknown on the dashboard",
+                cache_dir.log_path()
             );
             None
         }
@@ -343,8 +344,8 @@ async fn gather_dashboard_data(appstate: &AppState) -> DashboardData {
         Ok(data) => Some(data.len()),
         Err(err) => {
             error!(
-                "Failed to stat the database file `{}`; reporting its size as unknown on the dashboard:  {}",
-                rd.config.database_path.display(),
+                "Failed to stat the database file {}; reporting its size as unknown on the dashboard:  {}",
+                rd.config.database_path,
                 ErrorReport(&err)
             );
             None

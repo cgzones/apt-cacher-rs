@@ -77,8 +77,8 @@ use tracing::{debug, error, info, trace};
 
 use crate::{
     client_info::ClientInfo, error::ErrorReport, healthcheck::filesystem_space, humanfmt::HumanFmt,
-    metrics, partial_claim::PartialClaim, sticky, upstream_head::ContentLength, warn_once_or_debug,
-    warn_once_or_info,
+    log_value::LogPathExt as _, metrics, partial_claim::PartialClaim, sticky,
+    upstream_head::ContentLength, warn_once_or_debug, warn_once_or_info,
 };
 
 #[derive(Debug)]
@@ -148,8 +148,8 @@ pub(crate) fn partial_len(path: &Path) -> u64 {
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to stat partial file `{}`; taking its size as 0 until the next cleanup reconcile:  {}",
-                path.display(),
+                "Failed to stat partial file {}; taking its size as 0 until the next cleanup reconcile:  {}",
+                path.log_path(),
                 ErrorReport(&err)
             );
             0
@@ -512,8 +512,8 @@ impl CacheQuota {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 warn_once_or_debug!(
-                    "Failed to join the free-space probe of the cache filesystem `{}`; admitting downloads by the previous sample:  {}",
-                    headroom.cache_dir.display(),
+                    "Failed to join the free-space probe of the cache filesystem {}; admitting downloads by the previous sample:  {}",
+                    headroom.cache_dir.log_path(),
                     ErrorReport(&err)
                 );
             }
@@ -522,8 +522,8 @@ impl CacheQuota {
                 // later requests do not wait, so this fires once per
                 // stranded probe.
                 warn_once_or_info!(
-                    "Failed to sample the free space of the cache filesystem `{}` within {}; admitting downloads by the previous sample until the probe returns",
-                    headroom.cache_dir.display(),
+                    "Failed to sample the free space of the cache filesystem {} within {}; admitting downloads by the previous sample until the probe returns",
+                    headroom.cache_dir.log_path(),
                     HumanFmt::Time(timeout)
                 );
             }
@@ -966,9 +966,9 @@ impl Drop for QuotaReservation {
             && kept > 0
         {
             debug!(
-                "Keeping {} of partial `{}` accounted towards the cache size",
+                "Keeping {} of partial {} accounted towards the cache size",
                 HumanFmt::Size(kept),
-                partial.claim.path().display()
+                partial.claim.path()
             );
         }
     }
@@ -1258,7 +1258,7 @@ mod tests {
     }
 
     fn reserved(path: &Path, adopted: u64) -> ReservedPartial {
-        let claim = PartialClaim::acquire(path.to_path_buf()).expect("unclaimed partial");
+        let claim = PartialClaim::acquire(path.into()).expect("unclaimed partial");
         ReservedPartial::new(claim, adopted)
     }
 

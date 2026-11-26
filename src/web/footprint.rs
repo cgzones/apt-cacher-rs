@@ -33,18 +33,14 @@
 //! 4 KiB rounding, the rows' sum can differ from the quota's cache size by
 //! downloads in flight and the age of either figure.
 
-use std::{
-    collections::BTreeMap,
-    ops::Bound,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, ops::Bound, path::Path};
 
 use hashbrown::HashMap;
 use tracing::trace;
 
 use crate::{
     cache_layout::CacheLayout,
-    cache_paths::{CachePaths, MirrorSite},
+    cache_paths::{CachePath, CachePaths, MirrorSite},
     cache_tree::{DirRole, Level, classify_dir, is_unexpected_file},
     cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, Walker},
     deb_mirror::MirrorKind,
@@ -54,7 +50,7 @@ use super::tables::DirStats;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Root {
-    path: PathBuf,
+    path: CachePath,
     level: Level,
 }
 
@@ -64,11 +60,11 @@ struct Root {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Footprint {
     /// The host directory every root lies in; the confinement base.
-    host_dir: PathBuf,
+    host_dir: CachePath,
     roots: Vec<Root>,
     /// Every other root strictly inside one of `roots`, sorted: a walk does
     /// not enter them, and the directories above them are containers.
-    boundaries: Vec<PathBuf>,
+    boundaries: Vec<CachePath>,
 }
 
 impl Footprint {
@@ -77,14 +73,14 @@ impl Footprint {
     #[cfg(test)]
     pub(super) fn with_host_dir(host_dir: &str) -> Self {
         Self {
-            host_dir: PathBuf::from(host_dir),
+            host_dir: CachePath::from(host_dir),
             ..Self::default()
         }
     }
 
     /// Whether `dir` is a container: some boundary lies strictly below it.
     fn contains_boundary(&self, dir: &Path) -> bool {
-        let next = self.boundaries.partition_point(|b| b.as_path() <= dir);
+        let next = self.boundaries.partition_point(|b| b.as_ref() <= dir);
         self.boundaries
             .get(next)
             .is_some_and(|boundary| boundary.starts_with(dir))
@@ -106,7 +102,7 @@ pub(super) fn plan_footprints(
 
     // Per host directory, every root by path: the sort order puts a root's
     // descendants right behind it (`Path` compares by component).
-    let mut hosts: HashMap<PathBuf, BTreeMap<PathBuf, Owner>> = HashMap::new();
+    let mut hosts: HashMap<CachePath, BTreeMap<CachePath, Owner>> = HashMap::new();
     // Mirror directories first, so a flat directory coinciding with one
     // finds its owner already in place.
     for (row, (site, kind)) in rows.iter().enumerate() {
@@ -146,7 +142,7 @@ pub(super) fn plan_footprints(
             });
             footprint.boundaries.extend(
                 roots
-                    .range::<Path, _>((Bound::Excluded(path.as_path()), Bound::Unbounded))
+                    .range::<Path, _>((Bound::Excluded(path.as_ref()), Bound::Unbounded))
                     .map(|(inner, _)| inner)
                     .take_while(|inner| inner.starts_with(path))
                     .cloned(),
@@ -193,10 +189,7 @@ pub(super) async fn walk_footprint(footprint: &Footprint) -> DirStats {
                 EntryKind::Dir => {
                     let path = entry.path();
                     if footprint.boundaries.binary_search(&path).is_ok() {
-                        trace!(
-                            "Skipping `{}` for the dashboard: another mirror's directory",
-                            path.display()
-                        );
+                        trace!("Skipping {path} for the dashboard: another mirror's directory");
                         continue;
                     }
                     match classify_dir(entry.tag(), entry.name()) {

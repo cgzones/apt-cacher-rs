@@ -17,7 +17,6 @@
 use std::{
     io::ErrorKind,
     os::{fd::AsFd as _, unix::fs::MetadataExt as _},
-    path::Path,
     sync::Arc,
 };
 #[cfg(feature = "hyper")]
@@ -62,6 +61,7 @@ use crate::{
         CacheMiss, CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason,
     },
     cache_metadata::{self},
+    cache_paths::CachePath,
     client_counter,
     client_info::ClientInfo,
     connect_tunnel::{
@@ -1121,8 +1121,7 @@ async fn try_sendfile_request(
                 // A symlink or directory at the path is a non-regular entry.
                 count_cache_failure(&err);
                 error!(
-                    "Failed to open cached file `{}` for client {client}; returning 500:  {}",
-                    cache_path.display(),
+                    "Failed to open cached file {cache_path} for client {client}; returning 500:  {}",
                     ErrorReport(&err)
                 );
                 return ZeroCopyResult::Invalid {
@@ -1317,7 +1316,7 @@ pub(crate) enum SendfileResult {
 pub(crate) async fn serve_file_via_sendfile(
     conn: ClientConn<'_>,
     conn_details: &ConnectionDetails,
-    source: (tokio::fs::File, Option<std::fs::Metadata>, &Path),
+    source: (tokio::fs::File, Option<std::fs::Metadata>, &CachePath),
     headers: RangeRequestHeaders<'_>,
     prefetched_upstream_metadata: Option<&cache_metadata::UpstreamMetadata>,
 ) -> SendfileResult {
@@ -1364,7 +1363,7 @@ pub(crate) async fn serve_file_via_sendfile(
 
 struct ServeSource<'a> {
     file: &'a tokio::fs::File,
-    path: &'a Path,
+    path: &'a CachePath,
     /// The representation's full size, which the client's `Range` resolves
     /// against: the file's length, or for a download still in flight the
     /// size it will reach.
@@ -2048,7 +2047,7 @@ async fn sendfile_transfer(
 pub(crate) async fn async_sendfile_unfinished(
     socket: &TcpStream,
     file: &tokio::fs::File,
-    file_path: &Path,
+    file_path: &CachePath,
     content_start: u64,
     content_length: u64,
     receiver: tokio::sync::watch::Receiver<()>,
@@ -2074,7 +2073,7 @@ pub(crate) async fn async_sendfile_unfinished(
 async fn sendfile_unfinished_transfer(
     socket: &TcpStream,
     file: &tokio::fs::File,
-    file_path: &Path,
+    file_path: &CachePath,
     (content_start, content_length): (u64, u64),
     mut receiver: tokio::sync::watch::Receiver<()>,
     status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
@@ -2178,8 +2177,7 @@ async fn sendfile_unfinished_transfer(
                     // Repeated EOF with metadata still claiming available
                     // bytes would retry without that wait.
                     warn_once!(
-                        "sendfile: EOF at offset {file_offset} for `{}` while the download is still in progress ({} bytes owed), retrying",
-                        file_path.display(),
+                        "sendfile: EOF at offset {file_offset} for {file_path} while the download is still in progress ({} bytes owed), retrying",
                         sendable - transferred
                     );
                 }

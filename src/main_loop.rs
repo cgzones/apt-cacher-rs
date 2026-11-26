@@ -53,7 +53,9 @@ use crate::{
     fd_usage, flat_blocklist, global_config, global_webif_hosts,
     healthcheck::{self, filesystem_space},
     humanfmt::HumanFmt,
-    integrity, metrics,
+    integrity,
+    log_value::LogPathExt as _,
+    metrics,
     request_dispatch::ClientAcls,
     runtime_details,
     sqlite_error::SqlxErrorReport,
@@ -134,8 +136,8 @@ pub(crate) async fn main_loop(
         .await
         .inspect_err(|err| {
             error!(
-                "Failed to open database `{}`; aborting startup:  {}",
-                config.database_path.display(),
+                "Failed to open database {}; aborting startup:  {}",
+                config.database_path,
                 SqlxErrorReport(err)
             );
         })
@@ -146,8 +148,8 @@ pub(crate) async fn main_loop(
         .await
         .inspect_err(|err| {
             error!(
-                "Failed to initialize database `{}`; aborting startup:  {}",
-                config.database_path.display(),
+                "Failed to initialize database {}; aborting startup:  {}",
+                config.database_path,
                 SqlxErrorReport(err)
             );
         })
@@ -262,8 +264,8 @@ pub(crate) async fn main_loop(
         match tokio::fs::symlink_metadata(&legacy_flat).await {
             Ok(md) if md.file_type().is_dir() => {
                 warn!(
-                    "Legacy pre-fix flat cache directory `{}` is now unreachable (flat files moved to `<host>/flat/<mirror_path>/`); inspect and remove to reclaim disk space",
-                    legacy_flat.display(),
+                    "Legacy pre-fix flat cache directory {} is now unreachable (flat files moved to `<host>/flat/<mirror_path>/`); inspect and remove to reclaim disk space",
+                    legacy_flat,
                 );
             }
             // A non-directory there is a stray the cache walk reports.
@@ -274,8 +276,8 @@ pub(crate) async fn main_loop(
                 // Once-gated: an unreadable cache root would otherwise emit
                 // one line per registered mirror, all naming the same cause.
                 warn_once_or_debug!(
-                    "Failed to probe the legacy flat cache directory `{}`; cannot tell whether it holds reclaimable files:  {}",
-                    legacy_flat.display(),
+                    "Failed to probe the legacy flat cache directory {}; cannot tell whether it holds reclaimable files:  {}",
+                    legacy_flat,
                     ErrorReport(&err)
                 );
             }
@@ -343,8 +345,8 @@ pub(crate) async fn main_loop(
 
                 if let Some(detail) = healthcheck::low_inodes_detail(space.and_then(|s| s.inodes)) {
                     warn!(
-                        "Cache filesystem `{}` is running out of inodes ({detail}); cache writes will fail with ENOSPC while disk space still looks free",
-                        rd.config.cache_directory.display()
+                        "Cache filesystem {} is running out of inodes ({detail}); cache writes will fail with ENOSPC while disk space still looks free",
+                        rd.config.cache_directory.log_path()
                     );
                 }
             }
@@ -551,7 +553,7 @@ pub(crate) async fn main_loop(
             },
             _ = usr1_signal.recv() => {
                 if let Some(reopen) = OUTPUT_LOG_REOPEN.get() {
-                    info!("SIGUSR1 received, requesting reopen of log file `{}`...", reopen.path.display());
+                    info!("SIGUSR1 received, requesting reopen of log file {}...", reopen.path.log_path());
                     reopen.request_reopen();
                 } else {
                     info!("Ignoring SIGUSR1 because logging is set to console");

@@ -14,7 +14,6 @@
 //! [`ActiveDownloads::upstream_slots`] are two different numbers.
 
 use std::num::NonZero;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use hashbrown::{Equivalent, HashMap, hash_map::EntryRef};
@@ -32,7 +31,7 @@ use crate::mem_usage::{ARC_HEADER, Footprint};
 use crate::passthrough_limiter;
 use crate::transfer_error::{DeliveryFailure, DownloadFailure, InternalError};
 use crate::upstream_head::{ContentLength, RejectReason};
-use crate::{global_config, metrics, verify_throttle, warn_once_or_info};
+use crate::{cache_paths::CachePath, global_config, metrics, verify_throttle, warn_once_or_info};
 
 /// Why an originator ended its registry entry without downloading anything:
 /// it answered its client from the upstream's head or from its own policy.
@@ -143,7 +142,7 @@ pub(crate) enum ActiveDownloadStatus {
     /// joiners, avoiding xattr reads on the temp file while it is still
     /// being written.
     Download {
-        path: PathBuf,
+        path: CachePath,
         content_length: ContentLength,
         rx: tokio::sync::watch::Receiver<()>,
         meta: Arc<UpstreamMetadata>,
@@ -154,7 +153,7 @@ pub(crate) enum ActiveDownloadStatus {
     /// rename. The watch sender is already dropped, so this is what late
     /// joiners see after `RecvError`.
     Verifying {
-        path: PathBuf,
+        path: CachePath,
         meta: Arc<UpstreamMetadata>,
     },
     /// Rename-completed (or revalidation-confirmed) cached file. `meta` is
@@ -162,7 +161,7 @@ pub(crate) enum ActiveDownloadStatus {
     /// a volatile-revalidation 304); readers then fall through to the
     /// [`crate::cache_metadata`] cache, which lazy-loads from xattrs.
     Finished {
-        path: PathBuf,
+        path: CachePath,
         meta: Option<Arc<UpstreamMetadata>>,
     },
     Aborted(AbortReason),
@@ -240,7 +239,7 @@ pub(crate) enum Serveable {
     /// tailing `rx` for progress pings.
     InProgress {
         file: tokio::fs::File,
-        path: PathBuf,
+        path: CachePath,
         content_length: ContentLength,
         rx: tokio::sync::watch::Receiver<()>,
         meta: Arc<UpstreamMetadata>,
@@ -250,7 +249,7 @@ pub(crate) enum Serveable {
     /// produced by `InitBarrier::finished` (see `ActiveDownloadStatus`).
     Complete {
         file: tokio::fs::File,
-        path: PathBuf,
+        path: CachePath,
         meta: Option<Arc<UpstreamMetadata>>,
     },
 }
@@ -339,7 +338,7 @@ pub(crate) async fn await_serveable(
     /// the caller. Any other failure is counted and logged here.
     async fn open(
         what: &str,
-        path: &std::path::Path,
+        path: &CachePath,
         conn_details: &ConnectionDetails,
     ) -> Result<Option<tokio::fs::File>, JoinFailure> {
         match nofollow_nonblock_options()
@@ -352,8 +351,7 @@ pub(crate) async fn await_serveable(
             Err(err) => {
                 count_cache_failure(&err);
                 error!(
-                    "Failed to open {what} file `{}` for joining client {}; returning 500:  {}",
-                    path.display(),
+                    "Failed to open {what} file {path} for joining client {}; returning 500:  {}",
                     conn_details.client,
                     ErrorReport(&err)
                 );
@@ -364,14 +362,9 @@ pub(crate) async fn await_serveable(
 
     /// Removed since it was published (cleanup evicting a finished file): a
     /// concurrent removal, not an I/O failure, so it counts nothing.
-    fn vanished(
-        what: &str,
-        path: &std::path::Path,
-        conn_details: &ConnectionDetails,
-    ) -> JoinFailure {
+    fn vanished(what: &str, path: &CachePath, conn_details: &ConnectionDetails) -> JoinFailure {
         info!(
-            "The {what} file `{}` vanished before joining client {} could open it; returning 500",
-            path.display(),
+            "The {what} file {path} vanished before joining client {} could open it; returning 500",
             conn_details.client,
         );
         JoinFailure::CacheAccess
@@ -911,7 +904,7 @@ mod tests {
         let (_tx, rx) = tokio::sync::watch::channel(());
         let meta = Arc::new(UpstreamMetadata::default());
         let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Download {
-            path: path.clone(),
+            path: path.clone().into(),
             content_length: ContentLength::Exact(crate::nonzero!(1)),
             rx,
             meta: Arc::clone(&meta),
@@ -935,7 +928,7 @@ mod tests {
             };
             let writer = async {
                 *status.write().await = ActiveDownloadStatus::Verifying {
-                    path: path.clone(),
+                    path: path.clone().into(),
                     meta: Arc::clone(&meta),
                 };
             };

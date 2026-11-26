@@ -24,6 +24,7 @@
 //! `FromStr<Err = String>` on a type in this module (see `BindOverride`);
 //! infallible ones via `From<String>` (see `LogDestination`).
 
+use crate::log_value::LogPathExt as _;
 use std::{
     borrow::Cow,
     cmp::Ordering,
@@ -50,7 +51,7 @@ use crate::nonzero;
 /// [`std::error::Error::source`], so log it via [`crate::error::ErrorReport`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
-    #[error("Failed to read file `{}`", path.display())]
+    #[error("Failed to read file {}", path.log_path())]
     Read {
         path: PathBuf,
         source: std::io::Error,
@@ -695,6 +696,44 @@ impl From<String> for LogDestination {
     }
 }
 
+/// SQLite's native filename. Display adds the delimiters used in diagnostics.
+#[derive(Deserialize, Eq, PartialEq)]
+#[serde(transparent)]
+pub(crate) struct DatabasePath(PathBuf);
+
+impl<T: Into<PathBuf>> From<T> for DatabasePath {
+    fn from(path: T) -> Self {
+        Self(path.into())
+    }
+}
+
+impl AsRef<Path> for DatabasePath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for DatabasePath {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.as_ref()
+    }
+}
+
+impl std::fmt::Display for DatabasePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().log_path().fmt(f)
+    }
+}
+
+// Keep the path in the startup configuration dump in its native debug format.
+impl std::fmt::Debug for DatabasePath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_ref().fmt(f)
+    }
+}
+
 /// A `--bind` command line override of [`Config::bind_addr`] and/or
 /// [`Config::bind_port`].
 ///
@@ -797,7 +836,7 @@ pub(crate) struct Config {
 
     pub(crate) bind_port: NonZero<u16>,
 
-    pub(crate) database_path: PathBuf,
+    pub(crate) database_path: DatabasePath,
 
     pub(crate) cache_directory: PathBuf,
 
@@ -1084,7 +1123,7 @@ impl Default for Config {
             log_file: LogDestination::Console,
             bind_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             bind_port: nonzero!(3142),
-            database_path: PathBuf::from("/var/lib/apt-cacher-rs/apt-cacher-rs.db"),
+            database_path: DatabasePath::from("/var/lib/apt-cacher-rs/apt-cacher-rs.db"),
             cache_directory: PathBuf::from("/var/cache/apt-cacher-rs"),
             database_slow_timeout: Duration::from_secs(2),
             http_timeout: Duration::from_secs(10),
@@ -1359,8 +1398,8 @@ fn is_port(text: &str) -> bool {
 fn warn_if_relative(warnings: &mut Vec<String>, key: &str, path: &Path) {
     if !path.is_absolute() {
         warnings.push(format!(
-            "{key} `{}` is not an absolute path; it resolves against the daemon working directory (`/` under systemd) - use an absolute path",
-            path.display()
+            "{key} {} is not an absolute path; it resolves against the daemon working directory (`/` under systemd) - use an absolute path",
+            path.log_path()
         ));
     }
 }
@@ -1410,7 +1449,7 @@ impl Config {
             config.cache_directory = path;
         }
         if let Some(path) = database_path {
-            config.database_path = path;
+            config.database_path = path.into();
         }
         if let Some(bind) = bind {
             config.apply_bind(bind);
@@ -3515,8 +3554,8 @@ mod test {
             PathBuf::from("/srv/from-cli")
         );
         assert_eq!(
-            loaded.config.database_path,
-            PathBuf::from("/srv/from-cli.db")
+            loaded.config.database_path.as_ref(),
+            Path::new("/srv/from-cli.db")
         );
         assert_eq!(loaded.config.bind_addr, IpAddr::from(Ipv4Addr::LOCALHOST));
         assert_eq!(loaded.config.bind_port, nonzero!(3199_u16));

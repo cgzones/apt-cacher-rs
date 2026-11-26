@@ -11,9 +11,9 @@
 //! pipeline here (see [`HandoffPlan`] for the pairing invariant and the
 //! pipeline stage each variant enters).
 
+use crate::log_value::Quoted;
 use std::{
-    borrow::Cow, convert::Infallible, fmt, os::unix::fs::MetadataExt as _, path::Path,
-    path::PathBuf, sync::Arc,
+    borrow::Cow, convert::Infallible, fmt, os::unix::fs::MetadataExt as _, path::Path, sync::Arc,
 };
 
 use futures_util::StreamExt as _;
@@ -50,6 +50,7 @@ use crate::{
     cache_metadata::{
         self, UpstreamMetadata, ValidatorGates, check_upstream_validators, write_upstream_metadata,
     },
+    cache_paths::CachePath,
     cache_quota::QuotaExceeded,
     channel_body::{ChannelBody, ChannelEvent},
     client_info::ClientInfo,
@@ -713,7 +714,7 @@ where
 /// early is an error, not a clean end of stream.
 struct CachedFileBody {
     reader: tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>,
-    path: PathBuf,
+    path: CachePath,
     remaining: u64,
     terminal: bool,
 }
@@ -723,7 +724,7 @@ struct CachedFileBody {
 const SINGLE_FRAME_MAX: usize = 256 * 1024;
 
 impl CachedFileBody {
-    fn new(file: tokio::fs::File, length: u64, capacity: usize, path: PathBuf) -> Self {
+    fn new(file: tokio::fs::File, length: u64, capacity: usize, path: CachePath) -> Self {
         // Every read of a `tokio::fs::File` is a blocking-pool round trip:
         // seven for a 200 KiB `InRelease` at the default 32 KiB. A body that
         // fits one frame has no later read for the write of the first to
@@ -911,7 +912,7 @@ fn passthrough_response(
 fn serve_unfinished_file(
     conn_details: ConnectionDetails,
     mut file: tokio::fs::File,
-    file_path: PathBuf,
+    file_path: CachePath,
     status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     content_length: ContentLength,
     mut receiver: tokio::sync::watch::Receiver<()>,
@@ -1004,7 +1005,7 @@ async fn serve_cached_file(
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
     mut file: tokio::fs::File,
-    file_path: PathBuf,
+    file_path: CachePath,
     prefetched_upstream_metadata: Option<&UpstreamMetadata>,
     prefetched_local_metadata: Option<std::fs::Metadata>,
 ) -> Response<ProxyCacheBody> {
@@ -1095,8 +1096,7 @@ async fn serve_cached_file(
     {
         metrics::CACHE_IO_FAILURE.increment();
         error!(
-            "Failed to seek cached file `{}` to offset {start}/{file_size}; returning 500:  {}",
-            file_path.display(),
+            "Failed to seek cached file {file_path} to offset {start}/{file_size}; returning 500:  {}",
             ErrorReport(&err)
         );
         return cache_access_failure();
@@ -1207,7 +1207,7 @@ async fn serve_volatile_file(
     conn_details: ConnectionDetails,
     req: Request<Empty<()>>,
     file: tokio::fs::File,
-    file_path: PathBuf,
+    file_path: CachePath,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
     debug_assert_eq!(
@@ -1259,7 +1259,7 @@ async fn serve_volatile_file(
 async fn serve_cache_miss(
     conn_details: ConnectionDetails,
     req: Request<Empty<()>>,
-    cache_path: PathBuf,
+    cache_path: CachePath,
     miss: CacheMiss,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
@@ -1268,10 +1268,7 @@ async fn serve_cache_miss(
             Admission::Originator(origination) => {
                 conn_details.count_fetch_role(FetchRole::Originator);
                 if matches!(miss, CacheMiss::NotFound) {
-                    trace!(
-                        "File {} not found, serving new version...",
-                        cache_path.display()
-                    );
+                    trace!("File {cache_path} not found, serving new version...");
                 }
                 serve_new_file(conn_details, origination, req, miss, cache_path, appstate).await
             }
@@ -1281,7 +1278,7 @@ async fn serve_cache_miss(
                     CacheMiss::NotFound => {
                         trace!(
                             "File {} not found, serving in-download version...",
-                            cache_path.display()
+                            cache_path
                         );
                         debug!(
                             "Serving file {} already in download from mirror {} for client {}...",
@@ -1469,7 +1466,7 @@ async fn download_file(
     // reads a missing directory as "no file to overwrite", which is right.
     let dest_file_path = conn_details.cache_file_path();
 
-    debug!("Saving downloaded file to `{}`", dest_file_path.display());
+    debug!("Saving downloaded file to {dest_file_path}");
 
     let total_bytes = resume_offset + bytes;
 
@@ -1486,16 +1483,14 @@ async fn download_file(
             match dest_file_path.try_exists() {
                 Ok(true) => {
                     warn!(
-                        "Target file `{}` already exists; overwriting{}",
-                        dest_file_path.display(),
+                        "Target file {dest_file_path} already exists; overwriting{}",
                         conn_details.alias_suffix()
                     );
                 }
                 Ok(false) => {}
                 Err(err) => {
                     warn!(
-                        "Failed to check if `{}` exists; continuing with the rename:  {}",
-                        dest_file_path.display(),
+                        "Failed to check if {dest_file_path} exists; continuing with the rename:  {}",
                         ErrorReport(&err)
                     );
                 }
@@ -1661,10 +1656,6 @@ struct LoggedHeaderValue<'a> {
 }
 
 impl fmt::Display for LoggedHeaderValue<'_> {
-    #[expect(
-        clippy::use_debug,
-        reason = "a header value may not be UTF-8; its `Debug` escapes the bytes"
-    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Header names are lowercase.
         const CREDENTIAL_FRAGMENTS: [&str; 8] = [
@@ -1675,9 +1666,9 @@ impl fmt::Display for LoggedHeaderValue<'_> {
             .iter()
             .any(|fragment| name.as_str().contains(fragment))
         {
-            f.write_str("<redacted>")
+            Quoted("<redacted>").fmt(f)
         } else {
-            write!(f, "{value:?}")
+            Quoted(format_args!("{value:?}")).fmt(f)
         }
     }
 }
@@ -1690,7 +1681,7 @@ async fn serve_new_file(
     origination: Origination,
     req: Request<Empty<()>>,
     miss: CacheMiss,
-    cache_path: PathBuf,
+    cache_path: CachePath,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
     let status = Arc::clone(&origination.status);
@@ -1838,7 +1829,7 @@ async fn serve_new_file_worker(
     status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     req: &Request<Empty<()>>,
     miss: CacheMiss,
-    cache_path: PathBuf,
+    cache_path: CachePath,
     appstate: &AppState,
 ) -> Result<(Settled, Response<ProxyCacheBody>), DownloadFailure> {
     // TODO: upstream constant
@@ -1870,7 +1861,7 @@ async fn serve_new_file_worker(
             _ => {
                 metrics::UNHANDLED_REQUEST_HEADERS.increment();
                 warn_once_or_info!(
-                    "Unhandled HTTP header `{name}` with value `{}` in request from client {}; not forwarding it upstream",
+                    "Unhandled HTTP header `{name}` with value {} in request from client {}; not forwarding it upstream",
                     LoggedHeaderValue { name, value },
                     conn_details.client
                 );
@@ -2003,8 +1994,7 @@ async fn serve_new_file_worker(
         && head.status != StatusCode::NOT_MODIFIED
     {
         debug!(
-            "File `{}` did not revalidate (status={})",
-            file_path.display(),
+            "File {file_path} did not revalidate (status={})",
             head.status
         );
     }
@@ -2321,7 +2311,7 @@ async fn serve_new_file_worker(
 
     let (settled, dbarrier) = ibarrier
         .download(
-            outpath.to_path_buf(),
+            outpath.clone(),
             total_content_length,
             reservation,
             Arc::clone(&upstream_metadata),
@@ -2393,7 +2383,7 @@ pub(crate) async fn process_cache_request(
 
             trace!(
                 "File {} found, serving {} version...",
-                cache_path.display(),
+                cache_path,
                 match conn_details.cached_flavor() {
                     CachedFlavor::Permanent => "permanent",
                     CachedFlavor::Volatile => "volatile",
@@ -2421,8 +2411,7 @@ pub(crate) async fn process_cache_request(
             // A symlink or directory at the path is a non-regular entry.
             count_cache_failure(&err);
             error!(
-                "Failed to open file `{}`; returning 500:  {}",
-                cache_path.display(),
+                "Failed to open file {cache_path}; returning 500:  {}",
                 ErrorReport(&err)
             );
             cache_access_failure()
@@ -2537,7 +2526,7 @@ pub(crate) enum HandoffPlan {
     #[cfg(not(feature = "splice"))]
     CacheMiss {
         conn_details: ConnectionDetails,
-        cache_path: PathBuf,
+        cache_path: CachePath,
         miss: CacheMiss,
     },
     /// Dispatch routed through the cache pipeline and sendfile attached to a
@@ -3326,10 +3315,10 @@ mod tests {
             "X-JFrog-Art-Api",
             "X-Session-Id",
         ] {
-            assert_eq!(logged(name, "Basic dXNlcjpwYXNz"), "<redacted>", "{name}");
+            assert_eq!(logged(name, "Basic dXNlcjpwYXNz"), "`<redacted>`", "{name}");
         }
         for name in ["x-trace", "Keep-Alive", "Pragma", "TE"] {
-            assert_eq!(logged(name, "abc"), r#""abc""#, "{name}");
+            assert_eq!(logged(name, "abc"), r#"`"abc"`"#, "{name}");
         }
     }
 

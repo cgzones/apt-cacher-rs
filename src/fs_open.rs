@@ -14,7 +14,9 @@ use tracing::error;
 
 use crate::transfer_error::CacheError;
 use crate::volatile_metrics::Renewal;
-use crate::{error::ErrorReport, log_once::Logged, metrics, warn_once_or_debug};
+use crate::{
+    error::ErrorReport, log_once::Logged, log_value::LogPathExt as _, metrics, warn_once_or_debug,
+};
 
 /// File options whose `O_NOFOLLOW` flag cannot be cleared by a caller.
 /// Deliberately exposes neither `custom_flags`, `Deref` nor a conversion to
@@ -204,7 +206,7 @@ fn validate_regular_metadata(
             metrics::CACHE_NON_REGULAR.increment();
             Err(CacheError::invalid(
                 operation,
-                format!("`{}` is not a regular file", path.display()),
+                format!("{} is not a regular file", path.log_path()),
             ))
         }
         Err(err) => Err(CacheError::counted_io(operation, path, err)),
@@ -236,8 +238,8 @@ pub(crate) async fn touch_volatile_mtime(
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to get metadata of cached file `{}`; leaving its volatile freshness window untouched:  {}",
-                display_path.display(),
+                "Failed to get metadata of cached file {}; leaving its volatile freshness window untouched:  {}",
+                display_path.log_path(),
                 ErrorReport(&err)
             );
             return (file, Renewal::Failed);
@@ -284,8 +286,8 @@ fn renew_volatile_mtime(
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to update the modification time of `{}`; its volatile freshness window is not reset:  {}",
-                display_path.display(),
+                "Failed to update the modification time of {}; its volatile freshness window is not reset:  {}",
+                display_path.log_path(),
                 ErrorReport(&err)
             );
             Renewal::Failed
@@ -320,8 +322,8 @@ pub(crate) fn hint_sequential_read(
     // reuse across clients, which NOREUSE would drop after this read.
     if let Err(errno) = posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL) {
         warn_once_or_debug!(
-            "Failed to hint sequential reads via posix_fadvise(2) for `{}`; falling back to the kernel's default readahead:  {}",
-            display_path.display(),
+            "Failed to hint sequential reads via posix_fadvise(2) for {}; falling back to the kernel's default readahead:  {}",
+            display_path.log_path(),
             ErrorReport(&errno)
         );
     }
@@ -340,8 +342,8 @@ pub(crate) fn release_page_cache(file: impl std::os::fd::AsFd, display_path: &Pa
     // Offset 0, length 0: the whole file, per posix_fadvise(2).
     if let Err(errno) = posix_fadvise(file, 0, 0, PosixFadviseAdvice::POSIX_FADV_DONTNEED) {
         warn_once_or_debug!(
-            "Failed to release the page cache via posix_fadvise(2) for `{}`; the cleanup pass keeps its pages resident:  {}",
-            display_path.display(),
+            "Failed to release the page cache via posix_fadvise(2) for {}; the cleanup pass keeps its pages resident:  {}",
+            display_path.log_path(),
             ErrorReport(&errno)
         );
     }

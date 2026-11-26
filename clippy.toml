@@ -6,6 +6,7 @@ disallowed-types = [
     { path = "std::time::Instant", reason = "prefer faster but less accurate coarse version", replacement = "coarsetime::Instant" },
 ]
 disallowed-methods = [
+    { path = "std::path::Path::display", reason = "format CachePath directly or use log_path() for borrowed filesystem paths" },
     { path = "std::fs::File::options", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "std::fs::OpenOptions::new", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "tokio::fs::File::options", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },

@@ -49,7 +49,10 @@ use std::{
 
 use tracing::{debug, error, warn};
 
-use crate::{error::ErrorReport, log_once::Logged, metrics};
+use crate::{
+    cache_paths::CachePath, error::ErrorReport, log_once::Logged, log_value::LogPathExt as _,
+    metrics,
+};
 
 /// Wording and failure policy of one walk.  Every field is a fragment of the
 /// walker's fixed sentences; the caller supplies only the *consequence*
@@ -73,13 +76,13 @@ impl WalkContext {
     fn report_anomaly(&self, kind: &str, path: &Path, consequence: &str) {
         match self.anomalies {
             AnomalyLevel::Warn => warn!(
-                "Unrecognized {kind} entry `{}` in {}; {consequence}",
-                path.display(),
+                "Unrecognized {kind} entry {} in {}; {consequence}",
+                path.log_path(),
                 self.what
             ),
             AnomalyLevel::Debug => debug!(
-                "Unrecognized {kind} entry `{}` in {}; {consequence}",
-                path.display(),
+                "Unrecognized {kind} entry {} in {}; {consequence}",
+                path.log_path(),
                 self.what
             ),
         }
@@ -159,7 +162,7 @@ pub(crate) enum EntryKind {
 
 #[derive(Debug)]
 struct Frame<T> {
-    path: PathBuf,
+    path: CachePath,
     /// Path relative to the walk root; empty for the root itself.
     rel: PathBuf,
     tag: T,
@@ -281,7 +284,7 @@ impl<T: Copy + Send> Walker<T> {
             stat_files: false,
             confined_to: None,
             pending: vec![Frame {
-                path: root.to_path_buf(),
+                path: CachePath::from(root),
                 rel: PathBuf::new(),
                 tag: root_tag,
             }],
@@ -437,20 +440,19 @@ impl<T: Copy + Send> Walker<T> {
             },
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 debug!(
-                    "Directory `{}` vanished before it could be read; skipping it",
-                    frame.path.display()
+                    "Directory {} vanished before it could be read; skipping it",
+                    frame.path
                 );
             }
             Err(err) => self.dir_failed("read", &frame.path, err),
         }
     }
 
-    fn dir_failed(&mut self, verb: &'static str, path: &Path, err: io::Error) {
+    fn dir_failed(&mut self, verb: &'static str, path: &CachePath, err: io::Error) {
         self.io_failures += 1;
         let logged = Logged::cache_io_failure(format_args!(
-            "Failed to {verb} {} `{}`; {}:  {}",
+            "Failed to {verb} {} {path}; {}:  {}",
             self.ctx.what,
-            path.display(),
             self.ctx.dir_failure.consequence(),
             ErrorReport(&err)
         ));
@@ -480,9 +482,9 @@ fn report_non_regular(ctx: &'static WalkContext, path: &Path, ft: FileType) {
 fn non_regular_component(base: &Path, root: &Path) -> io::Result<Option<(PathBuf, FileType)>> {
     debug_assert!(
         root.starts_with(base),
-        "`{}` is not below `{}`",
-        root.display(),
-        base.display()
+        "{} is not below {}",
+        root.log_path(),
+        base.log_path()
     );
     let Ok(below) = root.strip_prefix(base) else {
         return Ok(None);
@@ -507,7 +509,7 @@ fn non_regular_component(base: &Path, root: &Path) -> io::Result<Option<(PathBuf
 /// could not be read).
 fn classify(
     ctx: &'static WalkContext,
-    dir: &Path,
+    dir: &CachePath,
     name: &OsStr,
     file_type: io::Result<FileType>,
     io_failures: &mut u64,
@@ -521,8 +523,8 @@ fn classify(
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
             debug!(
-                "Cache entry `{}` vanished before it could be inspected; skipping it",
-                dir.join(name).display()
+                "Cache entry {} vanished before it could be inspected; skipping it",
+                dir.join(name)
             );
             None
         }
@@ -530,8 +532,8 @@ fn classify(
             *io_failures += 1;
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to get the file type of `{}`; {}:  {}",
-                dir.join(name).display(),
+                "Failed to get the file type of {}; {}:  {}",
+                dir.join(name),
                 ctx.entry_failure,
                 ErrorReport(&err)
             );
@@ -545,7 +547,7 @@ fn classify(
 #[derive(Debug)]
 pub(crate) struct Entry<'w, T> {
     ctx: &'static WalkContext,
-    dir: &'w Path,
+    dir: &'w CachePath,
     name: OsString,
     listing: Arc<DirEntry>,
     rel_dir: &'w Path,
@@ -575,7 +577,7 @@ impl<T: Copy + Send> Entry<'_, T> {
     }
 
     #[must_use]
-    pub(crate) fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> CachePath {
         self.dir.join(&self.name)
     }
 
@@ -646,16 +648,16 @@ impl<T: Copy + Send> Entry<'_, T> {
                     Some(meta.clone())
                 } else {
                     debug!(
-                        "Cache entry `{}` changed type before it could be inspected; skipping it",
-                        self.path().display()
+                        "Cache entry {} changed type before it could be inspected; skipping it",
+                        self.path()
                     );
                     None
                 }
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 debug!(
-                    "Cache entry `{}` vanished before it could be inspected; skipping it",
-                    self.path().display()
+                    "Cache entry {} vanished before it could be inspected; skipping it",
+                    self.path()
                 );
                 None
             }
@@ -663,8 +665,8 @@ impl<T: Copy + Send> Entry<'_, T> {
                 *self.io_failures += 1;
                 metrics::CACHE_IO_FAILURE.increment();
                 error!(
-                    "Failed to get metadata of `{}`; {}:  {}",
-                    self.path().display(),
+                    "Failed to get metadata of {}; {}:  {}",
+                    self.path(),
                     self.ctx.entry_failure,
                     ErrorReport(&err)
                 );
@@ -713,7 +715,7 @@ mod tests {
         let mut walker = Walker::new(root, ctx, missing, 0u8);
         while let Some(mut entry) = walker.next().await {
             events.push((entry.rel_path(), entry.kind(), entry.tag()));
-            assert_eq!(root.join(entry.rel_path()), entry.path());
+            assert_eq!(root.join(entry.rel_path()), entry.path().as_ref());
             if entry.kind() == EntryKind::Dir
                 && entry
                     .name()
@@ -1024,7 +1026,7 @@ mod tests {
         assert_eq!(entry.name(), name);
         assert!(entry.name().to_str().is_none());
         assert_eq!(entry.rel_path(), PathBuf::from(name));
-        assert_eq!(entry.path(), dir.path().join(name));
+        assert_eq!(entry.path().as_ref(), dir.path().join(name));
     }
 
     #[tokio::test]
