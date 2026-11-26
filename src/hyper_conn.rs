@@ -21,8 +21,8 @@ use http::{
     HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri,
     header::{
         ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONNECTION, CONTENT_TYPE, ETAG, HOST,
-        IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, USER_AGENT,
-        VIA,
+        IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, ToStrError,
+        USER_AGENT, VIA,
     },
     uri::{Authority, PathAndQuery},
 };
@@ -1668,7 +1668,12 @@ impl fmt::Display for LoggedHeaderValue<'_> {
         {
             Quoted("<redacted>").fmt(f)
         } else {
-            Quoted(format_args!("{value:?}")).fmt(f)
+            match value.to_str() {
+                Ok(text) => Quoted(text.escape_debug()).fmt(f),
+                // Not visible ASCII: `Debug` escapes the bytes and supplies
+                // its own double quotes.
+                Err(_err @ ToStrError { .. }) => fmt::Debug::fmt(value, f),
+            }
         }
     }
 }
@@ -3299,10 +3304,10 @@ mod tests {
 
     #[test]
     fn logged_header_values_withhold_credentials() {
-        let logged = |name: &str, value: &str| {
+        let logged = |name: &str, value: &[u8]| {
             LoggedHeaderValue {
                 name: &http::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
-                value: &http::HeaderValue::from_str(value).expect("header value"),
+                value: &http::HeaderValue::from_bytes(value).expect("header value"),
             }
             .to_string()
         };
@@ -3315,11 +3320,18 @@ mod tests {
             "X-JFrog-Art-Api",
             "X-Session-Id",
         ] {
-            assert_eq!(logged(name, "Basic dXNlcjpwYXNz"), "`<redacted>`", "{name}");
+            assert_eq!(
+                logged(name, b"Basic dXNlcjpwYXNz"),
+                "`<redacted>`",
+                "{name}"
+            );
         }
+        assert_eq!(logged("Authorization", b"\xff"), "`<redacted>`");
+        assert_eq!(logged("x-trace", b"\xff"), r#""\xff""#);
         for name in ["x-trace", "Keep-Alive", "Pragma", "TE"] {
-            assert_eq!(logged(name, "abc"), r#"`"abc"`"#, "{name}");
+            assert_eq!(logged(name, b"abc"), "`abc`", "{name}");
         }
+        assert_eq!(logged("x-trace", b"a\t\"b"), r#"`a\t\"b`"#);
     }
 
     #[test]
