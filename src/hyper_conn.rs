@@ -68,7 +68,7 @@ use crate::{
     },
     fs_open::{
         CacheAccessFailure, count_cache_failure, hint_sequential_read, open_cached_file_inline,
-        regular_file_metadata, touch_volatile_mtime,
+        regular_file_metadata,
     },
     global_cache_quota, global_config, global_webif_hosts,
     guards::{Consequence, DownloadBarrier, InitBarrier, Settled},
@@ -2076,13 +2076,14 @@ async fn serve_new_file_worker(
         DownloadPlan::NotModified((file, file_path, metadata)) => {
             note_cached_index_touch(conn_details, req.uri().path(), &file_path);
             note_release_revalidated(conn_details, req.uri().path());
-            let updated = cache_metadata::revalidate(
+            let (updated, renewal) = cache_metadata::revalidate(
                 conn_details.key(),
                 &file,
                 &file_path,
+                &metadata,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
-            touch_volatile_mtime(&file, &metadata, &file_path).record(conn_details);
+            renewal.record(conn_details);
 
             let settled = ibarrier.finished(file_path.clone()).await;
 

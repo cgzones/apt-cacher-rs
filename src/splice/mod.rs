@@ -54,7 +54,7 @@ use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
 use crate::cache_quota::QuotaExceeded;
 use crate::error::ErrorReport;
-use crate::fs_open::{open_cached_file_inline, regular_file_metadata_typed, touch_volatile_mtime};
+use crate::fs_open::{open_cached_file_inline, regular_file_metadata_typed};
 use crate::guards::{Consequence, DownloadBarrier, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
@@ -159,6 +159,7 @@ async fn serve_volatile_304_via_sendfile(
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
     stale: StaleCopy,
+    update: cache_metadata::UpstreamMetadata,
     client_range: RangeRequestHeaders<'_>,
     mut ibarrier: InitBarrier,
 ) -> Result<SpliceProxyOutcome, SpliceProxyError> {
@@ -167,7 +168,9 @@ async fn serve_volatile_304_via_sendfile(
         path,
         metadata,
     } = stale;
-    touch_volatile_mtime(&file, &metadata, &path).record(conn_details);
+    let (updated, renewal) =
+        cache_metadata::revalidate(conn_details.key(), &file, &path, &metadata, update);
+    renewal.record(conn_details);
     let _settled = ibarrier.finished(path.clone()).await;
 
     // The pre-touch metadata serves as well as a fresh stat: the head's
@@ -178,7 +181,7 @@ async fn serve_volatile_304_via_sendfile(
         conn_details,
         (file, Some(metadata), &path),
         client_range,
-        None,
+        Some(&updated),
     )
     .await
     {
@@ -1339,19 +1342,14 @@ pub(crate) async fn splice_proxy(
                 upstream.complete();
             }
 
-            cache_metadata::revalidate(
-                conn_details.key(),
-                &stale.file,
-                &stale.path,
-                cache_metadata::UpstreamMetadata::from_upstream(
-                    upstream_resp.etag.as_deref(),
-                    upstream_resp.last_modified.as_deref(),
-                ),
-            );
             return serve_volatile_304_via_sendfile(
                 client,
                 conn_details,
                 stale,
+                cache_metadata::UpstreamMetadata::from_upstream(
+                    upstream_resp.etag.as_deref(),
+                    upstream_resp.last_modified.as_deref(),
+                ),
                 client_range,
                 ibarrier,
             )

@@ -238,32 +238,17 @@ pub(crate) fn regular_file_metadata(
     })
 }
 
-/// Update a volatile file's mtime to `now` to reset the 30-second freshness window.
-/// Only updates mtime when the filesystem supports birth time (btime), so mtime can
-/// serve as a "last revalidated" timestamp separate from the content creation time.
-/// Only `metadata`'s btime support is read, so a stat from before an earlier touch
-/// is as good as a fresh one.
+/// Renew a volatile inode with birth time. The caller owns the blocking
+/// section and preserves mtime on filesystems where it dates the content.
 ///
-/// The `futimens` runs under `block_in_place` on a borrowed std view of the
-/// descriptor, not through `tokio::fs::File::set_modified` (tokio >= 1.54):
-/// that one is a blocking-pool round trip, and on a journaling filesystem
-/// the timestamp write can block, so it stays off the async worker either way.
-pub(crate) fn touch_volatile_mtime(
-    file: &tokio::fs::File,
-    metadata: &std::fs::Metadata,
-    display_path: &Path,
-) -> Renewal {
-    // Cache entries are replaced, not overwritten. Without birth time, mtime
-    // is the only content-age signal, so preserve it instead of refreshing it.
-    if metadata.created().is_err() {
-        return Renewal::NoBirthTime;
-    }
-    tokio::task::block_in_place(|| {
-        renew_volatile_mtime(display_path, || {
-            with_borrowed_std(file, |std_file| {
-                std_file.set_modified(std::time::SystemTime::now())
-            })
-        })
+/// `futimens` runs on the descriptor directly, not through
+/// `tokio::fs::File::set_modified` (tokio >= 1.54): that one is a
+/// blocking-pool round trip, and on a journaling filesystem the timestamp
+/// write can block, so it belongs in the caller's blocking section.
+pub(crate) fn touch_volatile_mtime(file: &tokio::fs::File, display_path: &Path) -> Renewal {
+    use nix::sys::{stat::futimens, time::TimeSpec};
+    renew_volatile_mtime(display_path, || {
+        futimens(file, &TimeSpec::UTIME_OMIT, &TimeSpec::UTIME_NOW).map_err(std::io::Error::from)
     })
 }
 

@@ -55,10 +55,12 @@ use hashbrown::{Equivalent, HashMap, HashSet};
 use crate::{
     cache_layout::{CacheEntryKeyRef, CacheLayout},
     deb_mirror::Mirror,
+    fs_open::touch_volatile_mtime,
     http_etag::{ETag, MAX_ETAG_LEN, is_valid_etag},
     http_last_modified::LastModified,
     http_range::HttpDate,
     mem_usage::{ARC_HEADER, Footprint},
+    volatile_metrics::Renewal,
     warn_once_or_info,
     xattr_helpers::{self, ExpectedSize, XattrValue as _},
 };
@@ -129,18 +131,41 @@ pub(crate) fn revalidate(
     key: CacheEntryKeyRef<'_>,
     file: &tokio::fs::File,
     path: &Path,
+    metadata: &std::fs::Metadata,
     update: UpstreamMetadata,
-) -> Arc<UpstreamMetadata> {
-    let stored = store().resolve(&key, file, path);
-    let updated = Arc::new(UpstreamMetadata {
-        etag: update.etag.or_else(|| stored.etag.clone()),
-        last_modified: update
-            .last_modified
-            .or_else(|| stored.last_modified.clone()),
-    });
-    write_upstream_metadata(file, path, &updated, None, TargetFile::Resumed);
-    store().set(&key, Arc::clone(&updated));
-    updated
+) -> (Arc<UpstreamMetadata>, Renewal) {
+    let xattrs = xattr_helpers::xattr_supported();
+    let has_birth_time = metadata.created().is_ok();
+    let refresh = || {
+        let stored = store().resolve(&key, file, path);
+        let updated = Arc::new(UpstreamMetadata {
+            etag: update.etag.or_else(|| stored.etag.clone()),
+            last_modified: update
+                .last_modified
+                .or_else(|| stored.last_modified.clone()),
+        });
+        if xattrs {
+            write_upstream_metadata_blocking(
+                &xattr_helpers::XattrFile(file),
+                path,
+                &updated,
+                None,
+                TargetFile::Resumed,
+            );
+        }
+        store().set(&key, Arc::clone(&updated));
+        let renewal = if has_birth_time {
+            touch_volatile_mtime(file, path)
+        } else {
+            Renewal::NoBirthTime
+        };
+        (updated, renewal)
+    };
+    if xattrs || has_birth_time {
+        tokio::task::block_in_place(refresh)
+    } else {
+        refresh()
+    }
 }
 
 /// Where [`write_upstream_metadata`] writes: what decides whether a
