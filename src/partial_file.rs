@@ -711,9 +711,7 @@ async fn open_partial_file(
     claim: PartialClaim,
     quota: Option<CacheQuota>,
 ) -> Result<(tokio::fs::File, u64, TempPath), PartialOpenError> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    use tokio::io::AsyncSeekExt as _;
+    use std::{io::Seek as _, os::unix::fs::MetadataExt as _};
 
     enum FileOpsError {
         NotFound,
@@ -721,12 +719,11 @@ async fn open_partial_file(
         Failed(CacheError),
     }
 
-    async fn file_ops(path: &CachePath) -> Result<(tokio::fs::File, u64), FileOpsError> {
+    fn file_ops(path: &CachePath) -> Result<(std::fs::File, u64), FileOpsError> {
         let mut file = nofollow_options()
             .write(true)
             .read(true)
-            .open_async(path)
-            .await
+            .open(path)
             .map_err(|err| {
                 if err.kind() == tokio::io::ErrorKind::NotFound {
                     FileOpsError::NotFound
@@ -735,7 +732,7 @@ async fn open_partial_file(
                 }
             })?;
 
-        let mdata = file.metadata().await.map_err(|err| {
+        let mdata = file.metadata().map_err(|err| {
             FileOpsError::Failed(CacheError::counted_io(
                 "get metadata of partial file",
                 path,
@@ -753,7 +750,7 @@ async fn open_partial_file(
             return Err(FileOpsError::HardLinked(mdata.nlink()));
         }
 
-        let size = file.seek(std::io::SeekFrom::End(0)).await.map_err(|err| {
+        let size = file.seek(std::io::SeekFrom::End(0)).map_err(|err| {
             FileOpsError::Failed(CacheError::counted_io("seek partial file", path, err))
         })?;
 
@@ -761,8 +758,14 @@ async fn open_partial_file(
     }
 
     let mut guard = TempPath::keeping(claim, quota);
-    match file_ops(&guard).await {
-        Ok((file, size)) => Ok((file, size, guard)),
+    // The guard stays with the request: one cancelled while the open waits
+    // for a worker releases its claim at once, so a retry can resume.
+    let path = CachePath::clone(&guard);
+    let result = tokio::task::spawn_blocking(move || file_ops(&path))
+        .await
+        .expect("partial file open task failed");
+    match result {
+        Ok((file, size)) => Ok((tokio::fs::File::from_std(file), size, guard)),
         Err(FileOpsError::NotFound) => {
             guard.set_on_disk(false);
             Err(PartialOpenError::NotFound(guard))
@@ -778,65 +781,68 @@ async fn open_partial_file(
 /// the old attempt's creation date -- which a synthesized `Last-Modified`
 /// reports -- and any xattrs it wrote.
 async fn create_partial_file(
-    mut guard: TempPath,
+    guard: TempPath,
     mode: u32,
 ) -> Result<(tokio::fs::File, TempPath), CacheError> {
-    async fn open(path: &Path, mode: u32) -> Result<tokio::fs::File, tokio::io::Error> {
+    fn open(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
         nofollow_options()
             .create_new(true)
             .write(true)
             .read(true)
             .mode(mode)
-            .open_async(path)
-            .await
+            .open(path)
     }
 
-    // Open first: a missing parent or an existing leftover each allow one
-    // recovery step before we retry exclusive creation.
-    match open(&guard, mode).await {
-        Ok(file) => {
-            guard.set_on_disk(true);
-            return Ok((file, guard));
-        }
-        Err(err) if err.kind() == tokio::io::ErrorKind::NotFound => {
-            if let Some(parent) = guard.parent() {
-                tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                    CacheError::counted_io("create partial cache directory", parent, err)
-                })?;
+    fn file_ops(guard: &mut TempPath, mode: u32) -> Result<std::fs::File, CacheError> {
+        // Open first: a missing parent or an existing leftover each allow one
+        // recovery step before we retry exclusive creation.
+        match open(guard, mode) {
+            Ok(file) => {
+                guard.set_on_disk(true);
+                return Ok(file);
             }
-        }
-        Err(err) if err.kind() == tokio::io::ErrorKind::AlreadyExists => {
-            // A blocking unlink can outlive this future. Keep the claim with
-            // the job until it has unlinked the leftover and released its bytes.
-            guard = tokio::task::spawn_blocking(move || {
-                if let Err(err) = unlink_and_release(&guard, guard.quota())
-                    && err.kind() != tokio::io::ErrorKind::NotFound
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = guard.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        CacheError::counted_io("create partial cache directory", parent, err)
+                    })?;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Err(err) = unlink_and_release(guard, guard.quota())
+                    && err.kind() != std::io::ErrorKind::NotFound
                 {
                     return Err(CacheError::counted_io(
                         "remove leftover partial cache file",
-                        &guard,
+                        guard,
                         err,
                     ));
                 }
                 guard.set_on_disk(false);
-                Ok(guard)
-            })
-            .await
-            .expect("partial removal should not panic")?;
+            }
+            Err(err) => {
+                return Err(CacheError::counted_io(
+                    "create partial cache file",
+                    guard,
+                    err,
+                ));
+            }
         }
-        Err(err) => {
-            return Err(CacheError::counted_io(
-                "create partial cache file",
-                &guard,
-                err,
-            ));
-        }
+        let file = open(guard, mode)
+            .map_err(|err| CacheError::counted_io("create partial cache file", guard, err))?;
+        guard.set_on_disk(true);
+        Ok(file)
     }
-    let file = open(&guard, mode)
-        .await
-        .map_err(|err| CacheError::counted_io("create partial cache file", &guard, err))?;
-    guard.set_on_disk(true);
-    Ok((file, guard))
+
+    // The guard, and so the download's claim on the path, stays with the job
+    // across the leftover's unlink and the create.
+    tokio::task::spawn_blocking(move || {
+        let mut guard = guard;
+        let file = file_ops(&mut guard, mode)?;
+        Ok((tokio::fs::File::from_std(file), guard))
+    })
+    .await
+    .expect("partial file creation task failed")
 }
 
 #[cfg(test)]
@@ -1075,10 +1081,13 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(path.is_file(), "a partial survives its guard");
 
-        let (file, size, guard) = open_partial_file(claim(&path), None)
+        let (mut file, size, guard) = open_partial_file(claim(&path), None)
             .await
             .expect("partial reopens");
         assert_eq!(size, 5);
+        file.write_all(b"!").await.expect("resume write");
+        file.flush().await.expect("flush resumed file");
+        assert_eq!(std::fs::read(&path).expect("read resumed file"), b"hello!");
         drop(file);
 
         guard.remove_blocking();
@@ -1087,7 +1096,37 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_create_keeps_the_claim_until_the_leftover_is_unlinked() {
+    fn a_request_cancelled_before_inspection_releases_its_claim_at_once() {
+        use std::task::{Context, Waker};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = partial_path(&dir);
+        seed(&path, b"resumable bytes");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let resume = pause_blocking_pool(&runtime);
+        runtime.block_on(async {
+            let mut preparing = Box::pin(prepare(&path, None));
+            assert!(
+                preparing
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(preparing);
+            // The job still waits for a worker. A retry of the same download
+            // must be able to claim the partial and resume it.
+            assert!(!is_claimed(&path), "a queued inspection holds no claim");
+            drop(resume);
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert!(!is_claimed(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"resumable bytes");
+    }
+
+    #[test]
+    fn cancelled_create_keeps_the_claim_until_its_job_finishes() {
         use futures_util::FutureExt as _;
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1101,23 +1140,21 @@ mod tests {
             let guard = TempPath::keeping(claim(&path), None);
             let mut create = Box::pin(create_partial_file(guard, 0o640));
 
-            // Run the exclusive open, then stop the blocking worker before
-            // the future can dispatch the unlink in response to EEXIST.
-            let open = pause_blocking_pool(&runtime);
-            assert!(create.as_mut().now_or_never().is_none());
-            drop(open);
-            let unlink = pause_blocking_pool(&runtime);
+            // Queue the one job (exclusive open, leftover unlink, retried
+            // create) behind a paused worker, then cancel the request.
+            let paused = pause_blocking_pool(&runtime);
             assert!(create.as_mut().now_or_never().is_none());
             drop(create);
-            assert!(is_claimed(&path), "the queued unlink still owns the claim");
-            drop(unlink);
+            assert!(is_claimed(&path), "the queued job still owns the claim");
+            drop(paused);
         });
         drop(runtime);
-        assert!(!path.exists(), "the queued unlink removed the leftover");
-        assert!(
-            !is_claimed(&path),
-            "the completed unlink released the claim"
+        assert_eq!(
+            std::fs::read(&path).expect("read replacement"),
+            b"",
+            "the queued job replaced the leftover with a new partial"
         );
+        assert!(!is_claimed(&path), "the finished job released the claim");
     }
 
     // The xattr read runs through `block_in_place`, which needs the
