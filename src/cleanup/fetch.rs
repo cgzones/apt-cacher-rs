@@ -211,7 +211,8 @@ mod via_hyper {
     use http::{Method, Request, StatusCode, Uri, header::CACHE_CONTROL};
     use http_body_util::{BodyExt as _, Empty};
     use nix::sys::memfd::{MFdFlags, memfd_create};
-    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _, BufWriter};
+    use nix::unistd::{Whence, lseek};
+    use tokio::io::{AsyncWriteExt as _, BufWriter};
     use tracing::{debug, error};
 
     use super::{FetchFailure, FetchedPackages, IndexAnswer, Quoted};
@@ -353,11 +354,11 @@ mod via_hyper {
 
         writer.flush().await.map_err(PackagesBufferError::Io)?;
 
-        let mut file = writer.into_inner();
-
-        file.rewind().await.map_err(PackagesBufferError::Io)?;
-
-        Ok((file, written))
+        // This fresh memfd has only been written. Flush has joined its last
+        // write, so its offset can be reset directly before the first read.
+        let memfd = writer.into_inner();
+        lseek(&memfd, 0, Whence::SeekSet).map_err(|err| PackagesBufferError::Io(err.into()))?;
+        Ok((memfd, written))
     }
 
     /// Whether the body ended short of an announced `Content-Length`. `None`
