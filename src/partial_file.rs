@@ -384,55 +384,54 @@ pub(crate) struct PartialOpenFailure {
 }
 
 /// What [`TempPath`]'s `Drop` does with the file it guards.
-#[derive(Debug)]
 enum OnDrop {
     /// Leave it on disk: a `.partial` at its deterministic path, which a
     /// retried download resumes from. The guard holds the download's claim
     /// on the path until it drops.
-    Keep(PartialClaim),
+    Keep {
+        claim: PartialClaim,
+        quota: Option<CacheQuota>,
+    },
     /// Unlink it: a scratch file with a randomised name that nothing can
     /// find again.
-    Remove,
+    Remove(CachePath),
+    Defused,
 }
 
 /// A guard over a temporary file path.
 pub(crate) struct TempPath {
-    path: Option<CachePath>,
     on_drop: OnDrop,
-    /// The quota a kept `.partial` is accounted in: an explicit removal
-    /// releases its bytes there. `None` for a scratch file, which is never
-    /// accounted, and in unit tests.
-    quota: Option<CacheQuota>,
 }
 
 impl TempPath {
     fn keeping(claim: PartialClaim, quota: Option<CacheQuota>) -> Self {
         Self {
-            path: Some(claim.path().clone()),
-            on_drop: OnDrop::Keep(claim),
-            quota,
+            on_drop: OnDrop::Keep { claim, quota },
         }
     }
 
     fn scratch(path: CachePath) -> Self {
         Self {
-            path: Some(path),
-            on_drop: OnDrop::Remove,
-            quota: None,
+            on_drop: OnDrop::Remove(path),
         }
     }
 
-    /// The download's claim on a kept partial's path; `None` for a scratch
-    /// file.
     fn claim(&self) -> Option<PartialClaim> {
         match &self.on_drop {
-            OnDrop::Keep(claim) => Some(claim.clone()),
-            OnDrop::Remove => None,
+            OnDrop::Keep { claim, quota: _ } => Some(claim.clone()),
+            OnDrop::Remove(_) | OnDrop::Defused => None,
         }
     }
 
-    pub(crate) fn defuse(mut self) -> CachePath {
-        std::mem::take(&mut self.path).expect("path has not been taken yet")
+    fn quota(&self) -> Option<&CacheQuota> {
+        match &self.on_drop {
+            OnDrop::Keep { claim: _, quota } => quota.as_ref(),
+            OnDrop::Remove(_) | OnDrop::Defused => None,
+        }
+    }
+
+    pub(crate) fn defuse(mut self) {
+        self.on_drop = OnDrop::Defused;
     }
 
     /// Force deletion of the underlying file regardless of [`OnDrop`],
@@ -445,10 +444,9 @@ impl TempPath {
     ///
     /// Blocking, for a caller already running in a blocking job; the claim
     /// on the path is released only after the unlink.
-    pub(crate) fn remove_blocking(mut self) -> CachePath {
-        let path = std::mem::take(&mut self.path).expect("path has not been taken yet");
-        remove_and_release(&path, self.quota.as_ref());
-        path
+    pub(crate) fn remove_blocking(self) {
+        remove_and_release(&self, self.quota());
+        self.defuse();
     }
 
     /// Remove the underlying file and hand back the same guard, still
@@ -456,7 +454,7 @@ impl TempPath {
     /// claim is held throughout.
     async fn renew(self) -> Self {
         tokio::task::spawn_blocking(move || {
-            remove_and_release(&self, self.quota.as_ref());
+            remove_and_release(&self, self.quota());
             self
         })
         .await
@@ -502,41 +500,45 @@ fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) {
 
 impl fmt::Debug for TempPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            path,
-            on_drop,
-            quota,
-        } = self;
-        f.debug_struct("TempPath")
-            .field("path", path)
-            .field("on_drop", on_drop)
-            .field("accounted", &quota.is_some())
-            .finish()
+        match &self.on_drop {
+            OnDrop::Keep { claim, quota } => f
+                .debug_struct("Keep")
+                .field("path", claim.path())
+                .field("accounted", &quota.is_some())
+                .finish(),
+            OnDrop::Remove(path) => f.debug_tuple("Remove").field(path).finish(),
+            OnDrop::Defused => f.write_str("Defused"),
+        }
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            if matches!(self.on_drop, OnDrop::Keep(_)) {
-                debug!("Keeping partial download file {path} for future resumption");
-                return;
+        match std::mem::replace(&mut self.on_drop, OnDrop::Defused) {
+            OnDrop::Defused => {}
+            OnDrop::Keep { claim, quota: _ } => {
+                debug!(
+                    "Keeping partial download file {} for future resumption",
+                    claim.path()
+                );
             }
-            tokio::task::spawn_blocking(move || {
-                if let Err(err) = std::fs::remove_file(&path) {
-                    // A scratch file gone already is a concurrent removal,
-                    // which counts nowhere.
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        count_cache_failure(&err);
+            OnDrop::Remove(path) => {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(err) = std::fs::remove_file(&path) {
+                        // A scratch file gone already is a concurrent removal,
+                        // which counts nowhere.
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            count_cache_failure(&err);
+                        }
+                        error!(
+                            "Failed to remove temporary file {path}; it stays on disk:  {}",
+                            ErrorReport(&err)
+                        );
+                    } else {
+                        debug!("Removed temporary file {path}");
                     }
-                    error!(
-                        "Failed to remove temporary file {path}; it stays on disk:  {}",
-                        ErrorReport(&err)
-                    );
-                } else {
-                    debug!("Removed temporary file {path}");
-                }
-            });
+                });
+            }
         }
     }
 }
@@ -545,7 +547,11 @@ impl Deref for TempPath {
     type Target = CachePath;
 
     fn deref(&self) -> &Self::Target {
-        self.path.as_ref().expect("path has not been taken yet")
+        match &self.on_drop {
+            OnDrop::Keep { claim, quota: _ } => claim.path(),
+            OnDrop::Remove(path) => path,
+            OnDrop::Defused => unreachable!("defusing consumes the guard"),
+        }
     }
 }
 
@@ -761,7 +767,7 @@ async fn create_partial_file(
 
     // The guard, and so the download's claim on the path, stays alive
     // across the leftover's unlink and the create.
-    let file = file_ops(&guard, mode, guard.quota.clone()).await?;
+    let file = file_ops(&guard, mode, guard.quota().cloned()).await?;
     Ok((file, guard))
 }
 
@@ -965,7 +971,8 @@ mod tests {
         );
 
         let (file, guard) = tokio_tempfile(base.into(), 0o640).await.expect("tempfile");
-        let kept = guard.defuse();
+        let kept = guard.to_path_buf();
+        guard.defuse();
         drop(file);
         assert!(kept.is_file(), "defuse hands the file over intact");
     }
@@ -1000,8 +1007,7 @@ mod tests {
         assert_eq!(size, 5);
         drop(file);
 
-        let returned = guard.remove_blocking();
-        assert_eq!(returned.as_ref(), path);
+        guard.remove_blocking();
         assert!(!path.exists(), "remove unlinks regardless of OnDrop");
         assert!(!is_claimed(&path), "the removed guard's claim is released");
     }
