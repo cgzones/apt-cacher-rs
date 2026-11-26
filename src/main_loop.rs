@@ -59,7 +59,7 @@ use crate::{
     request_dispatch::ClientAcls,
     runtime_details,
     sqlite_error::SqlxErrorReport,
-    task_cache_scan::{CacheScanError, task_cache_scan},
+    task_cache_scan::{CacheScanError, scan_cache_for_mirrors},
     warn_once_or_debug, warn_once_or_info,
 };
 #[cfg(feature = "hyper")]
@@ -284,15 +284,15 @@ pub(crate) async fn main_loop(
         }
     }
 
-    drop(mirrors);
-
     // Initial cache scan. Awaited before the listener binds: the quota is
     // enforced against this total, so a download admitted earlier would be
     // checked against an empty cache, and one committing mid-scan would be
     // counted twice.
     {
         let scan_start = Instant::now();
-        match task_cache_scan(&database).await {
+        let scan = scan_cache_for_mirrors(&config.cache_directory, &mirrors).await;
+        drop(mirrors);
+        match scan {
             Ok(totals) => {
                 let scanned = HumanFmt::Time(scan_start.elapsed().into());
                 let cache_size = totals.bytes;

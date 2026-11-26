@@ -145,8 +145,6 @@ fn is_legacy_ipv6_dir(name: &str) -> bool {
 
 /// Files that cannot be accessed are not included; a message is logged for each.
 pub(crate) async fn task_cache_scan(database: &Database) -> Result<ScanTotals, CacheScanError> {
-    let config = global_config();
-
     let mirrors = match database.get_mirrors().await {
         Ok(m) => m,
         Err(err) => {
@@ -159,13 +157,21 @@ pub(crate) async fn task_cache_scan(database: &Database) -> Result<ScanTotals, C
         }
     };
 
-    let paths = CachePaths::new(&config.cache_directory);
+    scan_cache_for_mirrors(&global_config().cache_directory, &mirrors).await
+}
+
+/// Scan against one mirror snapshot. Startup already has it from the migration checks.
+pub(crate) async fn scan_cache_for_mirrors(
+    cache_dir: &Path,
+    mirrors: &[MirrorEntry],
+) -> Result<ScanTotals, CacheScanError> {
+    let paths = CachePaths::new(cache_dir);
     let cache_path = paths.root();
 
     trace!("Scanning directory {}...", cache_path.log_path());
 
     // Keyed by the alias-resolved host directory name.
-    let nested = nested_paths_per_row(&mirrors);
+    let nested = nested_paths_per_row(mirrors);
     let mut mirrors_by_dir: HashMap<String, HostBucket<'_>> = HashMap::with_capacity(mirrors.len());
     for (mirror, nested) in mirrors.iter().zip(&nested) {
         let site = mirror.site();
