@@ -3,7 +3,6 @@ use std::borrow::Cow;
 use std::{
     net::{IpAddr, Ipv6Addr},
     num::{NonZero, TryFromIntError},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -392,24 +391,23 @@ async fn delete_mirror_rows(tx: &mut SqliteConnection, id: i64) -> Result<(), Er
 /// unclean shutdown leaves it uncheckpointed). `None` when the main file
 /// cannot be stat'ed; a missing/unreadable WAL simply contributes zero.
 async fn database_file_size(path: &DatabasePath) -> Option<u64> {
-    let main = tokio::fs::metadata(path)
-        .await
-        .inspect_err(|err| {
-            warn!(
-                "Failed to stat database {path}; reporting its on-disk size as unknown:  {}",
-                ErrorReport(err)
-            );
-        })
-        .ok()?
-        .len();
-
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let wal = tokio::fs::metadata(PathBuf::from(wal))
-        .await
-        .map_or(0, |md| md.len());
-
-    Some(main.saturating_add(wal))
+    let db_path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let main = std::fs::metadata(&db_path)?.len();
+        let mut wal = db_path.into_os_string();
+        wal.push("-wal");
+        let wal = std::fs::metadata(wal).map_or(0, |md| md.len());
+        Ok(main.saturating_add(wal))
+    })
+    .await
+    .unwrap_or_else(|err| Err(std::io::Error::other(err)))
+    .inspect_err(|err| {
+        warn!(
+            "Failed to stat database {path}; reporting its on-disk size as unknown:  {}",
+            ErrorReport(err)
+        );
+    })
+    .ok()
 }
 
 impl Database {
@@ -1600,7 +1598,20 @@ mod path_check_tests {
 mod connect_tests {
     use std::time::Duration;
 
-    use super::{Database, DatabasePath};
+    use super::{Database, DatabasePath, database_file_size};
+
+    #[tokio::test]
+    async fn database_size_counts_the_wal_only_with_a_main_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main = DatabasePath::from(dir.path().join("cache.db"));
+        let wal = dir.path().join("cache.db-wal");
+        std::fs::write(&main, b"main").expect("write database");
+        assert_eq!(database_file_size(&main).await, Some(4));
+        std::fs::write(&wal, b"sidecar").expect("write WAL");
+        assert_eq!(database_file_size(&main).await, Some(11));
+        std::fs::remove_file(&main).expect("remove database");
+        assert_eq!(database_file_size(&main).await, None);
+    }
 
     /// `?` and `%` are plain filename bytes: a URL-parsed path would cut
     /// at `?` into connection parameters (`mode=memory` opening a database
