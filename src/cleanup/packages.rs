@@ -188,10 +188,9 @@ pub(super) async fn reduce_file_list(
         len,
     } = index;
 
-    check_packages_file_size(compression, len).map_err(|source| ReduceError::TooLarge {
-        filename: filename.clone(),
-        source,
-    })?;
+    if let Err(source) = check_packages_file_size(compression, len) {
+        return Err(ReduceError::TooLarge { filename, source });
+    }
 
     let Some(compressed_size) = NonZero::new(len) else {
         return match compression {
