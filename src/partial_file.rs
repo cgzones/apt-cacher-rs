@@ -196,7 +196,7 @@ impl PartialDownload {
             Self::Fresh(guard) => create_partial_file(guard, 0o640).await,
             Self::Scratch => {
                 let path = CachePaths::global().scratch_file(filename);
-                tokio_tempfile(&path, 0o640).await
+                tokio_tempfile(path, 0o640).await
             }
         }
     }
@@ -566,24 +566,22 @@ pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
 /// Splice demotion duplicates this descriptor to read the growing file without
 /// reopening its pathname.
 pub(crate) async fn tokio_tempfile(
-    path: &Path,
+    mut path: CachePath,
     mode: u32,
 ) -> Result<(tokio::fs::File, TempPath), CacheError> {
     let mut rng = fastrand::Rng::new();
-
-    let mut buf = path.to_path_buf();
 
     let mut tries = 0;
     loop {
         const MAX_RETRIES: u32 = 10;
 
-        let s: String = std::iter::repeat_with(|| rng.alphanumeric())
+        let extension: String = std::iter::repeat_with(|| rng.alphanumeric())
             .take(6)
             .collect();
 
         assert!(
-            buf.set_extension(s),
-            "buf is non-empty so adding a new extension must succeed"
+            path.set_extension(&extension),
+            "scratch file path must have a filename"
         );
 
         // A retry's `set_extension` replaces the name that collided.
@@ -592,10 +590,10 @@ pub(crate) async fn tokio_tempfile(
             .read(true)
             .write(true)
             .mode(mode)
-            .open_async(&buf)
+            .open_async(&path)
             .await
         {
-            Ok(file) => return Ok((file, TempPath::scratch(buf.into()))),
+            Ok(file) => return Ok((file, TempPath::scratch(path))),
             Err(err)
                 if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
             {
@@ -604,7 +602,7 @@ pub(crate) async fn tokio_tempfile(
             Err(err) => {
                 return Err(CacheError::counted_io(
                     "create temporary cache file",
-                    &buf,
+                    &path,
                     err,
                 ));
             }
@@ -931,7 +929,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = dir.path().join("missing/volatile");
         let before = metrics::CACHE_IO_FAILURE.get();
-        let error = tokio_tempfile(&base, 0o640)
+        let error = tokio_tempfile(base.as_path().into(), 0o640)
             .await
             .expect_err("missing parent");
         let report = ErrorReport(&error).to_string();
@@ -956,7 +954,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = dir.path().join("volatile");
 
-        let (file, guard) = tokio_tempfile(&base, 0o640).await.expect("tempfile");
+        let (file, guard) = tokio_tempfile(base.as_path().into(), 0o640)
+            .await
+            .expect("tempfile");
         let removed = guard.to_path_buf();
         assert_ne!(removed, base, "the temp file gets a random extension");
         assert!(removed.is_file(), "temp file exists while guarded");
@@ -967,7 +967,7 @@ mod tests {
             "dropping the guard unlinks the temp file"
         );
 
-        let (file, guard) = tokio_tempfile(&base, 0o640).await.expect("tempfile");
+        let (file, guard) = tokio_tempfile(base.into(), 0o640).await.expect("tempfile");
         let kept = guard.defuse();
         drop(file);
         assert!(kept.is_file(), "defuse hands the file over intact");

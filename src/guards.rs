@@ -1153,10 +1153,12 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let directory = tempfile::tempdir().unwrap();
-            let (file, path) =
-                crate::partial_file::tokio_tempfile(&directory.path().join("bad.partial"), 0o600)
-                    .await
-                    .unwrap();
+            let (file, path) = crate::partial_file::tokio_tempfile(
+                directory.path().join("bad.partial").into(),
+                0o600,
+            )
+            .await
+            .unwrap();
             drop(file);
             let original_path = path.to_path_buf();
             let active = ActiveDownloads::new();

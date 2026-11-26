@@ -2534,9 +2534,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn demotion_reads_unlinked_volatile_file_without_retaining_the_write_lease() {
         let dir = tempfile::tempdir().unwrap();
-        let (file, path) = crate::partial_file::tokio_tempfile(&dir.path().join("volatile"), 0o640)
-            .await
-            .unwrap();
+        let (file, path) =
+            crate::partial_file::tokio_tempfile(dir.path().join("volatile").into(), 0o640)
+                .await
+                .unwrap();
         let barrier = cache_barrier(&path).await;
         let lifetime = Arc::downgrade(&barrier.write_lease());
         let receiver = barrier.subscribe();

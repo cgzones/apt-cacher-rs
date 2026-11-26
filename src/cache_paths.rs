@@ -167,6 +167,10 @@ impl std::fmt::Display for CachePath {
 }
 
 impl CachePath {
+    pub(crate) fn set_extension(&mut self, extension: &str) -> bool {
+        self.0.set_extension(extension)
+    }
+
     #[must_use]
     pub(crate) fn join(&self, path: impl AsRef<Path>) -> Self {
         Self(self.0.join(path))
