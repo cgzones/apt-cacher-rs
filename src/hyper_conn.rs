@@ -46,9 +46,7 @@ use crate::{
     cache_layout::{
         CacheMiss, CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason,
     },
-    cache_metadata::{
-        self, UpstreamMetadata, ValidatorGates, check_upstream_validators, write_upstream_metadata,
-    },
+    cache_metadata::{self, UpstreamMetadata, ValidatorGates, check_upstream_validators},
     cache_paths::CachePath,
     cache_quota::QuotaExceeded,
     channel_body::{ChannelBody, ChannelEvent},
@@ -78,7 +76,7 @@ use crate::{
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
-    partial_file::{self, TempPath},
+    partial_file::{self, TargetMetadata, TempPath},
     passthrough_limiter,
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
@@ -2256,12 +2254,6 @@ async fn serve_new_file_worker(
             .inherit_resumed(partial.resumed_validators()),
     );
     let (_parts, body) = fwd_response.into_parts();
-    let target_file = partial.target_file();
-
-    // Create/open the output file: partial path for permanent files, random temp for volatile.
-    // Defuse the guard once we take ownership of the partial path — from here on, the
-    // download's own `OnDrop::Keep` TempPath manages the file lifetime.
-    let (outfile, outpath) = partial.into_target(filename).await?;
     // Persist the validators (and the expected total, so a resume can detect
     // an upstream change) early, so they survive an interrupted download.
     // Only a permanent `.partial` is ever resumed; a volatile temp file is
@@ -2270,13 +2262,15 @@ async fn serve_new_file_worker(
         (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
         (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
     };
-    write_upstream_metadata(
-        &outfile,
-        &outpath,
-        &upstream_metadata,
-        expected_size,
-        target_file,
-    );
+    let (outfile, outpath) = partial
+        .into_target(
+            filename,
+            Some(TargetMetadata {
+                validators: Arc::clone(&upstream_metadata),
+                expected_size,
+            }),
+        )
+        .await?;
 
     if resume_offset > 0 {
         info!(

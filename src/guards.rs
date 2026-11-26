@@ -1156,6 +1156,7 @@ mod tests {
             let (file, path) = crate::partial_file::tokio_tempfile(
                 directory.path().join("bad.partial").into(),
                 0o600,
+                None,
             )
             .await
             .unwrap();

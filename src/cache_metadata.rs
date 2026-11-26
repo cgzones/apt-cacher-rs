@@ -199,33 +199,48 @@ pub(crate) fn write_upstream_metadata(
     if !xattr_helpers::xattr_supported() {
         return;
     }
+    tokio::task::block_in_place(|| {
+        write_upstream_metadata_blocking(
+            &xattr_helpers::XattrFile(file),
+            display_path,
+            meta,
+            expected_size,
+            target,
+        );
+    });
+}
+
+/// Caller owns the blocking section and has checked xattr support.
+pub(crate) fn write_upstream_metadata_blocking(
+    file: &impl xattr::FileExt,
+    display_path: &Path,
+    meta: &UpstreamMetadata,
+    expected_size: Option<u64>,
+    target: TargetFile,
+) {
     let UpstreamMetadata {
         etag,
         last_modified,
     } = meta;
-    // One blocking section for all three attributes.
-    tokio::task::block_in_place(|| {
-        let file = &xattr_helpers::XattrFile(file);
-        match etag {
-            Some(etag) => xattr_helpers::write(file, display_path, etag),
-            None => {
-                if target == TargetFile::Resumed {
-                    xattr_helpers::remove_stale::<ETag>(file, display_path);
-                }
+    match etag {
+        Some(etag) => xattr_helpers::write(file, display_path, etag),
+        None => {
+            if target == TargetFile::Resumed {
+                xattr_helpers::remove_stale::<ETag>(file, display_path);
             }
         }
-        match last_modified {
-            Some(lm) => xattr_helpers::write(file, display_path, lm),
-            None => {
-                if target == TargetFile::Resumed {
-                    xattr_helpers::remove_stale::<LastModified>(file, display_path);
-                }
+    }
+    match last_modified {
+        Some(lm) => xattr_helpers::write(file, display_path, lm),
+        None => {
+            if target == TargetFile::Resumed {
+                xattr_helpers::remove_stale::<LastModified>(file, display_path);
             }
         }
-        if let Some(size) = expected_size {
-            xattr_helpers::write(file, display_path, &ExpectedSize(size));
-        }
-    });
+    }
+    if let Some(size) = expected_size {
+        xattr_helpers::write(file, display_path, &ExpectedSize(size));
+    }
 }
 
 /// A malformed upstream validator discarded by [`check_upstream_validators`],

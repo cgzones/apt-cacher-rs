@@ -19,7 +19,9 @@ use std::{fmt, ops::Deref, path::Path};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    cache_metadata::{TargetFile, UpstreamMetadata},
+    cache_metadata::{
+        TargetFile, UpstreamMetadata, write_upstream_metadata, write_upstream_metadata_blocking,
+    },
     cache_paths::{CachePath, CachePaths},
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
     deb_mirror,
@@ -35,6 +37,27 @@ use crate::{
     transfer_error::CacheError,
     warn_once_or_info, xattr_helpers,
 };
+
+/// Validators to persist when Hyper acquires its output file. Splice waits
+/// for its range decision before writing the same attributes.
+pub(crate) struct TargetMetadata {
+    pub(crate) validators: std::sync::Arc<UpstreamMetadata>,
+    pub(crate) expected_size: Option<u64>,
+}
+
+impl TargetMetadata {
+    fn write_new(&self, file: &std::fs::File, path: &Path) {
+        if xattr_helpers::xattr_supported() {
+            write_upstream_metadata_blocking(
+                file,
+                path,
+                &self.validators,
+                self.expected_size,
+                TargetFile::New,
+            );
+        }
+    }
+}
 
 /// Tri-state of an in-progress download's partial-file handling.
 ///
@@ -155,6 +178,7 @@ impl PartialDownload {
 
     /// Only a resumed partial can carry xattrs of an earlier attempt; a
     /// `Fresh` partial and a scratch file are created with `O_EXCL`.
+    #[cfg(feature = "splice")]
     pub(crate) fn target_file(&self) -> TargetFile {
         match self {
             Self::Resumable(_) => TargetFile::Resumed,
@@ -171,6 +195,7 @@ impl PartialDownload {
     pub(crate) async fn into_target(
         self,
         filename: &Path,
+        initial: Option<TargetMetadata>,
     ) -> Result<(tokio::fs::File, TempPath), CacheError> {
         use tokio::io::AsyncSeekExt as _;
 
@@ -191,12 +216,21 @@ impl PartialDownload {
                         format!("file has {size} bytes; expected {resume_offset}"),
                     ));
                 }
+                if let Some(initial) = initial {
+                    write_upstream_metadata(
+                        &file,
+                        &guard,
+                        &initial.validators,
+                        initial.expected_size,
+                        TargetFile::Resumed,
+                    );
+                }
                 Ok((file, guard))
             }
-            Self::Fresh(guard) => create_partial_file(guard, 0o640).await,
+            Self::Fresh(guard) => create_partial_file(guard, 0o640, initial).await,
             Self::Scratch => {
                 let path = CachePaths::global().scratch_file(filename);
-                tokio_tempfile(path, 0o640).await
+                tokio_tempfile(path, 0o640, initial).await
             }
         }
     }
@@ -637,6 +671,7 @@ pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
 pub(crate) async fn tokio_tempfile(
     mut path: CachePath,
     mode: u32,
+    initial: Option<TargetMetadata>,
 ) -> Result<(tokio::fs::File, TempPath), CacheError> {
     tokio::task::spawn_blocking(move || {
         let mut rng = fastrand::Rng::new();
@@ -662,7 +697,13 @@ pub(crate) async fn tokio_tempfile(
                 .mode(mode)
                 .open(&path)
             {
-                Ok(file) => return Ok((tokio::fs::File::from_std(file), TempPath::scratch(path))),
+                Ok(file) => {
+                    let guard = TempPath::scratch(path);
+                    if let Some(initial) = initial {
+                        initial.write_new(&file, &guard);
+                    }
+                    return Ok((tokio::fs::File::from_std(file), guard));
+                }
                 Err(err)
                     if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
                 {
@@ -815,6 +856,7 @@ async fn open_partial_file(
 async fn create_partial_file(
     guard: TempPath,
     mode: u32,
+    initial: Option<TargetMetadata>,
 ) -> Result<(tokio::fs::File, TempPath), CacheError> {
     fn open(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
         nofollow_options()
@@ -871,6 +913,9 @@ async fn create_partial_file(
     tokio::task::spawn_blocking(move || {
         let mut guard = guard;
         let file = file_ops(&mut guard, mode)?;
+        if let Some(initial) = initial {
+            initial.write_new(&file, &guard);
+        }
         Ok((tokio::fs::File::from_std(file), guard))
     })
     .await
@@ -1016,7 +1061,7 @@ mod tests {
             expected_total: None,
             validator: ETag::parse("\"strong\"").unwrap().into_strong().unwrap(),
         })
-        .into_target(Path::new("x.deb"))
+        .into_target(Path::new("x.deb"), None)
         .await
         .expect_err("5 != 4");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
@@ -1031,7 +1076,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = dir.path().join("missing/volatile");
         let before = metrics::CACHE_IO_FAILURE.get();
-        let error = tokio_tempfile(base.as_path().into(), 0o640)
+        let error = tokio_tempfile(base.as_path().into(), 0o640, None)
             .await
             .expect_err("missing parent");
         let report = ErrorReport(&error).to_string();
@@ -1064,7 +1109,7 @@ mod tests {
             .unwrap();
         let resume = pause_blocking_pool(&runtime);
         runtime.block_on(async {
-            let mut opening = Box::pin(tokio_tempfile(path.as_path().into(), 0o640));
+            let mut opening = Box::pin(tokio_tempfile(path.as_path().into(), 0o640, None));
             assert!(
                 opening
                     .as_mut()
@@ -1088,7 +1133,7 @@ mod tests {
             .build()
             .expect("test runtime");
         let (removed, kept) = runtime.block_on(async {
-            let (file, guard) = tokio_tempfile(base.as_path().into(), 0o640)
+            let (file, guard) = tokio_tempfile(base.as_path().into(), 0o640, None)
                 .await
                 .expect("tempfile");
             let removed = guard.to_path_buf();
@@ -1097,7 +1142,7 @@ mod tests {
             drop(file);
             drop(guard);
 
-            let (file, guard) = tokio_tempfile(dir.path().join("keep").into(), 0o640)
+            let (file, guard) = tokio_tempfile(dir.path().join("keep").into(), 0o640, None)
                 .await
                 .expect("tempfile");
             let kept = guard.to_path_buf();
@@ -1133,7 +1178,7 @@ mod tests {
         .expect("no partial exists yet");
         assert_eq!(guard.as_ref(), path.as_path());
 
-        let (mut file, guard) = create_partial_file(guard, 0o640)
+        let (mut file, guard) = create_partial_file(guard, 0o640, None)
             .await
             .expect("create partial");
         file.write_all(b"hello").await.expect("write");
@@ -1200,7 +1245,7 @@ mod tests {
         seed(&path, b"leftover");
         runtime.block_on(async {
             let guard = TempPath::keeping(claim(&path), None);
-            let mut create = Box::pin(create_partial_file(guard, 0o640));
+            let mut create = Box::pin(create_partial_file(guard, 0o640, None));
 
             // Queue the one job (exclusive open, leftover unlink, retried
             // create) behind a paused worker, then cancel the request.
@@ -1232,7 +1277,7 @@ mod tests {
         let planted = plant_raw::<ETag>(&leftover, b"\"old\"");
         let old_ino = leftover.metadata().expect("stat leftover").ino();
 
-        let (file, guard) = create_partial_file(TempPath::keeping(claim(&path), None), 0o640)
+        let (file, guard) = create_partial_file(TempPath::keeping(claim(&path), None), 0o640, None)
             .await
             .expect("create over a leftover");
         assert_eq!(guard.as_ref(), path.as_path());
@@ -1458,7 +1503,7 @@ mod tests {
         let guard = expect_fresh(resume, "no ETag means no resume");
 
         std::fs::write(&path, b"leftover!").expect("plant leftover");
-        let (file, guard) = create_partial_file(guard, 0o640)
+        let (file, guard) = create_partial_file(guard, 0o640, None)
             .await
             .expect("create over a leftover");
         assert_eq!(

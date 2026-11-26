@@ -468,7 +468,7 @@ async fn prepare_cache_target(
     let target_file = partial.target_file();
     let (mut ibarrier, (tempfile, temppath, last_modified, cache_time)) = ibarrier
         .run(async |_barrier| {
-            let (tempfile, temppath) = partial.into_target(filename).await?;
+            let (tempfile, temppath) = partial.into_target(filename, None).await?;
             let (last_modified, cache_time): (LastModified, HttpDate) = if let Some(value) =
                 download_meta.last_modified.as_ref()
             {

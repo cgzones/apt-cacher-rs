@@ -2542,7 +2542,7 @@ mod tests {
     async fn demotion_reads_unlinked_volatile_file_without_retaining_the_write_lease() {
         let dir = tempfile::tempdir().unwrap();
         let (file, path) =
-            crate::partial_file::tokio_tempfile(dir.path().join("volatile").into(), 0o640)
+            crate::partial_file::tokio_tempfile(dir.path().join("volatile").into(), 0o640, None)
                 .await
                 .unwrap();
         let barrier = cache_barrier(&path).await;
