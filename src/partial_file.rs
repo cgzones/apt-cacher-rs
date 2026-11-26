@@ -19,9 +19,7 @@ use std::{fmt, ops::Deref, path::Path};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    cache_metadata::{
-        TargetFile, UpstreamMetadata, write_upstream_metadata, write_upstream_metadata_blocking,
-    },
+    cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
     cache_paths::{CachePath, CachePaths},
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
     deb_mirror,
@@ -46,14 +44,14 @@ pub(crate) struct TargetMetadata {
 }
 
 impl TargetMetadata {
-    fn write_new(&self, file: &std::fs::File, path: &Path) {
+    fn write(&self, file: &std::fs::File, path: &Path, target: TargetFile) {
         if xattr_helpers::xattr_supported() {
             write_upstream_metadata_blocking(
                 file,
                 path,
                 &self.validators,
                 self.expected_size,
-                TargetFile::New,
+                target,
             );
         }
     }
@@ -83,7 +81,7 @@ pub(crate) enum PartialDownload {
 
 /// Evidence read from the open partial. Only this module can construct it.
 pub(crate) struct ResumablePartial {
-    file: tokio::fs::File,
+    file: std::fs::File,
     guard: TempPath,
     stored: UpstreamMetadata,
     offset: std::num::NonZero<u64>,
@@ -197,7 +195,7 @@ impl PartialDownload {
         filename: &Path,
         initial: Option<TargetMetadata>,
     ) -> Result<(tokio::fs::File, TempPath), CacheError> {
-        use tokio::io::AsyncSeekExt as _;
+        use std::io::Seek as _;
 
         match self {
             Self::Resumable(ResumablePartial {
@@ -205,8 +203,8 @@ impl PartialDownload {
                 guard,
                 offset,
                 ..
-            }) => {
-                let size = file.seek(std::io::SeekFrom::End(0)).await.map_err(|err| {
+            }) => tokio::task::spawn_blocking(move || {
+                let size = file.seek(std::io::SeekFrom::End(0)).map_err(|err| {
                     CacheError::counted_io("seek partial cache file", &guard, err)
                 })?;
                 let resume_offset = offset.get();
@@ -217,16 +215,12 @@ impl PartialDownload {
                     ));
                 }
                 if let Some(initial) = initial {
-                    write_upstream_metadata(
-                        &file,
-                        &guard,
-                        &initial.validators,
-                        initial.expected_size,
-                        TargetFile::Resumed,
-                    );
+                    initial.write(&file, &guard, TargetFile::Resumed);
                 }
-                Ok((file, guard))
-            }
+                Ok((tokio::fs::File::from_std(file), guard))
+            })
+            .await
+            .expect("partial resume preparation task failed"),
             Self::Fresh(guard) => create_partial_file(guard, 0o640, initial).await,
             Self::Scratch => {
                 let path = CachePaths::global().scratch_file(filename);
@@ -700,7 +694,7 @@ pub(crate) async fn tokio_tempfile(
                 Ok(file) => {
                     let guard = TempPath::scratch(path);
                     if let Some(initial) = initial {
-                        initial.write_new(&file, &guard);
+                        initial.write(&file, &guard, TargetFile::New);
                     }
                     return Ok((tokio::fs::File::from_std(file), guard));
                 }
@@ -737,7 +731,7 @@ fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> Ca
 }
 
 struct OpenedPartial {
-    file: tokio::fs::File,
+    file: std::fs::File,
     size: u64,
     validators: Option<ResumeValidators>,
 }
@@ -824,7 +818,7 @@ async fn open_partial_file(
             ResumeValidators::read(&file, path)
         };
         Ok(OpenedPartial {
-            file: tokio::fs::File::from_std(file),
+            file,
             size,
             validators,
         })
@@ -914,7 +908,7 @@ async fn create_partial_file(
         let mut guard = guard;
         let file = file_ops(&mut guard, mode)?;
         if let Some(initial) = initial {
-            initial.write_new(&file, &guard);
+            initial.write(&file, &guard, TargetFile::New);
         }
         Ok((tokio::fs::File::from_std(file), guard))
     })
@@ -1192,8 +1186,7 @@ mod tests {
             .await
             .expect("partial reopens");
         assert_eq!(size, 5);
-        file.write_all(b"!").await.expect("resume write");
-        file.flush().await.expect("flush resumed file");
+        std::io::Write::write_all(&mut file, b"!").expect("resume write");
         assert_eq!(std::fs::read(&path).expect("read resumed file"), b"hello!");
         drop(file);
 

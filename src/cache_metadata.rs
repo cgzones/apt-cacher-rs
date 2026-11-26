@@ -168,7 +168,7 @@ pub(crate) fn revalidate(
     }
 }
 
-/// Where [`write_upstream_metadata`] writes: what decides whether a
+/// Where [`write_upstream_metadata_blocking`] writes: what decides whether a
 /// validator the metadata lacks can be left alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetFile {
@@ -189,6 +189,7 @@ pub(crate) enum TargetFile {
 /// is removed from a [`TargetFile::Resumed`] partial: a stale one left by
 /// the earlier attempt would otherwise be what a restart reads back for a
 /// file whose download published `None`.
+#[cfg(any(feature = "splice", test))]
 pub(crate) fn write_upstream_metadata(
     file: &tokio::fs::File,
     display_path: &Path,
