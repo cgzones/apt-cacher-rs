@@ -286,29 +286,24 @@ async fn prepare_partial_resume_at(
         }
     };
     match open_partial_file(claim, quota).await {
-        Ok((file, size, guard)) if size > 0 => {
-            // One blocking section for the three attributes; the other two
-            // are read only behind a strong `ETag`.
-            let read = || {
-                let xfile = &xattr_helpers::XattrFile(&file);
-                let if_range =
-                    xattr_helpers::read::<ETag>(xfile, &guard).and_then(ETag::into_strong)?;
-                let last_modified = xattr_helpers::read::<LastModified>(xfile, &guard);
-                let expected_total =
-                    xattr_helpers::read::<xattr_helpers::ExpectedSize>(xfile, &guard);
-                Some((if_range, last_modified, expected_total))
-            };
-            let validators = if xattr_helpers::xattr_supported() {
-                tokio::task::block_in_place(read)
-            } else {
-                None
-            };
-            if let Some((if_range, last_modified, expected_total)) = validators {
+        Ok((
+            OpenedPartial {
+                file,
+                size,
+                validators,
+            },
+            guard,
+        )) if size > 0 => {
+            if let Some(ResumeValidators {
+                if_range,
+                last_modified,
+                expected_total,
+            }) = validators
+            {
                 let stored = UpstreamMetadata {
                     etag: Some(if_range.as_etag().clone()),
                     last_modified,
                 };
-                let expected_total = expected_total.map(|xattr_helpers::ExpectedSize(size)| size);
                 if let Some(total) = expected_total {
                     info!(
                         "{} partial download ({} out of {}) for {debname} from mirror {mirror}, will attempt resume",
@@ -341,8 +336,9 @@ async fn prepare_partial_resume_at(
                 Ok(PartialDownload::Fresh(guard.renew().await))
             }
         }
-        Ok((_file, _size, guard)) => Ok(PartialDownload::Fresh(guard)),
-        Err(PartialOpenError::NotFound(guard)) => Ok(PartialDownload::Fresh(guard)),
+        Ok((_, guard)) | Err(PartialOpenError::NotFound(guard)) => {
+            Ok(PartialDownload::Fresh(guard))
+        }
         // Recoverable without touching the other names: unlinking ours
         // removes one link, and the fresh download starts on a new inode.
         Err(PartialOpenError::HardLinked { nlink, guard }) => {
@@ -696,6 +692,30 @@ fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> Ca
     paths.partial_file(ibarrier.layout(), ibarrier.site(), Path::new(&filename))
 }
 
+struct OpenedPartial {
+    file: tokio::fs::File,
+    size: u64,
+    validators: Option<ResumeValidators>,
+}
+
+struct ResumeValidators {
+    if_range: StrongETag,
+    last_modified: Option<LastModified>,
+    expected_total: Option<u64>,
+}
+
+impl ResumeValidators {
+    fn read(file: &std::fs::File, path: &Path) -> Option<Self> {
+        let if_range = xattr_helpers::read::<ETag>(file, path)?.into_strong()?;
+        Some(Self {
+            if_range,
+            last_modified: xattr_helpers::read::<LastModified>(file, path),
+            expected_total: xattr_helpers::read::<xattr_helpers::ExpectedSize>(file, path)
+                .map(|size| size.0),
+        })
+    }
+}
+
 /// Open the existing partial file at the claimed path for writing at the end,
 /// returning the file, its current size, and an `OnDrop::Keep` `TempPath`
 /// guard holding the claim.
@@ -710,7 +730,7 @@ fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> Ca
 async fn open_partial_file(
     claim: PartialClaim,
     quota: Option<CacheQuota>,
-) -> Result<(tokio::fs::File, u64, TempPath), PartialOpenError> {
+) -> Result<(OpenedPartial, TempPath), PartialOpenError> {
     use std::{io::Seek as _, os::unix::fs::MetadataExt as _};
 
     enum FileOpsError {
@@ -719,7 +739,7 @@ async fn open_partial_file(
         Failed(CacheError),
     }
 
-    fn file_ops(path: &CachePath) -> Result<(std::fs::File, u64), FileOpsError> {
+    fn file_ops(path: &CachePath) -> Result<OpenedPartial, FileOpsError> {
         let mut file = nofollow_options()
             .write(true)
             .read(true)
@@ -754,7 +774,16 @@ async fn open_partial_file(
             FileOpsError::Failed(CacheError::counted_io("seek partial file", path, err))
         })?;
 
-        Ok((file, size))
+        let validators = if size == 0 {
+            None
+        } else {
+            ResumeValidators::read(&file, path)
+        };
+        Ok(OpenedPartial {
+            file: tokio::fs::File::from_std(file),
+            size,
+            validators,
+        })
     }
 
     let mut guard = TempPath::keeping(claim, quota);
@@ -765,7 +794,7 @@ async fn open_partial_file(
         .await
         .expect("partial file open task failed");
     match result {
-        Ok((file, size)) => Ok((tokio::fs::File::from_std(file), size, guard)),
+        Ok(opened) => Ok((opened, guard)),
         Err(FileOpsError::NotFound) => {
             guard.set_on_disk(false);
             Err(PartialOpenError::NotFound(guard))
@@ -973,7 +1002,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("x.partial");
         tokio::fs::write(&path, b"12345").await.expect("seed");
-        let (file, _size, guard) = open_partial_file(claim(&path), None).await.expect("reopen");
+        let (OpenedPartial { file, .. }, guard) =
+            open_partial_file(claim(&path), None).await.expect("reopen");
         let before = metrics::CACHE_IO_FAILURE.get();
         let err = PartialDownload::Resumable(ResumablePartial {
             file,
@@ -1081,7 +1111,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(path.is_file(), "a partial survives its guard");
 
-        let (mut file, size, guard) = open_partial_file(claim(&path), None)
+        let (OpenedPartial { mut file, size, .. }, guard) = open_partial_file(claim(&path), None)
             .await
             .expect("partial reopens");
         assert_eq!(size, 5);
@@ -1157,9 +1187,7 @@ mod tests {
         assert!(!is_claimed(&path), "the finished job released the claim");
     }
 
-    // The xattr read runs through `block_in_place`, which needs the
-    // multi-thread runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn create_partial_file_replaces_a_leftover_instead_of_truncating_it() {
         use std::os::unix::fs::MetadataExt as _;
 
@@ -1254,9 +1282,7 @@ mod tests {
         );
     }
 
-    // The xattr read runs through `block_in_place`, which needs the
-    // multi-thread runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn prepare_partial_resume_discards_a_partial_without_etag() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
@@ -1277,9 +1303,7 @@ mod tests {
         );
     }
 
-    // The xattr read runs through `block_in_place`, which needs the
-    // multi-thread runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn prepare_partial_resume_discards_a_partial_with_a_weak_etag() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
@@ -1307,9 +1331,7 @@ mod tests {
         assert!(!path.exists(), "the stale partial is unlinked");
     }
 
-    // The xattr read runs through `block_in_place`, which needs the
-    // multi-thread runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn prepare_partial_resume_resumes_a_partial_with_etag() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
@@ -1360,9 +1382,7 @@ mod tests {
         assert!(!path.exists(), "the stale partial is unlinked");
     }
 
-    // The xattr reads run through `block_in_place`, which needs the
-    // multi-thread runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn prepare_partial_resume_reports_the_expected_total_from_xattr() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
@@ -1389,9 +1409,7 @@ mod tests {
         assert_eq!(resume.if_range(), Some("\"strong\""));
     }
 
-    // The xattr read runs through `block_in_place`, which needs the
-    // multi-thread runtime.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[tokio::test]
     async fn removing_a_kept_partial_releases_its_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
