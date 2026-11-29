@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, ReadBuf};
 
+use crate::blocking_decoder::{gz_decoder, xz_decoder};
 use crate::nonzero;
-use crate::xz_stream::xz_decoder;
 
 /// Largest request head (bytes, request line included) a client may send;
 /// a longer one is answered 431 (RFC 6585 section 5). The sendfile backend
@@ -363,8 +363,8 @@ impl AsyncRead for InputReader {
             Self::File(file) => Pin::new(file).poll_read(cx, buf),
             Self::Bytes(bytes) => {
                 // A memory cursor never waits for I/O. Charge its reads to
-                // Tokio's budget so a large raw/gzip index cannot monopolize
-                // a worker while the parser keeps finding ready bytes.
+                // Tokio's budget so a large raw index cannot monopolize a
+                // worker while the parser keeps finding ready bytes.
                 let budget = std::task::ready!(tokio::task::coop::poll_proceed(cx));
                 let read = Pin::new(bytes).poll_read(cx, buf);
                 if read.is_ready() {
@@ -410,31 +410,27 @@ async fn wrap_packages(
             buffer_size,
             LimitedReader::decompressed(InputReader::from(input), limit),
         )),
-        PackagesCompression::Gz => {
-            let input_reader = tokio::io::BufReader::with_capacity(
-                buffer_size,
-                LimitedReader::compressed(InputReader::from(input), input_cap),
-            );
-            let decoder = async_compression::tokio::bufread::GzipDecoder::new(input_reader);
-            Box::new(tokio::io::BufReader::with_capacity(
-                buffer_size,
-                LimitedReader::decompressed(decoder, limit),
-            ))
-        }
-        PackagesCompression::Xz => {
-            let decoder = match input {
-                PackagesInput::File(file) => {
-                    xz_decoder(LimitedReader::compressed(file.into_std().await, input_cap))
-                }
-                PackagesInput::Bytes(bytes) => {
-                    xz_decoder(LimitedReader::compressed(io::Cursor::new(bytes), input_cap))
-                }
+        PackagesCompression::Gz | PackagesCompression::Xz => {
+            let decoder = if compression == PackagesCompression::Gz {
+                gz_decoder
+            } else {
+                xz_decoder
             };
+            let input = LimitedReader::compressed(blocking_input(input).await, input_cap);
             Box::new(tokio::io::BufReader::with_capacity(
                 buffer_size,
-                LimitedReader::decompressed(decoder, limit),
+                LimitedReader::decompressed(decoder(input), limit),
             ))
         }
+    }
+}
+
+/// `input` as the blocking reader a decode task reads (see
+/// [`crate::blocking_decoder`]).
+async fn blocking_input(input: PackagesInput) -> Box<dyn io::Read + Send> {
+    match input {
+        PackagesInput::File(file) => Box::new(file.into_std().await),
+        PackagesInput::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
     }
 }
 
@@ -597,8 +593,8 @@ mod tests {
 
     #[tokio::test]
     async fn compressed_input_is_held_to_the_cap() {
-        let gz = crate::test_support::gzip(b"hello world\n").await;
-        let xz = crate::xz_stream::tests::HELLO_XZ;
+        let gz = crate::test_support::gzip(b"hello world\n");
+        let xz = crate::blocking_decoder::tests::HELLO_XZ;
 
         for (compression, encoded) in [
             (PackagesCompression::Gz, &gz[..]),

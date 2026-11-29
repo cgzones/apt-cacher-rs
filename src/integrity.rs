@@ -3722,7 +3722,7 @@ mod tests {
 
         // Highly-compressible payload: ~4 MiB of zero bytes gzips to a few KiB,
         // far past the 100x ratio cap.
-        let compressed = gzip(&vec![0u8; 4 * 1024 * 1024]).await;
+        let compressed = gzip(&vec![0u8; 4 * 1024 * 1024]);
 
         let f = temp_file_with(&compressed);
 
@@ -3737,8 +3737,7 @@ mod tests {
         .await
         .expect_err("a decompression bomb must abort Packages ingestion");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        // Pin it to the ratio guard rather than any incidental InvalidData
-        // (a malformed gzip stream would also surface as InvalidData).
+        // Pin it to the ratio guard rather than any incidental InvalidData.
         assert!(
             err.to_string().contains("decompressed size exceeds limit"),
             "unexpected error: {err}"
@@ -3754,7 +3753,7 @@ mod tests {
             "Package: a\nFilename: pool/main/a/a/a_1_amd64.deb\nSHA256: {}\n",
             index_parser::hex_encode(&sha),
         );
-        let f = temp_file_with(&gzip(packages.as_bytes()).await);
+        let f = temp_file_with(&gzip(packages.as_bytes()));
 
         ingest_packages_file(&reg, "deb.debian.org", "debian", f.path(), None, 64 * 1024)
             .await

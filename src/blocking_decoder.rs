@@ -1,16 +1,21 @@
-//! Pure-Rust XZ streaming decompressor.
+//! Pure-Rust streaming decompressors for the compressed `Packages`
+//! indexes: xz ([`xz_decoder`]) and gzip ([`gz_decoder`]).
 //!
-//! Drives `lzma_rust2::XzReader` in a tokio blocking task that sends its
+//! Each drives a blocking decoder (`lzma_rust2::XzReader`,
+//! `flate2::bufread::GzDecoder`) in a tokio blocking task that sends its
 //! output in [`CHUNK_SIZE`] chunks over a channel, read back through
 //! tokio-util's `StreamReader`, so callers can treat it as any other
-//! `AsyncRead`. The task reads its input synchronously, so the input is a
-//! blocking reader: a `tokio::fs::File` behind a `SyncIoBridge` would run
-//! every read as a second blocking-pool task that the decode thread sits
-//! blocked on.
+//! `AsyncRead` and the decode work stays off the async workers. The task
+//! reads its input synchronously, so the input is a blocking reader: a
+//! `tokio::fs::File` behind a `SyncIoBridge` would run every read as a
+//! second blocking-pool task that the decode thread sits blocked on.
 //!
-//! The decoder is built through `new_mem_limit`: the LZMA2 dictionary size
-//! comes verbatim from the (untrusted) block header.
-//! [`crate::limits::MAX_XZ_DICT_SIZE`] bounds it.
+//! The xz decoder is built through `new_mem_limit`: the LZMA2 dictionary
+//! size comes verbatim from the (untrusted) block header.
+//! [`crate::limits::MAX_XZ_DICT_SIZE`] bounds it. The gzip decoder is
+//! flate2's default pure-Rust backend (`miniz_oxide`; `deny.toml` bans the C
+//! ones) and decodes the first member only, ignoring trailing bytes, as
+//! the async-compression decoder it replaced did.
 //!
 //! One `XzReader::read` decodes until it has output or the input ends, and
 //! the decoder otherwise notices a consumer that went away only when it
@@ -29,11 +34,12 @@
 //! ~7 s, the same order as decoding
 //! [`crate::limits::MAX_DECOMPRESSED_PACKAGES_SIZE`] of real index (~5 s).
 
-use std::io::{self, Read as _};
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
+use flate2::bufread::GzDecoder;
 use futures_util::Stream;
 use lzma_rust2::{XzReader, lzma2_get_memory_usage};
 use tokio::sync::mpsc;
@@ -46,8 +52,23 @@ use crate::limits::MAX_XZ_DICT_SIZE;
 /// refill.
 const CHUNK_SIZE: usize = 64 * 1024;
 
-/// Async reader over a blocking [`XzReader`] decode.
-pub(crate) type XzDecoderStream = StreamReader<DecodedChunks, Bytes>;
+#[derive(Clone, Copy, Debug)]
+enum Format {
+    Xz,
+    Gz,
+}
+
+impl Format {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Xz => "xz",
+            Self::Gz => "gzip",
+        }
+    }
+}
+
+/// Async reader over a blocking decode.
+pub(crate) type DecoderStream = StreamReader<DecodedChunks, Bytes>;
 
 /// What the decode task sends: output, then exactly one `End` with the
 /// decode's result.
@@ -63,6 +84,7 @@ enum Chunk {
 /// runtime shutdown): that is an error, never a clean end of stream.
 pub(crate) struct DecodedChunks {
     rx: mpsc::Receiver<Chunk>,
+    format: Format,
     ended: bool,
 }
 
@@ -77,7 +99,10 @@ impl Stream for DecodedChunks {
             Some(Chunk::Data(chunk)) => return Poll::Ready(Some(Ok(chunk))),
             Some(Chunk::End(Ok(()))) => None,
             Some(Chunk::End(Err(err))) => Some(Err(err)),
-            None => Some(Err(io::Error::other("xz blocking task aborted"))),
+            None => Some(Err(io::Error::other(format!(
+                "{} blocking task aborted",
+                self.format.name()
+            )))),
         };
         self.ended = true;
         Poll::Ready(next)
@@ -85,7 +110,23 @@ impl Stream for DecodedChunks {
 }
 
 /// Multi-stream xz files are accepted (matches the `xz` CLI default).
-pub(crate) fn xz_decoder<R>(reader: R) -> XzDecoderStream
+pub(crate) fn xz_decoder<R>(reader: R) -> DecoderStream
+where
+    R: io::Read + Send + 'static,
+{
+    spawn_decoder(Format::Xz, reader)
+}
+
+/// The first gzip member only, like `gzip -d` of a single-member file;
+/// what follows it is ignored.
+pub(crate) fn gz_decoder<R>(reader: R) -> DecoderStream
+where
+    R: io::Read + Send + 'static,
+{
+    spawn_decoder(Format::Gz, reader)
+}
+
+fn spawn_decoder<R>(format: Format, reader: R) -> DecoderStream
 where
     R: io::Read + Send + 'static,
 {
@@ -96,6 +137,7 @@ where
 
     tokio::task::spawn_blocking(move || {
         let result = decode_stream(
+            format,
             reader,
             |chunk| {
                 tx.blocking_send(Chunk::Data(chunk))
@@ -108,13 +150,17 @@ where
         }
     });
 
-    StreamReader::new(DecodedChunks { rx, ended: false })
+    StreamReader::new(DecodedChunks {
+        rx,
+        format,
+        ended: false,
+    })
 }
 
 fn consumer_gone() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
-        "xz consumer went away; abandoning the decode",
+        "consumer went away; abandoning the decode",
     )
 }
 
@@ -147,7 +193,11 @@ fn name_mem_limit(err: io::Error) -> io::Error {
 }
 
 /// Fails every read with `BrokenPipe` once `abandoned` reports that the
-/// consumer is gone (see the module doc for why the check sits here).
+/// consumer is gone (see the module doc for why the check sits here), and
+/// retries an `Interrupted` read: flate2 passes one through mid-stream, the
+/// decode would end on it, and the consumer, which retries `Interrupted`
+/// itself (`limits::read_line_capped`), would read the end of stream that
+/// follows as a complete index.
 struct HangUpCheck<R, F> {
     inner: R,
     abandoned: F,
@@ -155,25 +205,31 @@ struct HangUpCheck<R, F> {
 
 impl<R: io::Read, F: Fn() -> bool> io::Read for HangUpCheck<R, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if (self.abandoned)() {
-            return Err(consumer_gone());
+        loop {
+            if (self.abandoned)() {
+                return Err(consumer_gone());
+            }
+            match self.inner.read(buf) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                other => return other,
+            }
         }
-        self.inner.read(buf)
     }
 }
 
-/// Decode `input`, handing the output to `emit` in full [`CHUNK_SIZE`]
-/// chunks (the last one shorter). A truncated stream fails, mostly as
-/// `UnexpectedEof` (a cut inside a following stream's magic bytes is
-/// `InvalidData`). Gives up with `BrokenPipe` at the first input refill
-/// after `abandoned` reports that the consumer is gone.
+/// Decode `input` as `format`, handing the output to `emit` in full
+/// [`CHUNK_SIZE`] chunks (the last one shorter). A truncated stream fails,
+/// mostly as `UnexpectedEof` (for xz, a cut inside a following stream's
+/// magic bytes is `InvalidData`). Gives up with `BrokenPipe` at the first
+/// input refill after `abandoned` reports that the consumer is gone.
 fn decode_stream(
+    format: Format,
     input: impl io::Read,
-    mut emit: impl FnMut(Bytes) -> io::Result<()>,
+    emit: impl FnMut(Bytes) -> io::Result<()>,
     abandoned: impl Fn() -> bool,
 ) -> io::Result<()> {
     // Buffered: `XzReader` parses headers, padding and the index a byte at a
-    // time.
+    // time, and flate2's `bufread` decoder takes a `BufRead`.
     let input = io::BufReader::with_capacity(
         CHUNK_SIZE,
         HangUpCheck {
@@ -181,11 +237,25 @@ fn decode_stream(
             abandoned,
         },
     );
-    let mut reader = XzReader::new_mem_limit(
-        input,
-        /* allow_multiple_streams = */ true,
-        xz_mem_limit_kb(),
-    );
+    match format {
+        Format::Xz => pump(
+            XzReader::new_mem_limit(
+                input,
+                /* allow_multiple_streams = */ true,
+                xz_mem_limit_kb(),
+            ),
+            emit,
+        )
+        .map_err(name_mem_limit),
+        Format::Gz => pump(GzDecoder::new(input), emit),
+    }
+}
+
+/// Read `decoder` to its end in [`CHUNK_SIZE`] chunks.
+fn pump(
+    mut decoder: impl io::Read,
+    mut emit: impl FnMut(Bytes) -> io::Result<()>,
+) -> io::Result<()> {
     loop {
         // Decoded in place into the buffer that becomes the chunk, so the
         // output is copied once, by the consumer.
@@ -195,10 +265,10 @@ fn decode_stream(
             if filled == CHUNK_SIZE {
                 break None;
             }
-            match reader.read(&mut chunk[filled..]) {
+            match decoder.read(&mut chunk[filled..]) {
                 Ok(0) => break Some(Ok(())),
                 Ok(len) => filled += len,
-                Err(err) => break Some(Err(name_mem_limit(err))),
+                Err(err) => break Some(Err(err)),
             }
         };
         // Output decoded before an error still reaches the consumer, ahead
@@ -384,13 +454,175 @@ pub(crate) mod tests {
         assert_eq!(&out, b"hello world\nhello world\n");
     }
 
+    async fn gunzip(input: Vec<u8>) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        gz_decoder(Cursor::new(input))
+            .read_to_end(&mut out)
+            .await
+            .map(|_| out)
+    }
+
+    /// Serves the first 10 bytes of `inner` (a gzip header's fixed part),
+    /// then returns `Interrupted` once, as a plain file read may under a
+    /// signal, then serves the rest.
+    struct InterruptedOnce<R> {
+        inner: R,
+        reads: usize,
+    }
+
+    impl<R: io::Read> io::Read for InterruptedOnce<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            match self.reads {
+                1 => {
+                    let len = buf.len().min(10);
+                    self.inner.read(&mut buf[..len])
+                }
+                2 => Err(io::ErrorKind::Interrupted.into()),
+                _ => self.inner.read(buf),
+            }
+        }
+    }
+
+    /// An interrupted input read is retried, never ends the decode: the
+    /// consumer retries `Interrupted` itself (`limits::read_line_capped`)
+    /// and would read the stream's end that follows as a complete index.
+    #[tokio::test]
+    async fn an_interrupted_input_read_is_retried() {
+        let gz = crate::test_support::gzip(b"hello world\n");
+        for (decoder, name) in [
+            (
+                gz_decoder(InterruptedOnce {
+                    inner: Cursor::new(gz),
+                    reads: 0,
+                }),
+                "gzip",
+            ),
+            (
+                xz_decoder(InterruptedOnce {
+                    inner: Cursor::new(HELLO_XZ),
+                    reads: 0,
+                }),
+                "xz",
+            ),
+        ] {
+            let mut decoder = decoder;
+            let mut out = Vec::new();
+            let result = decoder.read_to_end(&mut out).await;
+            assert!(result.is_ok(), "{name}: {result:?}");
+            assert_eq!(out, b"hello world\n", "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn decodes_gzip() {
+        let gz = crate::test_support::gzip(b"hello world\n");
+        assert_eq!(gunzip(gz).await.expect("decodes"), b"hello world\n");
+    }
+
+    #[tokio::test]
+    async fn gzip_decodes_the_first_member_only() {
+        // What follows the first member, another member or junk, is
+        // ignored, as the async-compression decoder did by default.
+        let first = crate::test_support::gzip(b"first\n");
+        for tail in [crate::test_support::gzip(b"second\n"), b"junk".to_vec()] {
+            let out = gunzip([&first[..], &tail[..]].concat())
+                .await
+                .expect("decodes");
+            assert_eq!(out, b"first\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn truncated_gzip_is_an_error() {
+        let payload: Vec<u8> = (0..64 * 1024_u32)
+            .map(|i| u8::try_from(i % 251).expect("below 251"))
+            .collect();
+        let gz = crate::test_support::gzip(&payload);
+        // Inside the deflate data, and inside the CRC/size trailer.
+        for cut in [gz.len() / 2, gz.len() - 4] {
+            let err = gunzip(gz[..cut].to_vec())
+                .await
+                .expect_err("a truncated gzip stream must be an error");
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "cut {cut}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn corrupt_gzip_checksum_is_an_error() {
+        let mut gz = crate::test_support::gzip(b"hello world\n");
+        let crc = gz.len() - 8;
+        gz[crc] ^= 0xFF;
+        gunzip(gz)
+            .await
+            .expect_err("a CRC mismatch must be an error");
+    }
+
+    /// flate2's header checks, stricter than async-compression's: a
+    /// reserved flag bit is refused, and so is a file name or comment of
+    /// 64 KiB or more.
+    #[tokio::test]
+    async fn gzip_header_limits() {
+        let plain = crate::test_support::gzip(b"hello world\n");
+        // `plain` with `flag` set and a `len`-byte zero-terminated field
+        // after the fixed 10-byte header.
+        let with_field = |flag: u8, len: usize| {
+            let mut gz = plain[..10].to_vec();
+            gz[3] |= flag;
+            gz.extend(std::iter::repeat_n(b'a', len));
+            gz.push(0);
+            gz.extend_from_slice(&plain[10..]);
+            gz
+        };
+        for (name, flag) in [("FNAME", 0x08), ("FCOMMENT", 0x10)] {
+            let out = gunzip(with_field(flag, 0xFFFF))
+                .await
+                .expect("a field below 64 KiB decodes");
+            assert_eq!(out, b"hello world\n", "{name}");
+            let err = gunzip(with_field(flag, 0x1_0000))
+                .await
+                .expect_err("a 64 KiB field must be refused");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}: {err}");
+        }
+        let mut reserved = plain.clone();
+        reserved[3] |= 0x20;
+        let err = gunzip(reserved)
+            .await
+            .expect_err("a reserved flag bit must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+    }
+
+    /// Several full chunks and a short last one reach the consumer whole and
+    /// in order, through a reader smaller than a chunk.
+    #[tokio::test]
+    async fn a_multi_chunk_decode_arrives_in_order() {
+        let payload: Vec<u8> = (0..u32::try_from(3 * CHUNK_SIZE + 1000).expect("fits u32"))
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut decoder = gz_decoder(Cursor::new(crate::test_support::gzip(&payload)));
+        let mut out = Vec::new();
+        let mut buf = [0u8; 1000];
+        loop {
+            let read = decoder.read(&mut buf).await.expect("decodes");
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read]);
+        }
+        assert!(out == payload, "{} of {} bytes", out.len(), payload.len());
+    }
+
     /// A decoder whose task sent `chunks` and then ended its channel.
-    fn decoder_of(chunks: Vec<Chunk>) -> XzDecoderStream {
+    fn decoder_of(chunks: Vec<Chunk>) -> DecoderStream {
         let (tx, rx) = mpsc::channel(chunks.len().max(1));
         for chunk in chunks {
             assert!(tx.try_send(chunk).is_ok(), "the channel has room");
         }
-        StreamReader::new(DecodedChunks { rx, ended: false })
+        StreamReader::new(DecodedChunks {
+            rx,
+            format: Format::Xz,
+            ended: false,
+        })
     }
 
     #[tokio::test]
@@ -477,8 +709,13 @@ pub(crate) mod tests {
         // below is the hang-up, never a malformed input.
         let xz = empty_blocks_xz(3, DICT_1MIB);
         let mut out = Vec::new();
-        decode_stream(&mut Cursor::new(&xz[..]), collect(&mut out), || false)
-            .expect("three empty blocks form a valid stream");
+        decode_stream(
+            Format::Xz,
+            &mut Cursor::new(&xz[..]),
+            collect(&mut out),
+            || false,
+        )
+        .expect("three empty blocks form a valid stream");
         assert_eq!(out, [] as [u8; 0]);
     }
 
@@ -536,12 +773,14 @@ pub(crate) mod tests {
         // Property byte 0x1c is a 64 MiB dictionary, the cap; 0x1d is the
         // next size LZMA2 can declare, 96 MiB.
         decode_stream(
+            Format::Xz,
             Cursor::new(empty_blocks_xz(1, 0x1c)),
             collect(&mut Vec::new()),
             || false,
         )
         .expect("a dictionary at the cap must decode");
         let err = decode_stream(
+            Format::Xz,
             Cursor::new(empty_blocks_xz(1, 0x1d)),
             collect(&mut Vec::new()),
             || false,
@@ -554,7 +793,7 @@ pub(crate) mod tests {
     fn abandoned_decode_stops_before_reading() {
         let mut input = Cursor::new(HELLO_XZ);
         let mut out = Vec::new();
-        let err = decode_stream(&mut input, collect(&mut out), || true)
+        let err = decode_stream(Format::Xz, &mut input, collect(&mut out), || true)
             .expect_err("a decode nobody reads must stop");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
         assert_eq!(input.position(), 0);

@@ -414,10 +414,10 @@ mod tests {
         0x59, 0x5a,
     ];
 
-    async fn encoded_index(compression: PackagesCompression) -> Vec<u8> {
+    fn encoded_index(compression: PackagesCompression) -> Vec<u8> {
         match compression {
             PackagesCompression::Raw => INDEX_RAW.to_vec(),
-            PackagesCompression::Gz => gzip(INDEX_RAW).await,
+            PackagesCompression::Gz => gzip(INDEX_RAW),
             PackagesCompression::Xz => INDEX_XZ.to_vec(),
         }
     }
@@ -488,7 +488,7 @@ mod tests {
             PackagesCompression::Xz,
         ] {
             for via in [Via::File, Via::Bytes] {
-                let index = index_via(via, compression, encoded_index(compression).await).await;
+                let index = index_via(via, compression, encoded_index(compression)).await;
                 let (result, left) = reduce_keys(
                     index,
                     dir.path(),
@@ -582,7 +582,7 @@ mod tests {
         let root = Path::new("/nonexistent");
         let keys = ["keep-me.deb"];
         // 4 MiB of newlines gzips to a few KiB, far past the ratio cap.
-        let bomb = gzip(&vec![b'\n'; 4 * 1024 * 1024]).await;
+        let bomb = gzip(&vec![b'\n'; 4 * 1024 * 1024]);
 
         for via in [Via::File, Via::Bytes] {
             let (result, left) = reduce_keys(

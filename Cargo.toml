@@ -41,12 +41,14 @@ tls_rustls = ["dep:hyper-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:
 
 
 [dependencies]
-async-compression = { version = "0.4.41", features = ["tokio", "gzip"] }
 bytes = "1.6.0"
 clap = { version = "4.5.60", default-features = false, features = ["derive", "error-context", "help", "std", "usage"] }
 coarsetime = "0.1.37"
 const-hex = { version = "1.19.3", default-features = false, features = ["alloc"] }
 fastrand = "2.3.0"
+# gzip `Packages` decoding; the default backend is the pure-Rust miniz_oxide
+# (deny.toml bans the C ones).
+flate2 = "1.1.4"
 futures-util = { version = "0.3.33", default-features = false, features = ["std"] }
 hashbrown = "0.17.0"
 http = "1.4.0"

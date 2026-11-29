@@ -107,14 +107,12 @@ pub(crate) fn pause_blocking_pool(
     resume
 }
 
-pub(crate) async fn gzip(raw: &[u8]) -> Vec<u8> {
-    use async_compression::tokio::write::GzipEncoder;
-    use tokio::io::AsyncWriteExt as _;
+pub(crate) fn gzip(raw: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
 
-    let mut encoder = GzipEncoder::new(Vec::new());
-    encoder.write_all(raw).await.expect("gzip write");
-    encoder.shutdown().await.expect("gzip finish");
-    encoder.into_inner()
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(raw).expect("gzip write");
+    encoder.finish().expect("gzip finish")
 }
 
 /// Returns (connecting socket, accepted socket).

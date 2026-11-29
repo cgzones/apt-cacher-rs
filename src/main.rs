@@ -19,6 +19,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "hyper")]
 mod accounted_body;
 mod active_downloads;
+mod blocking_decoder;
 mod build_info;
 mod cache_conditional;
 mod cache_layout;
@@ -113,7 +114,6 @@ mod volatile_metrics;
 mod web;
 mod write_stall;
 mod xattr_helpers;
-mod xz_stream;
 
 use crate::log_value::LogPathExt as _;
 use std::{
