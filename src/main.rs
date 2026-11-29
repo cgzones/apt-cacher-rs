@@ -134,6 +134,7 @@ use clap::Parser;
 use time::format_description::well_known::Rfc2822;
 use tokio::runtime::Builder;
 use tracing::{debug, error, info, trace, warn};
+use tracing_subscriber::fmt::time::UtcTime;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _, util::SubscriberInitExt as _};
 
 mod sticky {
@@ -307,21 +308,6 @@ impl std::io::Write for ReopenableLogFile {
 /// level (a request dump runs up to ~8 KiB). 8,192 lines stay within ~64 MiB
 /// at TRACE and ~2 MB at INFO.
 const LOG_QUEUE_LINES: usize = 8 * 1024;
-
-#[derive(Copy, Clone, Debug)]
-struct UtcTimer;
-
-impl tracing_subscriber::fmt::time::FormatTime for UtcTimer {
-    fn format_time(&self, w: &mut tracing_subscriber::fmt::format::Writer<'_>) -> std::fmt::Result {
-        let now = time::OffsetDateTime::now_utc();
-        // RFC 2822 fits in 31 bytes; leave slack without allocating per log.
-        let mut formatted = [0u8; 64];
-        let len = now
-            .format_into(&mut formatted.as_mut_slice(), &Rfc2822)
-            .map_err(|_err| std::fmt::Error)?;
-        w.write_str(std::str::from_utf8(&formatted[..len]).map_err(|_err| std::fmt::Error)?)
-    }
-}
 
 static RUNTIMEDETAILS: OnceLock<RuntimeDetails> = OnceLock::new();
 static LOGSTORE: OnceLock<logstore::LogStore> = OnceLock::new();
@@ -556,7 +542,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         .with_target(true)
         .with_thread_names(true)
         .with_level(true)
-        .with_timer(UtcTimer)
+        .with_timer(UtcTime::new(Rfc2822))
         .with_filter(tracing::level_filters::LevelFilter::WARN);
 
     let skip_timestamp = args.skip_log_timestamp;
@@ -633,7 +619,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     let layer = if skip_timestamp {
         base.without_time().with_filter(output_log_level).boxed()
     } else {
-        base.with_timer(UtcTimer)
+        base.with_timer(UtcTime::new(Rfc2822))
             .with_filter(output_log_level)
             .boxed()
     };
