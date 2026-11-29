@@ -1,7 +1,8 @@
 //! Pure-Rust XZ streaming decompressor.
 //!
-//! Drives `lzma_rust2::XzReader` in a tokio blocking task feeding a
-//! `tokio::io::duplex` pipe, so callers can treat it as any other
+//! Drives `lzma_rust2::XzReader` in a tokio blocking task that sends its
+//! output in [`CHUNK_SIZE`] chunks over a channel, read back through
+//! tokio-util's `StreamReader`, so callers can treat it as any other
 //! `AsyncRead`. The task reads its input synchronously, so the input is a
 //! blocking reader: a `tokio::fs::File` behind a `SyncIoBridge` would run
 //! every read as a second blocking-pool task that the decode thread sits
@@ -13,7 +14,7 @@
 //!
 //! One `XzReader::read` decodes until it has output or the input ends, and
 //! the decoder otherwise notices a consumer that went away only when it
-//! next *writes*, which an output-free stream (empty blocks, 18 bytes each)
+//! next *sends*, which an output-free stream (empty blocks, 18 bytes each)
 //! never does. The hang-up check therefore sits in the input
 //! ([`HangUpCheck`]), consulted on every 64 KiB refill. `XzReader` rather
 //! than the push-style `XzStream`: the latter keeps 16 bytes per block until
@@ -28,28 +29,59 @@
 //! ~7 s, the same order as decoding
 //! [`crate::limits::MAX_DECOMPRESSED_PACKAGES_SIZE`] of real index (~5 s).
 
-use std::future::Future as _;
 use std::io::{self, Read as _};
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
+use futures_util::Stream;
 use lzma_rust2::{XzReader, lzma2_get_memory_usage};
-use tokio::io::{AsyncRead, DuplexStream, ReadBuf};
-use tokio::sync::oneshot;
-use tokio_util::io::SyncIoBridge;
+use tokio::sync::mpsc;
+use tokio_util::io::StreamReader;
 
 use crate::humanfmt::HumanFmt;
 use crate::limits::MAX_XZ_DICT_SIZE;
 
-const PIPE_CAPACITY: usize = 64 * 1024;
+/// Size of each decoded chunk sent to the consumer, and of each input
+/// refill.
+const CHUNK_SIZE: usize = 64 * 1024;
 
-/// Async wrapper over a blocking [`XzReader`] decode.
+/// Async reader over a blocking [`XzReader`] decode.
+pub(crate) type XzDecoderStream = StreamReader<DecodedChunks, Bytes>;
+
+/// What the decode task sends: output, then exactly one `End` with the
+/// decode's result.
+enum Chunk {
+    Data(Bytes),
+    End(io::Result<()>),
+}
+
+/// The consumer side of the decode task's channel, as the stream of chunks
+/// `StreamReader` reads.
 ///
-/// EOF on the inner pipe triggers a poll of `tail` to surface any terminal
-/// `io::Error` the decoder produced.
-pub(crate) struct XzDecoderStream {
-    inner: DuplexStream,
-    tail: Option<oneshot::Receiver<io::Result<()>>>,
+/// A channel that closes without an `End` means the task died (a panic or a
+/// runtime shutdown): that is an error, never a clean end of stream.
+pub(crate) struct DecodedChunks {
+    rx: mpsc::Receiver<Chunk>,
+    ended: bool,
+}
+
+impl Stream for DecodedChunks {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        let next = match ready!(self.rx.poll_recv(cx)) {
+            Some(Chunk::Data(chunk)) => return Poll::Ready(Some(Ok(chunk))),
+            Some(Chunk::End(Ok(()))) => None,
+            Some(Chunk::End(Err(err))) => Some(Err(err)),
+            None => Some(Err(io::Error::other("xz blocking task aborted"))),
+        };
+        self.ended = true;
+        Poll::Ready(next)
+    }
 }
 
 /// Multi-stream xz files are accepted (matches the `xz` CLI default).
@@ -57,30 +89,33 @@ pub(crate) fn xz_decoder<R>(reader: R) -> XzDecoderStream
 where
     R: io::Read + Send + 'static,
 {
-    let (read_half, write_half) = tokio::io::duplex(PIPE_CAPACITY);
-    let (err_tx, err_rx) = oneshot::channel::<io::Result<()>>();
+    // One chunk in flight: with the one `StreamReader` holds and the one
+    // being decoded, the decode stays ahead of the consumer without
+    // buffering more than three chunks.
+    let (tx, rx) = mpsc::channel(1);
 
     tokio::task::spawn_blocking(move || {
-        // Buffered: writing straight through would cross the bridge in small
-        // pieces, each a block_on round-trip between the blocking thread and
-        // the runtime. The explicit flush surfaces write errors
-        // (BufWriter's Drop swallows them).
-        let mut bridge_out =
-            io::BufWriter::with_capacity(PIPE_CAPACITY, SyncIoBridge::new(write_half));
-        let result = decode_stream(reader, &mut bridge_out, || err_tx.is_closed())
-            .and_then(|()| io::Write::flush(&mut bridge_out));
-        // Drop the write half BEFORE sending the result so the consumer sees
-        // EOF on `inner` before polling `tail`.
-        drop(bridge_out);
-        if err_tx.send(result).is_err() {
-            // The consumer hung up; the error is lost by design.
+        let result = decode_stream(
+            reader,
+            |chunk| {
+                tx.blocking_send(Chunk::Data(chunk))
+                    .map_err(|_closed| consumer_gone())
+            },
+            || tx.is_closed(),
+        );
+        if tx.blocking_send(Chunk::End(result)).is_err() {
+            // The consumer hung up; the result is lost by design.
         }
     });
 
-    XzDecoderStream {
-        inner: read_half,
-        tail: Some(err_rx),
-    }
+    StreamReader::new(DecodedChunks { rx, ended: false })
+}
+
+fn consumer_gone() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "xz consumer went away; abandoning the decode",
+    )
 }
 
 /// The decoder's memory limit in KiB: exactly what `lzma_rust2` counts for a
@@ -121,28 +156,26 @@ struct HangUpCheck<R, F> {
 impl<R: io::Read, F: Fn() -> bool> io::Read for HangUpCheck<R, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if (self.abandoned)() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "xz consumer went away; abandoning the decode",
-            ));
+            return Err(consumer_gone());
         }
         self.inner.read(buf)
     }
 }
 
-/// A truncated stream fails, mostly as `UnexpectedEof` (a cut inside a
-/// following stream's magic bytes is `InvalidData`). Gives up with
-/// `BrokenPipe` at the first input refill after `abandoned` reports that the
-/// consumer is gone.
+/// Decode `input`, handing the output to `emit` in full [`CHUNK_SIZE`]
+/// chunks (the last one shorter). A truncated stream fails, mostly as
+/// `UnexpectedEof` (a cut inside a following stream's magic bytes is
+/// `InvalidData`). Gives up with `BrokenPipe` at the first input refill
+/// after `abandoned` reports that the consumer is gone.
 fn decode_stream(
     input: impl io::Read,
-    output: &mut impl io::Write,
+    mut emit: impl FnMut(Bytes) -> io::Result<()>,
     abandoned: impl Fn() -> bool,
 ) -> io::Result<()> {
     // Buffered: `XzReader` parses headers, padding and the index a byte at a
     // time.
     let input = io::BufReader::with_capacity(
-        PIPE_CAPACITY,
+        CHUNK_SIZE,
         HangUpCheck {
             inner: input,
             abandoned,
@@ -153,48 +186,29 @@ fn decode_stream(
         /* allow_multiple_streams = */ true,
         xz_mem_limit_kb(),
     );
-    let mut out_buf = vec![0u8; PIPE_CAPACITY];
     loop {
-        let len = reader.read(&mut out_buf).map_err(name_mem_limit)?;
-        if len == 0 {
-            return Ok(());
-        }
-        output.write_all(&out_buf[..len])?;
-    }
-}
-
-impl AsyncRead for XzDecoderStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        // An empty target buffer reads zero bytes, which the EOF detection
-        // below would misread as end-of-stream.
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let before = buf.filled().len();
-        match Pin::new(&mut self.inner).poll_read(cx, buf) {
-            Poll::Ready(Ok(())) if buf.filled().len() == before => {
-                let Some(mut tail) = self.tail.take() else {
-                    return Poll::Ready(Ok(()));
-                };
-                match Pin::new(&mut tail).poll(cx) {
-                    Poll::Ready(Ok(Ok(()))) => Poll::Ready(Ok(())),
-                    Poll::Ready(Ok(Err(err))) => Poll::Ready(Err(err)),
-                    // The blocking task panicked or the runtime is shutting
-                    // down.
-                    Poll::Ready(Err(_)) => {
-                        Poll::Ready(Err(io::Error::other("xz blocking task aborted")))
-                    }
-                    Poll::Pending => {
-                        self.tail = Some(tail);
-                        Poll::Pending
-                    }
-                }
+        // Decoded in place into the buffer that becomes the chunk, so the
+        // output is copied once, by the consumer.
+        let mut chunk = vec![0u8; CHUNK_SIZE];
+        let mut filled = 0;
+        let outcome = loop {
+            if filled == CHUNK_SIZE {
+                break None;
             }
-            other @ (Poll::Ready(_) | Poll::Pending) => other,
+            match reader.read(&mut chunk[filled..]) {
+                Ok(0) => break Some(Ok(())),
+                Ok(len) => filled += len,
+                Err(err) => break Some(Err(name_mem_limit(err))),
+            }
+        };
+        // Output decoded before an error still reaches the consumer, ahead
+        // of the error.
+        if filled > 0 {
+            chunk.truncate(filled);
+            emit(Bytes::from(chunk))?;
+        }
+        if let Some(outcome) = outcome {
+            return outcome;
         }
     }
 }
@@ -209,6 +223,15 @@ pub(crate) mod tests {
 
     use super::*;
     use tokio::io::AsyncReadExt as _;
+    use tokio::sync::oneshot;
+
+    /// An `emit` for [`decode_stream`] that appends every chunk to `out`.
+    fn collect(out: &mut Vec<u8>) -> impl FnMut(Bytes) -> io::Result<()> + '_ {
+        move |chunk| {
+            out.extend_from_slice(&chunk);
+            Ok(())
+        }
+    }
 
     /// `printf 'hello world\n' | xz -c --check=crc32` — 72 bytes.
     pub(crate) const HELLO_XZ: &[u8] = &[
@@ -361,64 +384,27 @@ pub(crate) mod tests {
         assert_eq!(&out, b"hello world\nhello world\n");
     }
 
+    /// A decoder whose task sent `chunks` and then ended its channel.
+    fn decoder_of(chunks: Vec<Chunk>) -> XzDecoderStream {
+        let (tx, rx) = mpsc::channel(chunks.len().max(1));
+        for chunk in chunks {
+            assert!(tx.try_send(chunk).is_ok(), "the channel has room");
+        }
+        StreamReader::new(DecodedChunks { rx, ended: false })
+    }
+
     #[tokio::test]
-    async fn empty_buffer_read_does_not_surface_tail_error() {
-        // Establish EOF and a pending terminal error before the empty read.
-        let (inner, writer) = tokio::io::duplex(1);
-        drop(writer);
-        let (sender, receiver) = oneshot::channel();
-        sender
-            .send(Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "decode failed",
-            )))
-            .expect("receiver is alive");
-        let mut decoder = XzDecoderStream {
-            inner,
-            tail: Some(receiver),
-        };
-
-        let mut empty: [u8; 0] = [];
-        let result = std::future::poll_fn(|cx| {
-            let mut buf = ReadBuf::new(&mut empty);
-            Pin::new(&mut decoder).poll_read(cx, &mut buf)
-        })
-        .await;
-        assert!(
-            result.is_ok(),
-            "empty-buffer read must not surface tail decode error, got {result:?}"
-        );
-
-        // The tail must still be intact.
+    async fn a_decode_task_that_dies_is_not_a_clean_end() {
+        // Output, then the channel closes without an `End`: what a panicked
+        // decode task leaves behind.
+        let mut decoder = decoder_of(vec![Chunk::Data(Bytes::from_static(b"partial"))]);
         let mut out = Vec::new();
         let err = decoder
             .read_to_end(&mut out)
             .await
-            .expect_err("tail error must still be available after empty-buf read");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
-        assert!(out.is_empty(), "nothing must be decoded, got {out:?}");
-    }
-
-    #[tokio::test]
-    async fn empty_buffer_read_is_immediately_ready() {
-        let mut decoder = xz_decoder(Cursor::new(HELLO_XZ));
-
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        let mut empty: [u8; 0] = [];
-        let mut buf = ReadBuf::new(&mut empty);
-        let poll = Pin::new(&mut decoder).poll_read(&mut cx, &mut buf);
-        assert!(
-            matches!(poll, Poll::Ready(Ok(()))),
-            "empty-buffer poll_read must return Ready(Ok(())), got {poll:?}"
-        );
-
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .await
-            .expect("decode should succeed");
-        assert_eq!(&out, b"hello world\n");
+            .expect_err("a missing end marker must be an error");
+        assert_eq!(err.to_string(), "xz blocking task aborted");
+        assert_eq!(out, b"partial");
     }
 
     /// CRC-32 (IEEE), bitwise: only the few header bytes of the synthetic
@@ -491,7 +477,7 @@ pub(crate) mod tests {
         // below is the hang-up, never a malformed input.
         let xz = empty_blocks_xz(3, DICT_1MIB);
         let mut out = Vec::new();
-        decode_stream(&mut Cursor::new(&xz[..]), &mut out, || false)
+        decode_stream(&mut Cursor::new(&xz[..]), collect(&mut out), || false)
             .expect("three empty blocks form a valid stream");
         assert_eq!(out, [] as [u8; 0]);
     }
@@ -551,13 +537,13 @@ pub(crate) mod tests {
         // next size LZMA2 can declare, 96 MiB.
         decode_stream(
             Cursor::new(empty_blocks_xz(1, 0x1c)),
-            &mut Vec::new(),
+            collect(&mut Vec::new()),
             || false,
         )
         .expect("a dictionary at the cap must decode");
         let err = decode_stream(
             Cursor::new(empty_blocks_xz(1, 0x1d)),
-            &mut Vec::new(),
+            collect(&mut Vec::new()),
             || false,
         )
         .expect_err("the next dictionary size must be refused");
@@ -568,7 +554,7 @@ pub(crate) mod tests {
     fn abandoned_decode_stops_before_reading() {
         let mut input = Cursor::new(HELLO_XZ);
         let mut out = Vec::new();
-        let err = decode_stream(&mut input, &mut out, || true)
+        let err = decode_stream(&mut input, collect(&mut out), || true)
             .expect_err("a decode nobody reads must stop");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
         assert_eq!(input.position(), 0);
@@ -623,7 +609,7 @@ pub(crate) mod tests {
         // decode was blocked in.
         let served = served.load(Ordering::Relaxed);
         assert!(
-            served <= PIPE_CAPACITY,
+            served <= CHUNK_SIZE,
             "the decode must stop once the reader is dropped, read {served} bytes"
         );
     }
