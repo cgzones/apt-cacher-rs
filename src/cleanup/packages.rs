@@ -10,7 +10,7 @@ use crate::{
     cache_paths::CachePath,
     deb_mirror::Mirror,
     error::ErrorReport,
-    index_parser::{Stanza, StanzaStream, hex_encode, structured_lookup_key},
+    index_parser::{Stanza, StanzaStream, structured_lookup_key},
     limits::{PackagesCompression, check_packages_file_size, decompressed_limit, packages_reader},
     log_value::Quoted,
     metrics,
@@ -102,8 +102,8 @@ async fn process_stanza(
             warn!(
                 "Cache file {path} failed {} verification (expected {}, computed {}); removing it",
                 expected.algo().as_str(),
-                hex_encode(&expected),
-                hex_encode(&computed),
+                const_hex::display(&*expected),
+                const_hex::display(&*computed),
             );
             if let Err(err) = tokio::fs::remove_file(&path).await {
                 ctx.tally.io_failures += 1;

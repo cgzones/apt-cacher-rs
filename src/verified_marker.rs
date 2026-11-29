@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use crate::index_parser::{Digest, HashAlgo, byhash_digest_for_algo, hex_encode};
+use crate::index_parser::{Digest, HashAlgo, byhash_digest_for_algo};
 use crate::xattr_helpers::{self, XattrValue};
 
 /// The on-disk identity a marker is bound to: inode, size and modification
@@ -159,7 +159,7 @@ impl XattrValue for CleanupMarker {
     fn render(&self) -> Cow<'_, str> {
         let Self { identity, digest } = self;
         let algo = digest.algo().as_str();
-        let digest = hex_encode(digest);
+        let digest = const_hex::display(&**digest);
         Cow::Owned(match identity {
             MarkerIdentity::Bound(FileIdentity {
                 ino,
@@ -194,6 +194,7 @@ pub(crate) fn stamp(file: &std::fs::File, path: &Path, identity: FileIdentity, e
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_parser::hex_encode;
 
     const ID: FileIdentity = FileIdentity::new(42, 1234, 1_789_900_000, 123_456_789);
 
