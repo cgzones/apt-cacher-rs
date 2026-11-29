@@ -36,6 +36,31 @@ pub(crate) fn mirror_permitted(
     host_allowed(config, host) && port_permitted(&config.allowed_mirror_ports, port, false)
 }
 
+/// Whether the allow-lists in `config` still let a request reach the cache
+/// of the database mirror `host` (canonical, so an alias group's main host)
+/// on `port`: [`mirror_permitted`] for `host` itself, or for an alias of a
+/// plain group whose main `host` is. A client naming such an alias is
+/// fetched from the alias but cached under `host`, which `allowed_mirrors`
+/// need not list. A remap's aliases add nothing: their requests dial the
+/// main host, which the configuration must permit.
+///
+/// For a pass over cached files that contacts no mirror (the startup
+/// digest registration); one that dials `host` keeps [`mirror_permitted`].
+#[must_use]
+pub(crate) fn cache_permitted(
+    config: &Config,
+    host: &DomainName,
+    port: Option<NonZero<u16>>,
+) -> bool {
+    mirror_permitted(config, host, port)
+        || config
+            .aliases
+            .iter()
+            .filter(|group| !group.remap && **group.main == *host)
+            .flat_map(|group| &group.aliases)
+            .any(|alias| mirror_permitted(config, alias, port))
+}
+
 /// Soft cap on the [`PermittedHostCache`] entry count.  Realistic apt
 /// traffic uses a handful of mirrors so this almost never trips; the
 /// cap exists purely to bound memory under attacker-driven random
@@ -221,6 +246,49 @@ mod tests {
             NonZero::new(8080)
         ));
         assert!(!mirror_permitted(&config, &host("evil.example"), None));
+    }
+
+    #[test]
+    fn a_cache_is_reachable_through_a_permitted_plain_alias_only() {
+        use crate::config::{Alias, ClientHost, ConfigDomainName};
+
+        let client = |name: &str| ClientHost::new(name).expect("valid host");
+        let group = |main: &str, alias: &str, remap: bool| Alias {
+            main: client(main).into_cache_host(),
+            aliases: vec![client(alias)],
+            remap,
+        };
+        let mut config = Config::default();
+        config.allowed_mirrors = ["member.test", "remapped.test", "direct.test"]
+            .into_iter()
+            .map(|name| ConfigDomainName::new(name).expect("valid host"))
+            .collect();
+        config.allowed_mirror_ports = vec![NonZero::new(80).unwrap()];
+        config.aliases = vec![
+            group("common.test", "member.test", false),
+            group("direct.test", "other.test", false),
+            // Validation refuses a remap whose main host is not permitted;
+            // its aliases alone would not reach the cache anyway.
+            group("remap-main.test", "remapped.test", true),
+        ];
+        let host = |name: &str| DomainName::new(name).expect("valid host");
+        for (main, expected) in [
+            ("common.test", true),
+            ("direct.test", true),
+            ("remap-main.test", false),
+            ("unrelated.test", false),
+        ] {
+            assert_eq!(
+                cache_permitted(&config, &host(main), None),
+                expected,
+                "{main}"
+            );
+            assert!(
+                !cache_permitted(&config, &host(main), NonZero::new(8080)),
+                "{main}: the port must be permitted too"
+            );
+        }
+        assert!(!mirror_permitted(&config, &host("common.test"), None));
     }
 
     #[test]

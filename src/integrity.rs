@@ -57,7 +57,8 @@ use crate::{
     cache_paths::{CachePath, CachePaths},
     cache_quota::QuotaReservation,
     cleanup::{Verdict, verify_cache_file},
-    database::Database,
+    config::Config,
+    database::{Database, OriginEntry},
     deb_mirror::{Mirror, MirrorKind, normalize_uri_path},
     guards::DownloadWriteLease,
     humanfmt::HumanFmt,
@@ -66,7 +67,7 @@ use crate::{
     metrics,
     mirror_indexes::{self, SuiteIndex},
     partial_file::TempPath,
-    permitted_host_cache::mirror_permitted,
+    permitted_host_cache::cache_permitted,
     sqlite_error::SqlxErrorReport,
     verified_marker::{self, FileIdentity},
 };
@@ -1555,6 +1556,10 @@ async fn ingest_claimed(
 /// [`ingest_cached_suite`]). A suite whose cached index is stale or absent
 /// registers nothing, as on a cold cache.
 ///
+/// An origin's mirror qualifies while a request may still reach its cache:
+/// [`cache_permitted`], which also admits a main host only an alias of it
+/// is permitted for. Nothing here contacts the mirror.
+///
 /// Runs in the background and nothing waits for it: a download committing
 /// before its mirror's indexes are registered is cached unverified, as
 /// before. The registry's cap and eviction apply as to any ingest.
@@ -1572,22 +1577,11 @@ pub(crate) async fn ingest_cached_indexes(database: &Database) {
         }
     };
     let config = global_config();
-    let now: std::time::Duration = coarsetime::Clock::now_since_epoch().into();
-    let mut suites: HashMap<(Mirror, &str), Vec<(&str, &str)>> = HashMap::new();
-    for origin in origins.iter().filter(|origin| {
-        origin.is_active(now) && mirror_permitted(config, &origin.host, origin.port())
-    }) {
-        let mirror = Mirror::new(
-            origin.host.clone(),
-            origin.port(),
-            origin.mirror_path.as_str().into(),
-            MirrorKind::Structured,
-        );
-        suites
-            .entry((mirror, origin.distribution.as_str()))
-            .or_default()
-            .push((origin.component.as_str(), origin.architecture.as_str()));
-    }
+    let suites = restorable_suites(
+        &origins,
+        config,
+        coarsetime::Clock::now_since_epoch().into(),
+    );
     // One suite at a time, so a client's ingest still finds a decode permit.
     let registry = global_checksum_registry();
     let mut indexes = 0;
@@ -1607,6 +1601,32 @@ pub(crate) async fn ingest_cached_indexes(database: &Database) {
         suites.len(),
         HumanFmt::Time(started.elapsed().into())
     );
+}
+
+/// The suites [`ingest_cached_indexes`] restores: per active origin whose
+/// cache a request may still reach ([`cache_permitted`]), its mirror and
+/// distribution, with the `(component, architecture)` scopes seen there.
+fn restorable_suites<'o>(
+    origins: &'o [OriginEntry],
+    config: &Config,
+    now: std::time::Duration,
+) -> HashMap<(Mirror, &'o str), Vec<(&'o str, &'o str)>> {
+    let mut suites: HashMap<(Mirror, &str), Vec<(&str, &str)>> = HashMap::new();
+    for origin in origins.iter().filter(|origin| {
+        origin.is_active(now) && cache_permitted(config, &origin.host, origin.port())
+    }) {
+        let mirror = Mirror::new(
+            origin.host.clone(),
+            origin.port(),
+            origin.mirror_path.as_str().into(),
+            MirrorKind::Structured,
+        );
+        suites
+            .entry((mirror, origin.distribution.as_str()))
+            .or_default()
+            .push((origin.component.as_str(), origin.architecture.as_str()));
+    }
+    suites
 }
 
 /// One suite of [`ingest_cached_indexes`]; how many `Packages` indexes it
@@ -3237,6 +3257,46 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_restart_restores_a_cache_only_a_permitted_alias_reaches() {
+        use crate::config::{Alias, ClientHost, ConfigDomainName};
+        use crate::database::OriginRow;
+        use crate::deb_mirror::OriginFields;
+
+        let (_dir, database) = Database::temp().await;
+        let mirror_id = database.insert_mirror_host("common.test", "debian").await;
+        database
+            .batch_upsert_origins(&[OriginRow {
+                mirror_id,
+                fields: OriginFields {
+                    distribution: "sid".to_owned(),
+                    component: "main".to_owned(),
+                    architecture: "binary-amd64".to_owned(),
+                },
+                create: true,
+            }])
+            .await
+            .expect("origin row");
+        let origins = database.get_origins().await.expect("origins");
+        let now = coarsetime::Clock::now_since_epoch().into();
+
+        let client = |name: &str| ClientHost::new(name).expect("valid host");
+        let mut config = Config::default();
+        config.allowed_mirrors = vec![ConfigDomainName::new("member.test").expect("valid host")];
+        assert!(restorable_suites(&origins, &config, now).is_empty());
+        config.aliases = vec![Alias {
+            main: client("common.test").into_cache_host(),
+            aliases: vec![client("member.test")],
+            remap: false,
+        }];
+        let suites = restorable_suites(&origins, &config, now);
+        let mirror = structured_mirror("common.test", "debian");
+        assert_eq!(
+            suites.get(&(mirror, "sid")).map(Vec::as_slice),
+            Some(&[("main", "binary-amd64")][..])
+        );
     }
 
     fn release_file(
