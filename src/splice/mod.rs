@@ -38,6 +38,8 @@ mod volatile;
 #[cfg(not(feature = "hyper"))]
 pub(crate) use cleanup_bridge::cleanup_index_fetch;
 pub(crate) use simple_proxy::splice_simple_proxy;
+#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
+pub(crate) use upstream::NATIVE_TLS_CONNECTOR;
 #[cfg(feature = "tls_rustls")]
 pub(crate) use upstream::TLS_CLIENT_CONFIG;
 pub(crate) use upstream::pool_reaper;

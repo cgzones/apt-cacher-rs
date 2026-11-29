@@ -37,6 +37,12 @@ use crate::{
 #[cfg(feature = "tls_rustls")]
 pub(crate) static TLS_CLIENT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
+/// The process-wide native-tls connector (one `SSL_CTX` for every upstream
+/// connection), set once in `main()` and shared with hyper's connector when
+/// both backends are built in.
+#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
+pub(crate) static NATIVE_TLS_CONNECTOR: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
+
 const POOL_IDLE_TIMEOUT: coarsetime::Duration = coarsetime::Duration::from_secs(90);
 
 /// Buffer size for TLS upstream reads by the `super::http` head scanners and
@@ -607,6 +613,7 @@ impl ConnectError {
     }
 
     /// Deterministic for this (host, scheme), e.g. an unparsable server name.
+    #[cfg(feature = "tls_rustls")]
     fn permanent(err: std::io::Error) -> Self {
         Self::new(Transience::Permanent, err)
     }
@@ -807,32 +814,9 @@ async fn tls_connect(tcp: TcpStream, host: &ClientHost) -> Result<TlsStream, Con
     Ok(tls_stream)
 }
 
-/// The process-wide native-tls connector, built on first use.
-///
-/// One `SSL_CTX` for every upstream connection: building a connector loads
-/// and parses the whole system CA bundle, and separate contexts share no
-/// session cache. A build failure is not cached, but reported per connect.
-#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
-fn native_tls_connector() -> Result<tokio_native_tls::TlsConnector, ConnectError> {
-    static CONNECTOR: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
-
-    if let Some(connector) = CONNECTOR.get() {
-        return Ok(connector.clone());
-    }
-    let native_connector = tokio_native_tls::native_tls::TlsConnector::new().map_err(|err| {
-        // Building the connector touches no network: a failure here is the
-        // local TLS stack refusing to initialise and repeats identically.
-        ConnectError::permanent(std::io::Error::other(err))
-    })?;
-    let connector = tokio_native_tls::TlsConnector::from(native_connector);
-    // Two first connects racing here both built one; whichever landed is
-    // the one every connection shares from now on.
-    Ok(CONNECTOR.get_or_init(|| connector).clone())
-}
-
 #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
 async fn tls_connect(tcp: TcpStream, host: &ClientHost) -> Result<TlsStream, ConnectError> {
-    let connector = native_tls_connector()?;
+    let connector = NATIVE_TLS_CONNECTOR.get().expect("initialized in main()");
 
     debug!("splice proxy: starting TLS handshake with {host}");
     let http_timeout = global_config().http_timeout;

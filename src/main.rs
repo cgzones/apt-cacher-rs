@@ -439,6 +439,30 @@ fn init_splice_tls_client_config(tls_config: rustls::ClientConfig) {
         .expect("function should only be called once");
 }
 
+#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
+#[derive(Debug, thiserror::Error)]
+#[error("failed to initialise the native TLS client")]
+struct NativeTlsInitError(#[source] tokio_native_tls::native_tls::Error);
+
+/// One connector for every backend: building it loads and parses the whole
+/// system CA bundle. Built at startup, so a TLS stack that refuses to
+/// initialise fails the start instead of panicking in hyper-tls or failing
+/// every splice connect. Success does not prove that any CA certificate
+/// loaded: native-tls skips an unreadable CA file or directory.
+#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
+fn build_native_tls_connector() -> Result<tokio_native_tls::TlsConnector, NativeTlsInitError> {
+    tokio_native_tls::native_tls::TlsConnector::new()
+        .map(tokio_native_tls::TlsConnector::from)
+        .map_err(NativeTlsInitError)
+}
+
+#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls"), feature = "splice"))]
+fn init_splice_native_tls_connector(connector: tokio_native_tls::TlsConnector) {
+    splice::NATIVE_TLS_CONNECTOR
+        .set(connector)
+        .expect("function should only be called once");
+}
+
 #[expect(clippy::print_stderr, reason = "logging may not be set up yet")]
 fn main() -> std::process::ExitCode {
     match run() {
@@ -729,6 +753,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         init_splice_tls_client_config(tls_config);
     }
 
+    #[cfg(all(feature = "splice", feature = "tls_hyper", not(feature = "hyper")))]
+    init_splice_native_tls_connector(build_native_tls_connector()?);
+
     #[cfg(feature = "hyper")]
     let https_client = {
         // Disable Nagle on upstream connections.  Mirror requests are mostly
@@ -746,8 +773,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         // and the CONNECT relays.
         tcp_connector.set_happy_eyeballs_timeout(Some(upstream_dial::FALLBACK_DELAY));
 
+        // Not `HttpsConnector::new_with_connector`, which panics when the
+        // TLS stack fails to initialise.
         #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
-        let https_connector = hyper_tls::HttpsConnector::new_with_connector(tcp_connector);
+        let https_connector = {
+            let tls_connector = build_native_tls_connector()?;
+
+            #[cfg(feature = "splice")]
+            init_splice_native_tls_connector(tls_connector.clone());
+
+            hyper_tls::HttpsConnector::from((tcp_connector, tls_connector))
+        };
 
         #[cfg(feature = "tls_rustls")]
         let https_connector = {
