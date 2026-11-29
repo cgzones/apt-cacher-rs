@@ -89,9 +89,10 @@ fn dev_null() -> std::io::Result<&'static std::fs::File> {
         clippy::disallowed_methods,
         reason = "/dev/null sink, not a cache path; needs its own custom_flags which would overwrite the helper's O_NOFOLLOW"
     )]
+    // std adds `O_CLOEXEC` to every open itself.
     let f = std::fs::OpenOptions::new()
         .write(true)
-        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .custom_flags(nix::libc::O_NONBLOCK)
         .open("/dev/null")?;
     Ok(DEV_NULL.get_or_init(|| f))
 }
