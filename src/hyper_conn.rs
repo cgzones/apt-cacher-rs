@@ -2726,9 +2726,8 @@ async fn pre_process_client_request(
     // stays behind too: a coding the upstream picked for it could be one it
     // cannot decode. The redirect follow below reuses these headers.
     let (mut parts, _body) = req.into_parts();
-    if let Cow::Owned(uri) =
-        upstream_uri(&parts.uri, &upstream_host.format_authority(requested_port))
-    {
+    let upstream_authority = upstream_host.format_authority(requested_port);
+    if let Cow::Owned(uri) = upstream_uri(&parts.uri, &upstream_authority) {
         parts.uri = uri;
     }
     let host = parts
@@ -2773,11 +2772,9 @@ async fn pre_process_client_request(
         send_db_command(cmd).await;
     }
 
-    if let Some(moved_uri) = followed_redirect_location(
-        &fwd_response,
-        &upstream_host.format_authority(requested_port),
-        parts.uri.path(),
-    ) {
+    if let Some(moved_uri) =
+        followed_redirect_location(&fwd_response, &upstream_authority, parts.uri.path())
+    {
         debug!("Requested URI: {}, Moved URI: {moved_uri}", parts.uri);
 
         if redirect_permitted(&moved_uri) {
@@ -2810,7 +2807,7 @@ async fn pre_process_client_request(
     passthrough_response(
         fwd_response,
         Subject::Passthrough {
-            host: upstream_host.format_authority(requested_port).into_owned(),
+            host: upstream_authority.into_owned(),
             path: request_path,
             client,
             request_received_at: passthrough_request_received_at,
