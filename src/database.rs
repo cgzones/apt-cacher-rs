@@ -71,6 +71,9 @@ fn is_plain_relative_path(path: &str) -> bool {
 /// statements that approach the limit must chunk their inputs.
 const SQLITE_MAX_BIND_PARAMETERS: usize = 999;
 
+/// `PRAGMA journal_size_limit`, in bytes: what a reset WAL is truncated to.
+const JOURNAL_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub(crate) struct Database {
     conn: Pool<Sqlite>,
@@ -433,6 +436,14 @@ impl Database {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            // SQLite never shrinks the WAL on its own: after a large delete
+            // (usage retention, cleanup) it kept its peak size for good.
+            // With a limit, the first commit into a WAL a checkpoint has
+            // reset truncates it back to this size, or to what that commit
+            // itself wrote if more (the checkpoint alone truncates nothing).
+            // Four times the ~4 MiB a 1000-page autocheckpoint lets it
+            // reach, so routine use never truncates and regrows it.
+            .pragma("journal_size_limit", JOURNAL_SIZE_LIMIT.to_string())
             // These two take `log::LevelFilter`, the crate's only remaining
             // `log` use — don't drop the `log` dep to "modernize" onto tracing.
             .log_statements(log::LevelFilter::Trace)
@@ -1631,6 +1642,16 @@ mod connect_tests {
             Some(id),
             "the row persisted in the named file"
         );
+    }
+
+    #[tokio::test]
+    async fn connections_carry_the_journal_size_limit() {
+        let (_dir, db) = Database::temp().await;
+        let (limit,): (i64,) = sqlx::query_as("PRAGMA journal_size_limit")
+            .fetch_one(&db.conn)
+            .await
+            .expect("pragma");
+        assert_eq!(u64::try_from(limit).ok(), Some(super::JOURNAL_SIZE_LIMIT));
     }
 }
 
