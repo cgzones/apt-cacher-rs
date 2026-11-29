@@ -1612,27 +1612,44 @@ async fn wait_socket_rated(
     }
 }
 
-// Force-clear Tokio's cached readiness on a TCP socket.
-//
-// `sendfile`/`splice`/`tee` operate on raw fds and can return `EAGAIN`;
-// Tokio doesn't see those errors so its cache stays "ready" and the next
-// `readable()`/`writable()` returns instantly instead of parking — a
-// busy-spin. We invoke `try_io` with a no-op closure that returns
-// `WouldBlock` to trigger `clear_readiness` and force the next wait to
-// actually park until a fresh epoll event arrives.
-
+/// Run a raw `splice(2)` on a Tokio-registered TCP socket so that its
+/// `EAGAIN` clears Tokio's cached readiness without losing a wakeup.
+///
+/// A raw syscall bypasses Tokio: after its `EAGAIN` the cache still says
+/// "ready", so the next `readable()`/`writable()` would busy-spin. Clearing
+/// the cache afterwards with a no-op `try_io` races the driver and wipes a
+/// wakeup delivered between the `EAGAIN` and the clear. After a failed send
+/// Linux raises only one write-space wakeup (`SOCK_NOSPACE`), so losing it
+/// parks the transfer until `http_timeout` although the socket has room.
+/// Inside `try_io`, the clear drops only the readiness tick the syscall
+/// itself observed. When the cache is already clear, `try_io` skips its
+/// closure; the syscall then runs directly, and a wakeup arriving meanwhile
+/// stays cached for the caller's next wait.
 #[cfg(feature = "splice")]
-pub(crate) fn clear_tcp_readable_cache(socket: &TcpStream) {
-    let _ignore = socket.try_io(Interest::READABLE, || -> std::io::Result<()> {
-        Err(ErrorKind::WouldBlock.into())
+pub(crate) fn raw_socket_io<T>(
+    socket: &TcpStream,
+    interest: Interest,
+    op: impl FnOnce() -> nix::Result<T>,
+) -> nix::Result<T> {
+    let mut op = Some(op);
+    let probed = socket.try_io(interest, || {
+        let op = op.take().expect("try_io runs its closure at most once");
+        match op() {
+            Err(nix::errno::Errno::EAGAIN) => Err(ErrorKind::WouldBlock.into()),
+            res => Ok(res),
+        }
     });
-}
-
-#[cfg(feature = "splice")]
-pub(crate) fn clear_tcp_writable_cache(socket: &TcpStream) {
-    let _ignore = socket.try_io(Interest::WRITABLE, || -> std::io::Result<()> {
-        Err(ErrorKind::WouldBlock.into())
-    });
+    match probed {
+        Ok(res) => res,
+        Err(err) => {
+            debug_assert_eq!(
+                err.kind(),
+                ErrorKind::WouldBlock,
+                "the closure maps only EAGAIN to an error"
+            );
+            op.map_or(Err(nix::errno::Errno::EAGAIN), |op| op())
+        }
+    }
 }
 
 pub(crate) async fn wait_writable_rated(
@@ -2463,6 +2480,130 @@ mod transfer_tests {
             "retain the partial delivery progress: {transferred}"
         );
         assert!(!failure.is_peer_disconnect());
+    }
+
+    /// `raw_socket_io` clears Tokio's readiness exactly through the EAGAIN its
+    /// own syscall observed, and still runs the syscall when Tokio believes
+    /// the socket idle. A current-thread runtime keeps the I/O driver from
+    /// running between the synchronous steps, so no event can slip in.
+    #[cfg(feature = "splice")]
+    #[tokio::test]
+    async fn raw_socket_io_clears_readiness_through_its_own_eagain() {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
+        use nix::fcntl::{OFlag, SpliceFFlags, splice};
+        use nix::sys::socket::{MsgFlags, recv};
+
+        let (reader, peer) = crate::test_support::connected_tcp_pair().await;
+        let (_pipe_rx, pipe_tx) = nix::unistd::pipe2(OFlag::O_NONBLOCK).unwrap();
+        let mut calls = 0;
+        let mut receive = || {
+            raw_socket_io(&reader, Interest::READABLE, || {
+                calls += 1;
+                splice(
+                    &reader,
+                    None,
+                    &pipe_tx,
+                    None,
+                    64,
+                    SpliceFFlags::SPLICE_F_NONBLOCK,
+                )
+            })
+        };
+
+        // Readiness cached as "readable" while the socket is empty: a raw
+        // read drained the byte behind Tokio's back.
+        nix::unistd::write(peer.as_fd(), b"x").unwrap();
+        reader.readable().await.unwrap();
+        assert_eq!(nix::unistd::read(reader.as_fd(), &mut [0; 1]), Ok(1));
+
+        assert_eq!(receive(), Err(nix::errno::Errno::EAGAIN));
+        let mut probed = false;
+        let skipped = reader.try_io(Interest::READABLE, || {
+            probed = true;
+            Ok(())
+        });
+        assert!(
+            skipped.is_err() && !probed,
+            "the EAGAIN must clear the cached readiness, or the next wait busy-spins"
+        );
+
+        // Data the driver has not reported yet: Tokio skips the closure, so
+        // the helper must run the syscall itself rather than echo EAGAIN.
+        nix::unistd::write(peer.as_fd(), b"y").unwrap();
+        let deadline = coarsetime::Instant::now() + coarsetime::Duration::from_secs(5);
+        while recv(reader.as_raw_fd(), &mut [0; 1], MsgFlags::MSG_PEEK).is_err() {
+            assert!(
+                coarsetime::Instant::now() < deadline,
+                "the byte reaches the socket"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(receive(), Ok(1));
+        assert_eq!(calls, 2, "one syscall per helper call");
+    }
+
+    /// A wakeup the driver publishes after the syscall's EAGAIN, but before
+    /// the helper returns, stays cached: the clear drops only the readiness
+    /// tick the syscall observed. A helper clearing after the syscall instead
+    /// wipes it and leaves the next wait parked on data already there.
+    #[cfg(feature = "splice")]
+    #[test]
+    fn raw_socket_io_keeps_a_wakeup_published_during_its_syscall() {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        use std::time::Duration;
+
+        use nix::sys::socket::{MsgFlags, recv};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (peer, reader) = rt.block_on(crate::test_support::connected_tcp_pair());
+        let (marker_peer, marker) = rt.block_on(crate::test_support::connected_tcp_pair());
+        peer.set_nodelay(true).unwrap();
+
+        // Readiness cached as "readable" while the socket is empty.
+        nix::unistd::write(peer.as_fd(), b"x").unwrap();
+        rt.block_on(reader.readable()).unwrap();
+        assert_eq!(nix::unistd::read(reader.as_fd(), &mut [0; 1]), Ok(1));
+
+        let result = raw_socket_io(&reader, Interest::READABLE, || {
+            let result = nix::unistd::read(reader.as_fd(), &mut [0; 1]);
+            // A byte lands after the EAGAIN, and the driver publishes its
+            // readiness before the syscall's result reaches the helper: the
+            // marker socket makes the reactor run, handling the queued
+            // reader event on the way.
+            nix::unistd::write(peer.as_fd(), b"y").unwrap();
+            let deadline = coarsetime::Instant::now() + coarsetime::Duration::from_secs(5);
+            while recv(reader.as_raw_fd(), &mut [0; 1], MsgFlags::MSG_PEEK).is_err() {
+                assert!(
+                    coarsetime::Instant::now() < deadline,
+                    "the byte reaches the socket"
+                );
+                std::thread::yield_now();
+            }
+            nix::unistd::write(marker_peer.as_fd(), b"m").unwrap();
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), marker.readable())
+                    .await
+                    .expect("marker readiness")
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+            result
+        });
+        assert_eq!(result, Err(nix::errno::Errno::EAGAIN));
+
+        let mut probed = false;
+        let kept = reader.try_io(Interest::READABLE, || {
+            probed = true;
+            Ok(())
+        });
+        assert!(
+            kept.is_ok() && probed,
+            "the wakeup published during the syscall must stay cached"
+        );
     }
 }
 

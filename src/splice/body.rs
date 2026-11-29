@@ -22,7 +22,7 @@ use std::{
 
 use nix::fcntl::{SpliceFFlags, splice, tee};
 use tokio::{
-    io::AsyncReadExt as _,
+    io::{AsyncReadExt as _, Interest},
     net::{TcpStream, unix::pipe},
 };
 use tracing::{debug, info};
@@ -35,8 +35,7 @@ use crate::index_parser::{HashAlgo, StreamHasher, StreamedDigest};
 use crate::log_once::Logged;
 use crate::rate_checker::{InsufficientRate, RateChecker};
 use crate::sendfile_conn::{
-    async_sendfile_unfinished, clear_tcp_readable_cache, clear_tcp_writable_cache,
-    wait_readable_rated, wait_writable_rated,
+    async_sendfile_unfinished, raw_socket_io, wait_readable_rated, wait_writable_rated,
 };
 use crate::{
     Never, active_downloads::ActiveDownloadStatus, cache_paths::CachePath, client_counter,
@@ -129,8 +128,13 @@ fn create_pipe() -> std::io::Result<(pipe::Sender, pipe::Receiver)> {
     Ok((sender, receiver))
 }
 
-// Force-clear Tokio's cached readiness on a pipe end. See
-// `sendfile_conn::clear_tcp_writable_cache` for the rationale.
+// Force-clear Tokio's cached readiness on a pipe end after a raw `splice`/
+// `tee` returned `EAGAIN` (see `sendfile_conn::raw_socket_io` for why the
+// cache would otherwise stay "ready"). Unlike a socket, a pipe cannot race
+// the clear: this task alone drives both ends of `pipe_A` and `pipe_B` (the
+// cache drain runs while the task awaits it), so nothing changes between the
+// `EAGAIN` and the clear. A not yet published event for an earlier change
+// can wake the next wait once; the loop then retries and parks again.
 
 fn clear_pipe_readable_cache(receiver: &pipe::Receiver) {
     let _ignore = receiver.try_io(|| -> std::io::Result<()> { Err(ErrorKind::WouldBlock.into()) });
@@ -1301,7 +1305,9 @@ async fn drive_batches(
                 break;
             }
 
-            let res = xfer.cache.pipes_mut().receive(upstream, budget);
+            let res = raw_socket_io(upstream, Interest::READABLE, || {
+                xfer.cache.pipes_mut().receive(upstream, budget)
+            });
 
             let _: Never = match res {
                 Ok(0) => {
@@ -1320,15 +1326,15 @@ async fn drive_batches(
                 Err(nix::errno::Errno::EAGAIN) if got > 0 => break,
                 Err(nix::errno::Errno::EAGAIN) => {
                     // We can't tell from EAGAIN which side is the blocker, so
-                    // clear both caches and wake on whichever next produces a
-                    // fresh epoll event. The third arm is the batch-age
+                    // wake on whichever next produces a fresh epoll event:
+                    // `raw_socket_io` already cleared the upstream's cache,
+                    // the pipe's is cleared here. The third arm is the batch-age
                     // bound of [`CacheBatch`]: a stale batch is flushed
                     // *during* the park, not merely checked before it, so a
                     // client joining a long stall never reads a file more
                     // than `MAX_BATCH_AGE` behind. The flush restarts the
                     // rated wait, at most once per park, so its http_timeout
                     // slack is bounded by the same constant.
-                    clear_tcp_readable_cache(upstream);
                     clear_pipe_writable_cache(&xfer.cache.pipes().upstream_tx);
                     let batch_is_stale = tokio::select! {
                         r = wait_readable_rated(
@@ -2285,7 +2291,9 @@ async fn tee_and_splice(
             // not on every busy iteration where pipe-readable would otherwise
             // win the `select!` race and cancel them mid-flight.
             while xfer.cache.pipes().has_duplicate() {
-                let result = xfer.cache.pipes_mut().send_to_client(client, usize::MAX);
+                let result = raw_socket_io(client, Interest::WRITABLE, || {
+                    xfer.cache.pipes_mut().send_to_client(client, usize::MAX)
+                });
 
                 let _: Never = match result {
                     Ok(0) => {
@@ -2323,23 +2331,22 @@ async fn tee_and_splice(
                         // deferring would let one slow client throttle every
                         // other reader until it recovers, times out or is
                         // demoted. Parking on *upstream* is deliberately not a
-                        // flush point -- see [`CacheBatch`].
+                        // flush point -- see [`CacheBatch`]. A wakeup from the
+                        // client draining during the flush stays cached:
+                        // `raw_socket_io` cleared the cache at the EAGAIN, not
+                        // after the flush. Waiting on the client alone
+                        // suffices: `pipe_A` already holds the bytes and only
+                        // this task writes to it.
                         xfer.flush().await?;
-                        clear_pipe_readable_cache(&xfer.cache.pipes().upstream_rx);
-                        clear_tcp_writable_cache(client);
-                        tokio::select! {
-                            w = wait_writable_rated(
-                                client,
-                                &mut xfer.client_rate_checker,
-                                global_config().http_timeout,
-                            ) => match w {
-                                Ok(()) => {}
-                                Err(err) => {
-                                    xfer.abort_client_mid_tee(err.into()).await?;
-                                    break;
-                                }
-                            },
-                            r = xfer.cache.pipes().upstream_rx.readable() => r.map_err(internal_io)?,
+                        if let Err(err) = wait_writable_rated(
+                            client,
+                            &mut xfer.client_rate_checker,
+                            global_config().http_timeout,
+                        )
+                        .await
+                        {
+                            xfer.abort_client_mid_tee(err.into()).await?;
+                            break;
                         }
                         continue;
                     }
