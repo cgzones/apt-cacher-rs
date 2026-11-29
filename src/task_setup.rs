@@ -4,11 +4,10 @@
 //! The returned lock must be held for the process lifetime; dropping it early
 //! would admit a second instance onto the same cache.
 
+use std::fs::TryLockError;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use nix::errno::Errno;
-use nix::fcntl::{Flock, FlockArg};
 use tracing::{debug, error, info, warn};
 use xattr::FileExt as _;
 
@@ -52,23 +51,32 @@ impl SetupError {
 /// process lifetime, so the cache scan has to skip it.
 pub(crate) const LOCK_FILENAME: &str = ".apt-cacher-rs.lock";
 
+/// Exclusive `flock(2)` on the cache directory's [`LOCK_FILENAME`]. The lock
+/// belongs to the open file and is released when it closes, so dropping
+/// this value unlocks.
+#[derive(Debug)]
+#[must_use = "dropping the lock admits a second instance onto the cache"]
+pub(crate) struct CacheDirLock {
+    _file: std::fs::File,
+}
+
 /// A second instance sharing the cache would purge `.apt-cacher-rs.tmp/`
 /// under live downloads, double-count the quota, and run cleanup against
 /// files the other is serving.
-fn lock_cache_dir(cache_path: &Path) -> Result<Flock<std::fs::File>, SetupError> {
+fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     let lock_path = cache_path.join(LOCK_FILENAME);
-    let file = nofollow_options()
+    let mut file = nofollow_options()
         .read(true)
         .write(true)
         .create(true)
         .open(&lock_path)
         .map_err(SetupError::io("open lock file", &lock_path))?;
-    match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-        Ok(lock) => {
+    match file.try_lock() {
+        Ok(()) => {
             // Best-effort PID stamp for operator diagnostics.
-            let stamp = lock
+            let stamp = file
                 .set_len(0)
-                .and_then(|()| writeln!(&*lock, "{}", std::process::id()));
+                .and_then(|()| writeln!(&file, "{}", std::process::id()));
             if let Err(err) = stamp {
                 debug!(
                     "Failed to stamp the PID into lock file `{}`; continuing without it:  {}",
@@ -76,9 +84,9 @@ fn lock_cache_dir(cache_path: &Path) -> Result<Flock<std::fs::File>, SetupError>
                     ErrorReport(&err)
                 );
             }
-            Ok(lock)
+            Ok(CacheDirLock { _file: file })
         }
-        Err((mut file, errno)) if errno == Errno::EWOULDBLOCK => {
+        Err(TryLockError::WouldBlock) => {
             use std::io::Read as _;
             let mut buf = [0u8; 32];
             let holder = file
@@ -92,7 +100,7 @@ fn lock_cache_dir(cache_path: &Path) -> Result<Flock<std::fs::File>, SetupError>
                 holder,
             })
         }
-        Err((_file, errno)) => Err(SetupError::io("lock", &lock_path)(errno.into())),
+        Err(TryLockError::Error(err)) => Err(SetupError::io("lock", &lock_path)(err)),
     }
 }
 
@@ -125,11 +133,11 @@ fn remove_dir_contents(path: &Path) -> Result<usize, SetupError> {
     Ok(removed)
 }
 
-pub(crate) fn task_setup() -> Result<Flock<std::fs::File>, SetupError> {
+pub(crate) fn task_setup() -> Result<CacheDirLock, SetupError> {
     prepare_cache_dir(&global_config().cache_directory)
 }
 
-fn prepare_cache_dir(cache_path: &Path) -> Result<Flock<std::fs::File>, SetupError> {
+fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     std::fs::create_dir_all(cache_path).map_err(SetupError::io("create directory", cache_path))?;
 
     let mdata =
