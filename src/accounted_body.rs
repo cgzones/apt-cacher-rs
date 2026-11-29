@@ -15,7 +15,6 @@ use std::{pin::Pin, task::Poll};
 
 use bytes::Buf as _;
 use http_body::{Body, Frame, SizeHint};
-use pin_project::{pin_project, pinned_drop};
 use tracing::info;
 
 use crate::{
@@ -83,9 +82,7 @@ impl Subject {
     }
 }
 
-#[pin_project(PinnedDrop)]
 pub(crate) struct AccountedBody<B: Body<Error = DeliveryFailure>> {
-    #[pin]
     inner: B,
     subject: Option<Subject>,
     transferred: u64,
@@ -126,7 +123,7 @@ impl<B: Body<Error = DeliveryFailure>> AccountedBody<B> {
 
 impl<B> Body for AccountedBody<B>
 where
-    B: Body<Error = DeliveryFailure>,
+    B: Body<Error = DeliveryFailure> + Unpin,
 {
     type Data = B::Data;
     type Error = DeliveryFailure;
@@ -135,17 +132,17 @@ where
         self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let this = self.project();
-        let result = this.inner.poll_frame(cx);
+        let this = self.get_mut();
+        let result = Pin::new(&mut this.inner).poll_frame(cx);
         match &result {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    *this.transferred += data.remaining() as u64;
+                    this.transferred += data.remaining() as u64;
                 }
             }
             Poll::Ready(Some(Err(err))) => {
                 if this.error.is_none() {
-                    *this.error = Some(err.clone());
+                    this.error = Some(err.clone());
                 }
             }
             Poll::Ready(None) => {
@@ -172,16 +169,14 @@ where
     }
 }
 
-#[pinned_drop]
-impl<B: Body<Error = DeliveryFailure>> PinnedDrop for AccountedBody<B> {
-    fn drop(self: Pin<&mut Self>) {
+impl<B: Body<Error = DeliveryFailure>> Drop for AccountedBody<B> {
+    fn drop(&mut self) {
         let transferred = self.transferred;
         let end_of_stream = self.end_of_stream.get() || self.inner.is_end_stream();
         let elapsed = self.start.elapsed();
-        let this = self.project();
-        let error = this.error.take();
-        let subject = this.subject.take().expect("set in new()");
-        if this.client_slot.is_none() {
+        let error = self.error.take();
+        let subject = self.subject.take().expect("set in new()");
+        if self.client_slot.is_none() {
             // Cleanup-synthetic: nothing to account (see the module doc).
             return;
         }

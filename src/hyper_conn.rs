@@ -701,7 +701,7 @@ impl UpgradeProbe {
 /// Put the accounting owner outside both source and downstream-rate adapters.
 fn rated_client_body<B>(body: B, subject: Subject) -> ProxyCacheBody
 where
-    B: Body<Data = bytes::Bytes> + Send + Sync + 'static,
+    B: Body<Data = bytes::Bytes> + Send + Sync + Unpin + 'static,
     B::Error: Into<DeliveryFailure>,
 {
     let rated = MaybeRated::new(body, RateChecker::from_config(global_config())).into_client_body();

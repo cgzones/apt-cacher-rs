@@ -1,7 +1,6 @@
 use bytes::Buf as _;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt as _;
-use pin_project::pin_project;
 
 use crate::{
     rate_checker::{InsufficientRate, RateChecker},
@@ -15,12 +14,10 @@ pub(crate) enum RateCheckedBodyErr<E> {
 }
 
 /// A body with optional minimum-rate checking and a shared error type.
-#[pin_project]
 pub(crate) struct MaybeRated<B>
 where
     B: Body,
 {
-    #[pin]
     inner: B,
     rchecker: Option<RateChecker>,
     /// Set once the rate breach has been surfaced, so a consumer that polls
@@ -44,6 +41,7 @@ where
 
     pub(crate) fn into_client_body(self) -> impl Body<Data = B::Data, Error = DeliveryFailure>
     where
+        B: Unpin,
         B::Error: Into<DeliveryFailure>,
     {
         self.map_err(|err| match err {
@@ -55,7 +53,7 @@ where
 
 impl<B> Body for MaybeRated<B>
 where
-    B: Body,
+    B: Body + Unpin,
 {
     type Data = B::Data;
     type Error = RateCheckedBodyErr<B::Error>;
@@ -75,7 +73,7 @@ where
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        let self_mut = self.project();
+        let self_mut = self.get_mut();
         if self_mut.rate_failed.get() {
             return std::task::Poll::Ready(None);
         }
@@ -88,11 +86,11 @@ where
             ))));
         }
 
-        let msg = self_mut.inner.poll_frame(cx);
+        let msg = std::pin::Pin::new(&mut self_mut.inner).poll_frame(cx);
 
         if let std::task::Poll::Ready(Some(Ok(ref frame))) = msg
             && let Some(data) = frame.data_ref()
-            && let Some(rchecker) = self_mut.rchecker
+            && let Some(rchecker) = &mut self_mut.rchecker
         {
             rchecker.add(data.remaining());
         }
