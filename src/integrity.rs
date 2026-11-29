@@ -370,9 +370,15 @@ pub(crate) struct ChecksumRegistry {
     inner: Mutex<RegistryInner>,
     /// Behind a lock of its own: every index cache-hit touch reads an epoch
     /// ([`Self::scope_epoch`]), and must not wait out an eviction pass,
-    /// which runs under `inner`. Lock order: `inner`, then `epochs` (only
-    /// `evict` takes both).
+    /// which runs under `inner`. Lock order: `inner`, then `epochs`, then
+    /// `date_losses` (`evict` and `footprint` take more than one).
     epochs: Mutex<EvictionEpochs>,
+    /// The same bookkeeping, bumped only when `evict` removes a scope that
+    /// held `Release` dates: what the startup pass's restore guard reads
+    /// ([`Self::stamp_current`]), so an eviction that leaves a scope and its
+    /// dates in place changes nothing for it. Lock order: `inner`, then
+    /// `epochs`, then `date_losses` (only `footprint` holds all three).
+    date_losses: Mutex<EvictionEpochs>,
     cap: usize,
 }
 
@@ -538,12 +544,29 @@ struct RegistryInner {
     map: HashMap<Arc<RegistryScope>, ScopeState>,
     /// Live entries across all scopes.
     len: usize,
+    /// `Release` directories with a recorded date, across all scopes; see
+    /// [`RELEASE_DATE_LIMIT`].
+    dated_dirs: usize,
 }
 
 /// Scopes [`EvictionEpochs`] remembers before it forgets them all at once.
 /// `mirror_path` is free-form under an allowed host, so without a bound
 /// every scope ever evicted from would stay mapped for the process lifetime.
 const MAX_EPOCH_SCOPES: usize = 4096;
+
+/// Scopes the registry may hold before a dated `Release` registering no entry
+/// (a SHA512-only one) stops creating a scope for its date alone: such a scope
+/// holds nothing the entry cap counts, and `mirror_path` is free-form under
+/// an allowed host. Past it such a `Release` records no date, as before
+/// date-only scopes existed.
+const DATE_ONLY_SCOPE_LIMIT: usize = MAX_EPOCH_SCOPES;
+
+/// `Release` directories the registry records a date for, across all
+/// scopes. A date takes no entry the cap counts, and a permitted mirror may
+/// answer any `dists/<name>/` with a `Release`, so past it a new directory
+/// records none, as one did before the dates existed; a recorded directory
+/// keeps updating, and an eviction removing its scope frees its room.
+const RELEASE_DATE_LIMIT: usize = 16 * 1024;
 
 /// Per-scope eviction epochs: a scope's epoch changes with every `evict`
 /// pass that removes at least one live entry of it, and an ingest ledger
@@ -611,8 +634,10 @@ impl ChecksumRegistry {
             inner: Mutex::new(RegistryInner {
                 map: HashMap::new(),
                 len: 0,
+                dated_dirs: 0,
             }),
             epochs: Mutex::new(EvictionEpochs::new(MAX_EPOCH_SCOPES)),
+            date_losses: Mutex::new(EvictionEpochs::new(MAX_EPOCH_SCOPES)),
             cap: cap.get(),
         }
     }
@@ -650,27 +675,100 @@ impl ChecksumRegistry {
         slots: &[Slot],
     ) -> bool {
         let mut inner = self.inner.lock();
-        let recorded = inner
-            .scope(authority, mirror_path)
-            .and_then(|state| state.release_dates.get(release_dir).copied());
-        let supersedes = match (recorded, date) {
-            (None | Some(None), _) => true,
-            (Some(Some(_)), None) => false,
-            (Some(Some(recorded)), Some(date)) => date >= recorded,
-        };
-        if !supersedes {
+        if !inner.release_not_older(authority, mirror_path, release_dir, date) {
             return false;
         }
-        // Only on a scope that exists: a `Release` listing no `Packages`
-        // creates none. Recorded before the eviction, which drops the dates
-        // with the scope if it drains it (a drained scope rebuilds its dates
-        // on re-ingest).
-        if let Some(state) = inner.insert(authority, mirror_path, slots) {
-            state.release_dates.insert(release_dir.into(), date);
+        // Also a dated `Release` listing no `Packages` it registers (a
+        // SHA512-only one) creates the scope, so its date holds off an older
+        // source, the startup pass's restored `Packages` included, after a
+        // restart too -- up to [`DATE_ONLY_SCOPE_LIMIT`]. An undated one
+        // holds off nothing (any source beats it), so it creates none: a
+        // soft-404 page answering for `InRelease` parses as just that.
+        // Recorded before the eviction, which drops the dates with the scope
+        // if it drains it (a drained scope rebuilds its dates on re-ingest,
+        // and `date_losses` remembers the drain).
+        let scope = inner.scope(authority, mirror_path);
+        let room = inner.dated_dirs < RELEASE_DATE_LIMIT
+            || scope.is_some_and(|state| state.release_dates.contains_key(release_dir));
+        let exists = scope.is_some();
+        let date_only = slots.is_empty() && !exists;
+        if !room || (date_only && date.is_some() && inner.map.len() >= DATE_ONLY_SCOPE_LIMIT) {
+            info_once!(
+                "Checksum registry holds the {RELEASE_DATE_LIMIT} Release dates or {DATE_ONLY_SCOPE_LIMIT} scopes it keeps at most; newer Release/InRelease files of further suites are not recorded, so a restart's digest registration cannot tell them from older ones"
+            );
+        }
+        if !slots.is_empty()
+            || exists
+            || (room && date.is_some() && inner.map.len() < DATE_ONLY_SCOPE_LIMIT)
+        {
+            let state = inner.insert(authority, mirror_path, slots);
+            let added = room
+                && state
+                    .release_dates
+                    .insert(release_dir.into(), date)
+                    .is_none();
+            if added {
+                inner.dated_dirs += 1;
+            }
         }
         self.evict_over_cap(&mut inner);
         drop(inner);
         true
+    }
+
+    /// [`Self::insert_many`] for the digests of a `Packages` file that
+    /// matched `release`'s listing, unless `release` no longer vouches for
+    /// them ([`Self::stamp_current`]); `false` when superseded, inserting
+    /// nothing. A newer source's `Packages` digests may already be in, and
+    /// the older file's must not overwrite them: a package filename can carry
+    /// a new digest (a rebuild, a reused version) and its valid downloads
+    /// would then fail verification. Decided and written under one lock,
+    /// like [`Self::insert_release`].
+    fn insert_many_as_of(
+        &self,
+        authority: &str,
+        mirror_path: &str,
+        release: ReleaseStamp<'_>,
+        slots: &[Slot],
+    ) -> bool {
+        let mut inner = self.inner.lock();
+        if !self.stamp_current_in(&inner, authority, mirror_path, release) {
+            return false;
+        }
+        let _scope = inner.insert(authority, mirror_path, slots);
+        self.evict_over_cap(&mut inner);
+        drop(inner);
+        true
+    }
+
+    /// Whether `release` still vouches for the `Packages` matched against
+    /// it; see [`Self::insert_many_as_of`].
+    fn stamp_current(&self, authority: &str, mirror_path: &str, release: ReleaseStamp<'_>) -> bool {
+        let inner = self.inner.lock();
+        self.stamp_current_in(&inner, authority, mirror_path, release)
+    }
+
+    /// Whether no eviction removed the scope with its `Release` dates since
+    /// the stamp was taken, and the stamp is [`not_older`] than the date
+    /// recorded for its directory, if any. A removed scope's dates are gone
+    /// for good: a newer source registered before the removal can no longer
+    /// be told apart, not even once the pass's own `Release` ingest records
+    /// the older date again. Takes `date_losses` under `inner`, the order
+    /// `evict` takes them in.
+    fn stamp_current_in(
+        &self,
+        inner: &RegistryInner,
+        authority: &str,
+        mirror_path: &str,
+        release: ReleaseStamp<'_>,
+    ) -> bool {
+        self.date_loss_count(authority, mirror_path) == release.date_losses
+            && inner.release_not_older(authority, mirror_path, release.dir, release.date)
+    }
+
+    /// The scope's count in [`Self::date_losses`], for a [`ReleaseStamp`].
+    fn date_loss_count(&self, authority: &str, mirror_path: &str) -> u64 {
+        self.date_losses.lock().get(authority, mirror_path)
     }
 
     fn lookup(&self, authority: &str, mirror_path: &str, relpath: &str) -> Option<[u8; 32]> {
@@ -733,13 +831,20 @@ impl ChecksumRegistry {
             })
             .sum();
         // Taken after `inner`, the order `evict` takes them in. A scope only
-        // the epochs still name (its entries all evicted) is theirs to
-        // account for; one the map holds too was counted above.
+        // the epoch tables still name (its entries all evicted) is theirs to
+        // account for, once; one the map holds too was counted above.
         let epochs = self.epochs.lock();
+        let date_losses = self.date_losses.lock();
         let forgotten: usize = epochs
             .by_scope
             .keys()
-            .filter(|scope| Arc::strong_count(scope) == 1)
+            .chain(
+                date_losses
+                    .by_scope
+                    .keys()
+                    .filter(|scope| !epochs.by_scope.contains_key(*scope)),
+            )
+            .filter(|scope| !inner.map.contains_key(*scope))
             .map(|scope| ARC_HEADER + scope_bytes(scope))
             .sum();
         Footprint {
@@ -747,6 +852,7 @@ impl ChecksumRegistry {
             bytes: inner.map.allocation_size()
                 + scopes
                 + epochs.by_scope.allocation_size()
+                + date_losses.by_scope.allocation_size()
                 + forgotten,
         }
     }
@@ -788,8 +894,19 @@ impl ChecksumRegistry {
                 "Checksum registry reached its {} entry cap; evicting the oldest entries of the largest mirror scope (verification coverage drops for evicted keys)",
                 cap
             );
-            evict(inner, cap, &self.epochs);
+            evict(inner, cap, &self.epochs, &self.date_losses);
         }
+    }
+}
+
+/// Whether a `Release`/`InRelease` dated `date` is not older than one dated
+/// `recorded`: a dated source beats an undated one, between dated ones the
+/// later (or same) `Date:` wins, and an undated one beats an undated one.
+fn not_older(recorded: Option<i64>, date: Option<i64>) -> bool {
+    match (recorded, date) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(recorded), Some(date)) => date >= recorded,
     }
 }
 
@@ -801,24 +918,30 @@ impl RegistryInner {
         })
     }
 
-    /// Insert (or refresh) one scope's slots, resolving the scope once for
-    /// the batch, and return it. An empty batch creates no scope: it returns
-    /// the existing one, `None` if there is none. Never evicts: the caller
-    /// does, once the whole batch is in
-    /// ([`ChecksumRegistry::evict_over_cap`]).
-    fn insert(
-        &mut self,
+    /// Whether a `Release`/`InRelease` of `release_dir` dated `date` is
+    /// [`not_older`] than the newest one registered for it; with none
+    /// recorded, any source is.
+    fn release_not_older(
+        &self,
         authority: &str,
         mirror_path: &str,
-        slots: &[Slot],
-    ) -> Option<&mut ScopeState> {
+        release_dir: &str,
+        date: Option<i64>,
+    ) -> bool {
+        self.scope(authority, mirror_path)
+            .and_then(|state| state.release_dates.get(release_dir))
+            .is_none_or(|&recorded| not_older(recorded, date))
+    }
+
+    /// Insert (or refresh) one scope's slots, resolving the scope once for
+    /// the batch, and return it; the scope is created if absent, even for an
+    /// empty batch. Never evicts: the caller does, once the whole batch is in
+    /// ([`ChecksumRegistry::evict_over_cap`]).
+    fn insert(&mut self, authority: &str, mirror_path: &str, slots: &[Slot]) -> &mut ScopeState {
         let scope = RegistryScopeRef {
             authority,
             mirror_path,
         };
-        if slots.is_empty() {
-            return self.map.get_mut(&scope);
-        }
         let state = match self.map.entry_ref(&scope) {
             EntryRef::Occupied(entry) => entry.into_mut(),
             EntryRef::Vacant(entry) => entry.insert_with_key(
@@ -834,7 +957,7 @@ impl RegistryInner {
                 self.len += 1;
             }
         }
-        Some(state)
+        state
     }
 }
 
@@ -898,7 +1021,12 @@ fn index_hash(hasher: &DefaultHashBuilder, slots: &VecDeque<Slot>, base: u64, se
 /// removed and the next-largest scope pays the remainder. Stale slots
 /// (re-inserted keys, whose live slot is newer) are skipped and do not count
 /// against the quota.
-fn evict(inner: &mut RegistryInner, cap: usize, epochs: &Mutex<EvictionEpochs>) {
+fn evict(
+    inner: &mut RegistryInner,
+    cap: usize,
+    epochs: &Mutex<EvictionEpochs>,
+    date_losses: &Mutex<EvictionEpochs>,
+) {
     let quota = (cap / 4).max(1) + inner.len.saturating_sub(cap + 1);
     // A selected scope is drained or finishes the pass, so the remaining
     // scopes' sizes never change. Heapify once instead of rescanning the
@@ -950,7 +1078,12 @@ fn evict(inner: &mut RegistryInner, cap: usize, epochs: &Mutex<EvictionEpochs>) 
             epochs.lock().bump(&scope);
         }
         if state.len() == 0 {
+            let dated = state.release_dates.len();
+            if dated > 0 {
+                date_losses.lock().bump(&scope);
+            }
             inner.map.remove(&scope);
+            inner.dated_dirs -= dated;
             continue;
         }
         shrink_scope(state);
@@ -1520,22 +1653,37 @@ async fn run_ingest_job(
         &kind,
         &mirror,
         buffer_size,
+        None,
     )
     .await;
 }
 
 /// One claimed path's ingest, run again while commits keep replacing the
 /// file under it; the outcome of its last run.
+///
+/// `as_of` (see [`ingest_once`]) guards the first run only: a rerun reads
+/// the file a commit wrote meanwhile, whose own ingest, finding the path
+/// claimed, it left to this rerun, so the rerun ingests it as that commit's
+/// ingest would have (unguarded, whatever the commit verified it against).
 async fn ingest_claimed(
     registry: &ChecksumRegistry,
     claim: &mut Claim<'_>,
     kind: &IngestKind,
     mirror: &Mirror,
     buffer_size: usize,
+    mut as_of: Option<ReleaseStamp<'_>>,
 ) -> Outcome {
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     loop {
-        let result = ingest_once(registry, kind, mirror, claim.path(), buffer_size).await;
+        let result = ingest_once(
+            registry,
+            kind,
+            mirror,
+            claim.path(),
+            buffer_size,
+            as_of.take(),
+        )
+        .await;
         let outcome = ingest_outcome(&result);
         log_ingest_result(&result, outcome, authority, mirror_path, claim.path());
         if !claim.finish(outcome, registry.scope_epoch(authority, mirror_path)) {
@@ -1639,7 +1787,14 @@ fn restorable_suites<'o>(
 /// The verified marker a commit stamps spares a file the re-read.
 ///
 /// A matching file that does not ingest (a decode or size cap, an I/O
-/// error) gives way to the scope's next candidate.
+/// error) gives way to the scope's next candidate. The pass registers
+/// `Packages` digests only while that source is still the newest
+/// registered for its directory ([`ChecksumRegistry::insert_many_as_of`]).
+/// Once a client's update registered a newer one (or an eviction dropped
+/// the dates that would tell), the pass starts over from the cached
+/// `Release` files, at most [`SUITE_RESTARTS`] times, skipping the scopes
+/// already restored: the newer source is cached by then, and an index it
+/// lists unchanged -- one apt does not fetch again -- matches it.
 async fn ingest_cached_suite(
     registry: &ChecksumRegistry,
     cache: CachePaths<'_>,
@@ -1654,6 +1809,65 @@ async fn ingest_cached_suite(
     } else {
         format!("{mirror_path}/dists/{distribution}")
     };
+    let mut restored = vec![false; scopes.len()];
+    for attempt in 0..=SUITE_RESTARTS {
+        let pass = restore_suite(
+            registry,
+            cache,
+            mirror,
+            distribution,
+            &release_dir,
+            scopes,
+            &mut restored,
+            buffer_size,
+        )
+        .await;
+        if pass == SuitePass::Finished {
+            break;
+        }
+        debug!(
+            "{} the startup registration of `{release_dir}` for host {} mirror {mirror_path}; a newer Release/InRelease is registered, or an eviction dropped the suite's registered dates",
+            if attempt < SUITE_RESTARTS {
+                "Restarting"
+            } else {
+                "Stopping"
+            },
+            mirror.format_authority(),
+        );
+    }
+    restored.into_iter().filter(|&done| done).count()
+}
+
+/// How often [`ingest_cached_suite`] starts a suite over after its
+/// `Release` was superseded; each restart re-reads the cached files.
+const SUITE_RESTARTS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuitePass {
+    /// Every scope was tried against the selected `Release`.
+    Finished,
+    /// The selected `Release` stopped vouching for its `Packages`.
+    Superseded,
+}
+
+/// One pass of [`ingest_cached_suite`] over the scopes not yet `restored`,
+/// against the freshest cached `Release` read now.
+#[expect(clippy::too_many_arguments, reason = "one call site, all plain inputs")]
+async fn restore_suite(
+    registry: &ChecksumRegistry,
+    cache: CachePaths<'_>,
+    mirror: &Mirror,
+    distribution: &str,
+    release_dir: &str,
+    scopes: &[(&str, &str)],
+    restored: &mut [bool],
+    buffer_size: usize,
+) -> SuitePass {
+    let mirror_path = mirror.path();
+    let authority = mirror.format_authority();
+    // Before the files are read: a newer source registered, and its scope
+    // evicted with its dates, any time after that read must count.
+    let date_losses = registry.date_loss_count(authority, mirror_path);
     let mut release: Option<(CachePath, String, Option<i64>)> = None;
     for leaf in ["InRelease", "Release"] {
         let path = cache.entry_file(
@@ -1684,16 +1898,25 @@ async fn ingest_cached_suite(
             release = Some((path, content, date));
         }
     }
-    let Some((release, content, _date)) = release else {
-        return 0;
+    let Some((release, content, date)) = release else {
+        return SuitePass::Finished;
     };
-    let kind = IngestKind::Release { release_dir };
-    // A `Release` that does not ingest still lists what the cached
-    // `Packages` files are matched against.
-    ingest_awaited(registry, &kind, mirror, &release, buffer_size).await;
+    let stamp = ReleaseStamp {
+        dir: release_dir,
+        date,
+        date_losses,
+    };
+    let kind = IngestKind::Release {
+        release_dir: release_dir.to_owned(),
+    };
+    // Registered or not, the `stamp_current` check below decides whether
+    // its `Packages` digests may register.
+    ingest_awaited(registry, &kind, mirror, &release, buffer_size, None).await;
 
-    let mut ingested = 0;
-    'scope: for &(component, architecture) in scopes {
+    'scope: for (done, &(component, architecture)) in restored.iter_mut().zip(scopes) {
+        if *done {
+            continue;
+        }
         let dir = format!("{component}/{architecture}/");
         let listed = index_parser::parse_release_digests(&content, |rel| {
             rel.strip_prefix(dir.as_str())
@@ -1713,6 +1936,13 @@ async fn ingest_cached_suite(
                 Path::new(&dists_debname(distribution, component, architecture, leaf)),
             );
             for path in [by_hash, by_name] {
+                // Before every candidate: a newer source may have been
+                // registered before this suite's first `Packages` (its own
+                // `Release` ingest then registered nothing), or cut the last
+                // ingest short.
+                if !registry.stamp_current(authority, mirror_path, stamp) {
+                    return SuitePass::Superseded;
+                }
                 // A commit replacing the file after this check brings its
                 // own verification and ingest.
                 if matches!(
@@ -1720,32 +1950,41 @@ async fn ingest_cached_suite(
                     Verdict::Match
                 ) {
                     let kind = IngestKind::Packages { compression };
-                    if ingest_awaited(registry, &kind, mirror, &path, buffer_size).await {
-                        ingested += 1;
+                    if ingest_awaited(registry, &kind, mirror, &path, buffer_size, Some(stamp))
+                        .await
+                    {
+                        *done = true;
                         continue 'scope;
                     }
                 }
             }
         }
     }
-    ingested
+    // The last candidate's ingest may have been the one a newer source cut
+    // short.
+    if restored.iter().all(|&done| done) || registry.stamp_current(authority, mirror_path, stamp) {
+        SuitePass::Finished
+    } else {
+        SuitePass::Superseded
+    }
 }
 
 /// [`schedule_ingest`] for a caller that can wait: the slot is awaited
 /// rather than refused, so the startup pass leaves the queue to client
 /// touches. Whether the file's digests are in the registry: ingested now or
-/// already. `false` for a file that failed (now or before) or hit an I/O
-/// error, for one another task is ingesting, whose outcome is unknown yet,
-/// and for one whose run an eviction from its scope overlapped, which may
-/// have dropped what it registered (the ledger leaves it unmarked too): the
-/// caller tries its next candidate, at worst decoding the same digests once
-/// more per candidate.
+/// already. `false` for a file that failed (now or before), hit an I/O
+/// error or was superseded (`as_of`), for one another task is ingesting,
+/// whose outcome is unknown yet, and for one whose run an eviction from its
+/// scope overlapped, which may have dropped what it registered (the ledger
+/// leaves it unmarked too): the caller tries its next candidate, at worst
+/// decoding the same digests once more per candidate.
 async fn ingest_awaited(
     registry: &ChecksumRegistry,
     kind: &IngestKind,
     mirror: &Mirror,
     path: &Path,
     buffer_size: usize,
+    as_of: Option<ReleaseStamp<'_>>,
 ) -> bool {
     let epoch = registry.scope_epoch(mirror.format_authority(), mirror.path());
     let mut claim = match INGEST_LEDGER.claim(path, epoch) {
@@ -1758,17 +1997,21 @@ async fn ingest_awaited(
         .acquire()
         .await
         .expect("the ingest slots are never closed");
-    let outcome = ingest_claimed(registry, &mut claim, kind, mirror, buffer_size).await;
+    let outcome = ingest_claimed(registry, &mut claim, kind, mirror, buffer_size, as_of).await;
     outcome == Outcome::Ingested
         && registry.scope_epoch(mirror.format_authority(), mirror.path()) == epoch
 }
 
+/// `as_of`: for a `Packages` file the startup pass matched against a cached
+/// `Release`, that source; the digests register only while it is current
+/// ([`ChecksumRegistry::insert_many_as_of`]). A `Release` ingest ignores it.
 async fn ingest_once(
     registry: &ChecksumRegistry,
     kind: &IngestKind,
     mirror: &Mirror,
     dest: &Path,
     buffer_size: usize,
+    as_of: Option<ReleaseStamp<'_>>,
 ) -> std::io::Result<()> {
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     match kind {
@@ -1782,6 +2025,7 @@ async fn ingest_once(
                     dest,
                     *compression,
                     buffer_size,
+                    as_of,
                 ),
             )
             .await
@@ -1807,6 +2051,10 @@ fn log_ingest_result(
     dest: &Path,
 ) {
     match (result, outcome) {
+        (Err(err), _) if is_superseded(err) => debug!(
+            "Not registering the rest of index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of its suite is registered, or an eviction dropped the suite's registered dates",
+            dest.log_path(),
+        ),
         (Err(err), Outcome::Failed) => {
             metrics::INGEST_FAILED_MARKED.increment();
             warn_once_or_debug!(
@@ -1823,6 +2071,17 @@ fn log_ingest_result(
         // Sync point for `wait_for_log("Index ingestion completed")`; keep the wording stable.
         (Ok(()), _) => debug!("Index ingestion completed for {}", dest.log_path()),
     }
+}
+
+/// The cached `Release`/`InRelease` the startup pass matched a `Packages`
+/// file against: its directory, as [`IngestKind::Release`] names it, its
+/// clamped `Date:`, and its registry scope's date-loss count from before the
+/// pass read it ([`ChecksumRegistry::stamp_current`]).
+#[derive(Clone, Copy, Debug)]
+struct ReleaseStamp<'a> {
+    dir: &'a str,
+    date: Option<i64>,
+    date_losses: u64,
 }
 
 enum IngestKind {
@@ -1944,8 +2203,23 @@ fn require_regular_index(metadata: &Metadata) -> std::io::Result<()> {
     }
 }
 
+/// A startup `Packages` ingest stopped because a newer `Release` of its
+/// suite is registered, or an eviction removed its scope with the dates
+/// that would tell ([`ChecksumRegistry::insert_many_as_of`]). The path
+/// stays unmarked, as on a [`Outcome::Retry`]: a client touching the file
+/// ingests it as before.
+#[derive(Debug, thiserror::Error)]
+#[error("a newer Release/InRelease of the suite is registered, or an eviction dropped its dates")]
+struct Superseded;
+
+fn is_superseded(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Superseded>)
+}
+
 /// The ledger outcome of one admitted ingest run. An OS error or a
-/// nonregular cache entry may pass after the filesystem is corrected. Every
+/// nonregular cache entry may pass after the filesystem is corrected, and a
+/// [`Superseded`] restore is left to a later touch. Every
 /// other error was built by the decode pipeline itself -- a size or bomb cap,
 /// a corrupt stream, an over-cap or non-UTF-8 `Release` -- and repeats on the
 /// same bytes.
@@ -1954,6 +2228,7 @@ fn ingest_outcome(result: &std::io::Result<()>) -> Outcome {
         Ok(()) => Outcome::Ingested,
         Err(err)
             if err.raw_os_error().is_some()
+                || is_superseded(err)
                 || err
                     .get_ref()
                     .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NonRegularIndex>) =>
@@ -2125,6 +2400,9 @@ fn sniff_packages_compression(file: &std::fs::File) -> std::io::Result<PackagesC
 /// caps total decompressed output, and line length is capped at
 /// [`crate::limits::MAX_METADATA_LINE_LEN`]. What was read before a cap (or
 /// any other error) stays registered.
+///
+/// With `as_of`, each batch registers only while that `Release` is current,
+/// and the first refused batch ends the ingest with [`Superseded`].
 async fn ingest_packages_file(
     registry: &ChecksumRegistry,
     authority: &str,
@@ -2132,6 +2410,7 @@ async fn ingest_packages_file(
     path: &Path,
     compression: Option<PackagesCompression>,
     buffer_size: usize,
+    as_of: Option<ReleaseStamp<'_>>,
 ) -> std::io::Result<()> {
     let owned_path = path.to_owned();
     let (file, compressed_size, compression) = tokio::task::spawn_blocking(move || {
@@ -2162,19 +2441,26 @@ async fn ingest_packages_file(
         )),
     );
     let mut pending = PendingDigests::default();
+    let superseded = || std::io::Error::other(Superseded);
     loop {
         match stanzas.next().await {
             Ok(Some(stanza)) => {
-                if pending.push_stanza(stanza, authority, mirror_path) {
-                    pending.flush(registry, authority, mirror_path);
+                if pending.push_stanza(stanza, authority, mirror_path)
+                    && !pending.flush(registry, authority, mirror_path, as_of)
+                {
+                    return Err(superseded());
                 }
             }
             Ok(None) => {
-                pending.flush(registry, authority, mirror_path);
-                return Ok(());
+                return if pending.flush(registry, authority, mirror_path, as_of) {
+                    Ok(())
+                } else {
+                    Err(superseded())
+                };
             }
             Err(err) => {
-                pending.flush(registry, authority, mirror_path);
+                // The read error is what ends the ingest, superseded or not.
+                pending.flush(registry, authority, mirror_path, as_of);
                 warn_once_or_debug!(
                     "Failed to read {} during Packages ingestion (may exceed size/line limits); aborting the ingest of this index:  {}",
                     path.log_path(),
@@ -2358,12 +2644,28 @@ impl PendingDigests {
         self.slots.len() >= Self::BATCH
     }
 
-    fn flush(&mut self, registry: &ChecksumRegistry, authority: &str, mirror_path: &str) {
+    /// `false` when `as_of` is superseded and nothing was registered.
+    fn flush(
+        &mut self,
+        registry: &ChecksumRegistry,
+        authority: &str,
+        mirror_path: &str,
+        as_of: Option<ReleaseStamp<'_>>,
+    ) -> bool {
         if self.slots.is_empty() {
-            return;
+            return true;
         }
-        registry.insert_many(authority, mirror_path, &self.slots);
+        let registered = match as_of {
+            None => {
+                registry.insert_many(authority, mirror_path, &self.slots);
+                true
+            }
+            Some(release) => {
+                registry.insert_many_as_of(authority, mirror_path, release, &self.slots)
+            }
+        };
         self.slots.clear();
+        registered
     }
 }
 
@@ -2822,7 +3124,7 @@ mod tests {
             }
             // Ten live entries at cap two: remove eight, draining the
             // largest two scopes and only the oldest of the third.
-            evict(&mut inner, 2, &reg.epochs);
+            evict(&mut inner, 2, &reg.epochs, &reg.date_losses);
             assert_eq!(inner.len, 2);
             assert_eq!(inner.map.len(), 2);
         }
@@ -3393,6 +3695,464 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_restart_never_overwrites_the_digests_of_a_newer_release() {
+        let newer = "Sun, 20 Sep 2026 08:53:33 UTC";
+        let older = "Sat, 19 Sep 2026 08:53:33 UTC";
+        let newer_date = index_parser::parse_release_header(&format!("Date: {newer}\n")).date;
+        let (old_sha, new_sha) = ([0x01; 32], [0x02; 32]);
+        let host = "restart-superseded.test";
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror(host, "debian");
+        let packages = hello_packages(old_sha);
+        cache_suite(
+            cache,
+            &mirror,
+            Some(older),
+            &[("Packages", packages.as_bytes())],
+        );
+
+        // A client's update registered the newer source and its `Packages`
+        // before the startup pass reached the suite.
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        reg.insert(host, "debian", "hello_1.0_amd64.deb", new_sha);
+        assert!(reg.insert_release(host, "debian", "debian/dists/sid", newer_date, &[]));
+        let ingested = ingest_cached_suite(
+            &reg,
+            cache,
+            &mirror,
+            "sid",
+            &[("main", "binary-amd64")],
+            64 * 1024,
+        )
+        .await;
+        assert_eq!(ingested, 0);
+        assert_eq!(
+            reg.lookup(host, "debian", "hello_1.0_amd64.deb"),
+            Some(new_sha)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_packages_ingest_stops_once_its_release_is_superseded() {
+        const DIR: &str = "debian/dists/sid";
+        let (old_sha, new_sha) = ([0x01; 32], [0x02; 32]);
+        let f = temp_file_with(hello_packages(old_sha).as_bytes());
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        reg.insert("h", "debian", "hello_1.0_amd64.deb", new_sha);
+        assert!(reg.insert_release("h", "debian", DIR, Some(200), &[]));
+        let ingest = |date| {
+            ingest_packages_file(
+                &reg,
+                "h",
+                "debian",
+                f.path(),
+                Some(PackagesCompression::Raw),
+                64 * 1024,
+                Some(ReleaseStamp {
+                    dir: DIR,
+                    date,
+                    date_losses: 0,
+                }),
+            )
+        };
+
+        for stale in [Some(199), None] {
+            let err = ingest(stale).await.expect_err("superseded");
+            assert!(is_superseded(&err), "{stale:?}");
+            assert_eq!(ingest_outcome(&Err(err)), Outcome::Retry, "{stale:?}");
+            assert_eq!(
+                reg.lookup("h", "debian", "hello_1.0_amd64.deb"),
+                Some(new_sha),
+                "{stale:?}"
+            );
+        }
+        ingest(Some(200))
+            .await
+            .expect("the registered source itself");
+        assert_eq!(
+            reg.lookup("h", "debian", "hello_1.0_amd64.deb"),
+            Some(old_sha)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_restore_registers_no_full_batch() {
+        const DIR: &str = "debian/dists/sid";
+        use std::fmt::Write as _;
+
+        let mut packages = String::new();
+        for n in 0..=PendingDigests::BATCH {
+            writeln!(
+                packages,
+                "Package: p{n}\nFilename: pool/main/p/p{n}/p{n}_1_amd64.deb\nSHA256: {}\n",
+                index_parser::hex_encode(&[0x01; 32]),
+            )
+            .expect("writing to a String");
+        }
+        let f = temp_file_with(packages.as_bytes());
+        let reg = ChecksumRegistry::new(NonZero::new(1000).expect("non-zero"));
+        reg.insert("h", "debian", "p0_1_amd64.deb", [0x02; 32]);
+        assert!(reg.insert_release("h", "debian", DIR, Some(200), &[]));
+        let err = ingest_packages_file(
+            &reg,
+            "h",
+            "debian",
+            f.path(),
+            Some(PackagesCompression::Raw),
+            64 * 1024,
+            Some(ReleaseStamp {
+                dir: DIR,
+                date: Some(100),
+                date_losses: 0,
+            }),
+        )
+        .await
+        .expect_err("superseded at the first full batch");
+        assert!(is_superseded(&err));
+        assert_eq!(
+            reg.lookup("h", "debian", "p0_1_amd64.deb"),
+            Some([0x02; 32])
+        );
+        assert_eq!(reg.len(), 1, "nothing of the stale file registered");
+    }
+
+    #[test]
+    fn date_only_scopes_are_bounded() {
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        for n in 0..MAX_EPOCH_SCOPES + 10 {
+            let mirror_path = format!("m{n}");
+            let dir = format!("{mirror_path}/dists/sid");
+            assert!(reg.insert_release("h", &mirror_path, &dir, Some(200), &[]));
+        }
+        assert_eq!(reg.inner.lock().map.len(), MAX_EPOCH_SCOPES);
+        assert_eq!(reg.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restore_stops_once_an_eviction_drained_its_scope_dates() {
+        const DIR: &str = "debian/dists/sid";
+        const INDEX: &str = "debian/dists/sid/main/binary-amd64/Packages";
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap());
+        assert!(reg.insert_release(
+            "z.test",
+            "debian",
+            DIR,
+            Some(100),
+            &[Slot::for_key(INDEX, [1; 32])]
+        ));
+        let old = ReleaseStamp {
+            dir: DIR,
+            date: Some(100),
+            date_losses: reg.date_loss_count("z.test", "debian"),
+        };
+        // A client's update registers the newer source ...
+        assert!(reg.insert_release(
+            "z.test",
+            "debian",
+            DIR,
+            Some(200),
+            &[Slot::for_key(INDEX, [2; 32])]
+        ));
+        // ... other mirrors' digests drain the whole scope, dates included ...
+        for n in 0..8 {
+            reg.insert(
+                &format!("a{n}.test"),
+                "debian",
+                "other_1.0_amd64.deb",
+                [3; 32],
+            );
+        }
+        assert!(reg.inner.lock().scope("z.test", "debian").is_none());
+        // ... and its `Packages` recreates the scope, undated.
+        let fresh = temp_file_with(hello_packages([0x22; 32]).as_bytes());
+        ingest_packages_file(
+            &reg,
+            "z.test",
+            "debian",
+            fresh.path(),
+            Some(PackagesCompression::Raw),
+            64 * 1024,
+            None,
+        )
+        .await
+        .expect("the newer Packages");
+
+        let stale = temp_file_with(hello_packages([0x11; 32]).as_bytes());
+        let err = ingest_packages_file(
+            &reg,
+            "z.test",
+            "debian",
+            stale.path(),
+            Some(PackagesCompression::Raw),
+            64 * 1024,
+            Some(old),
+        )
+        .await
+        .expect_err("the drained dates cannot vouch for the old source");
+        assert!(is_superseded(&err));
+        assert_eq!(
+            reg.lookup("z.test", "debian", "hello_1.0_amd64.deb"),
+            Some([0x22; 32])
+        );
+    }
+
+    #[test]
+    fn an_undated_release_listing_nothing_creates_no_scope() {
+        // A soft-404 page answering for `InRelease` parses as just that; its
+        // record would hold off no source, so it must not take a scope.
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        for n in 0..10 {
+            let mirror_path = format!("m{n}");
+            let dir = format!("{mirror_path}/dists/sid");
+            assert!(reg.insert_release("h", &mirror_path, &dir, None, &[]));
+        }
+        assert_eq!(reg.inner.lock().map.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restart_cannot_rerecord_an_older_date_after_an_eviction_took_the_newer() {
+        const HOST: &str = "restart-rerecord.test";
+        const DIR: &str = "debian/dists/sid";
+        const INDEX: &str = "debian/dists/sid/main/binary-amd64/Packages";
+        let (old_sha, new_sha) = ([0x11; 32], [0x22; 32]);
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror(HOST, "debian");
+        cache_suite(
+            cache,
+            &mirror,
+            Some("Sat, 19 Sep 2026 08:53:33 UTC"),
+            &[("Packages", hello_packages(old_sha).as_bytes())],
+        );
+        let newer =
+            index_parser::parse_release_header("Date: Sun, 20 Sep 2026 08:53:33 UTC\n").date;
+        let reg = Arc::new(ChecksumRegistry::new(NonZero::new(12).expect("non-zero")));
+
+        // Every `Release` slot held: the pass stops right before ingesting
+        // the older cached `InRelease` it selected.
+        let slots = RELEASE_INGEST_SLOTS
+            .acquire_many(u32::try_from(RELEASE_INGEST_QUEUE).expect("small queue"))
+            .await
+            .expect("the ingest slots are never closed");
+        let suite = tokio::spawn({
+            let (reg, root, mirror) = (Arc::clone(&reg), root.path().to_owned(), mirror.clone());
+            async move {
+                ingest_cached_suite(
+                    &reg,
+                    CachePaths::new(&root),
+                    &mirror,
+                    "sid",
+                    &[("main", "binary-amd64")],
+                    64 * 1024,
+                )
+                .await
+            }
+        });
+        let release = cache.entry_file(
+            CacheLayout::Dists,
+            mirror.site(),
+            Path::new("sid_InRelease"),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // A refused probe claim changes nothing; a granted one is
+            // dropped at once, before the pass can run again.
+            while INGEST_LEDGER.claim(&release, 0).err() != Some(Unclaimed::Running) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the pass waits for a Release slot");
+
+        // A client's update commits the newer `Release` (apt fetched it, not
+        // `InRelease`), registers it and its `Packages`,
+        {
+            use sha2::Digest as _;
+            let newer_packages = hello_packages(new_sha);
+            let path =
+                cache.entry_file(CacheLayout::Dists, mirror.site(), Path::new("sid_Release"));
+            std::fs::write(
+                path,
+                format!(
+                    "Origin: Test\nDate: Sun, 20 Sep 2026 08:53:33 UTC\nSHA256:\n {} {} main/binary-amd64/Packages\n",
+                    index_parser::hex_encode(&sha2::Sha256::digest(&newer_packages)),
+                    newer_packages.len(),
+                ),
+            )
+            .expect("write");
+        }
+        assert!(reg.insert_release(HOST, "debian", DIR, newer, &[Slot::for_key(INDEX, [2; 32])]));
+        reg.insert(HOST, "debian", "hello_1.0_amd64.deb", new_sha);
+        reg.insert(HOST, "debian", "world_1.0_amd64.deb", [0x33; 32]);
+        // other mirrors' digests evict the scope whole, dates included,
+        for n in 0..10 {
+            reg.insert(
+                &format!("a{n}.test"),
+                "debian",
+                "other_1.0_amd64.deb",
+                [3; 32],
+            );
+        }
+        assert!(reg.inner.lock().scope(HOST, "debian").is_none());
+        // and a later ingest of the newer `Packages` registers it again.
+        reg.insert(HOST, "debian", "hello_1.0_amd64.deb", new_sha);
+
+        // The pass's own `Release` ingest now records the older date again;
+        // its restart then selects the newer cached `Release`, whose
+        // `Packages` is not cached.
+        drop(slots);
+        let restored = suite.await.expect("the pass");
+        assert_eq!(restored, 0);
+        assert_eq!(
+            reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"),
+            Some(new_sha)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_restores_an_index_a_newer_release_lists_unchanged() {
+        const HOST: &str = "restart-unchanged.test";
+        let deb_sha = [0x5a; 32];
+        let packages = hello_packages(deb_sha);
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror(HOST, "debian");
+        cache_suite(
+            cache,
+            &mirror,
+            Some("Sat, 19 Sep 2026 08:53:33 UTC"),
+            &[("Packages", packages.as_bytes())],
+        );
+        let reg = Arc::new(ChecksumRegistry::new(NonZero::new(100).expect("non-zero")));
+        let slots = RELEASE_INGEST_SLOTS
+            .acquire_many(u32::try_from(RELEASE_INGEST_QUEUE).expect("small queue"))
+            .await
+            .expect("the ingest slots are never closed");
+        let suite = tokio::spawn({
+            let (reg, root, mirror) = (Arc::clone(&reg), root.path().to_owned(), mirror.clone());
+            async move {
+                ingest_cached_suite(
+                    &reg,
+                    CachePaths::new(&root),
+                    &mirror,
+                    "sid",
+                    &[("main", "binary-amd64")],
+                    64 * 1024,
+                )
+                .await
+            }
+        });
+        let release = cache.entry_file(
+            CacheLayout::Dists,
+            mirror.site(),
+            Path::new("sid_InRelease"),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while INGEST_LEDGER.claim(&release, 0).err() != Some(Unclaimed::Running) {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the pass waits for a Release slot");
+
+        // A client's update commits a newer `InRelease` listing the same
+        // `Packages`, which apt therefore does not fetch again.
+        cache_suite(
+            cache,
+            &mirror,
+            Some("Sun, 20 Sep 2026 08:53:33 UTC"),
+            &[("Packages", packages.as_bytes())],
+        );
+        INGEST_LEDGER.invalidate(&release);
+        drop(slots);
+
+        let restored = suite.await.expect("the pass");
+        assert_eq!(restored, 1);
+        assert_eq!(
+            reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"),
+            Some(deb_sha)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rerun_after_a_commit_ingests_the_new_file_unguarded() {
+        const DIR: &str = "debian/dists/sid";
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        assert!(reg.insert_release("rerun.test", "debian", DIR, Some(200), &[]));
+        let f = temp_file_with(hello_packages([0x22; 32]).as_bytes());
+        let mut claim = INGEST_LEDGER.claim(f.path(), 0).expect("claim");
+        // A commit replaced the file while the restore held its claim.
+        INGEST_LEDGER.invalidate(f.path());
+        let outcome = ingest_claimed(
+            &reg,
+            &mut claim,
+            &IngestKind::Packages {
+                compression: Some(PackagesCompression::Raw),
+            },
+            &structured_mirror("rerun.test", "debian"),
+            64 * 1024,
+            Some(ReleaseStamp {
+                dir: DIR,
+                date: Some(100),
+                date_losses: 0,
+            }),
+        )
+        .await;
+        assert_eq!(outcome, Outcome::Ingested);
+        assert_eq!(
+            reg.lookup("rerun.test", "debian", "hello_1.0_amd64.deb"),
+            Some([0x22; 32])
+        );
+    }
+
+    #[test]
+    fn release_dates_are_bounded_across_scopes() {
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        // One scope, any number of suites (`dists/<name>/`) under it; the
+        // name sorts last, so eviction drains it first among equals.
+        reg.insert("z.test", "debian", "a_1_amd64.deb", [1; 32]);
+        for n in 0..RELEASE_DATE_LIMIT + 10 {
+            assert!(reg.insert_release(
+                "z.test",
+                "debian",
+                &format!("debian/dists/s{n}"),
+                Some(100),
+                &[]
+            ));
+        }
+        let dated = |reg: &ChecksumRegistry| {
+            let inner = reg.inner.lock();
+            let total: usize = inner
+                .map
+                .values()
+                .map(|state| state.release_dates.len())
+                .sum();
+            assert_eq!(total, inner.dated_dirs);
+            total
+        };
+        assert_eq!(dated(&reg), RELEASE_DATE_LIMIT);
+        // A recorded directory still takes a newer date at the limit.
+        assert!(reg.insert_release("z.test", "debian", "debian/dists/s0", Some(200), &[]));
+        let stale = ReleaseStamp {
+            dir: "debian/dists/s0",
+            date: Some(100),
+            date_losses: 0,
+        };
+        assert!(!reg.stamp_current("z.test", "debian", stale));
+        // An eviction removing the scope frees its room.
+        for n in 0..8 {
+            reg.insert(
+                &format!("o{n}.test"),
+                "debian",
+                "other_1.0_amd64.deb",
+                [3; 32],
+            );
+        }
+        assert!(reg.inner.lock().scope("z.test", "debian").is_none());
+        assert_eq!(dated(&reg), 0);
+    }
+
+    #[tokio::test]
     async fn a_restart_restores_a_cache_only_a_permitted_alias_reaches() {
         use crate::config::{Alias, ClientHost, ConfigDomainName};
         use crate::database::OriginRow;
@@ -3528,21 +4288,38 @@ mod tests {
     #[test]
     fn a_release_listing_no_slots_still_records_its_date() {
         const INDEX: &str = "debian/dists/sid/main/binary-amd64/Packages.xz";
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
-        // The scope exists already (an earlier ingest).
-        reg.insert("h", "debian", "a_1_amd64.deb", [1; 32]);
-        // A newer source with no `Packages` slot it registers (say, a
-        // SHA512-only `InRelease`) still pins the directory's date ...
-        assert!(reg.insert_release("h", "debian", "debian/dists/sid", Some(200), &[]));
-        // ... so an older one cannot register its stale digests after it.
-        assert!(!reg.insert_release(
-            "h",
-            "debian",
-            "debian/dists/sid",
-            Some(100),
-            &[Slot::for_key(INDEX, [2; 32])]
-        ));
-        assert_eq!(reg.lookup("h", "debian", INDEX), None);
+        const DIR: &str = "debian/dists/sid";
+        // With the scope present (an earlier ingest) and on a cold registry
+        // (a restart), which the source then creates.
+        for warm in [true, false] {
+            let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+            if warm {
+                reg.insert("h", "debian", "a_1_amd64.deb", [1; 32]);
+            }
+            // A newer source with no `Packages` slot it registers (say, a
+            // SHA512-only `InRelease`) still pins the directory's date ...
+            assert!(reg.insert_release("h", "debian", DIR, Some(200), &[]));
+            // ... so an older one cannot register its stale digests after
+            // it, nor the startup pass a `Packages` file matched against it.
+            assert!(
+                !reg.insert_release(
+                    "h",
+                    "debian",
+                    DIR,
+                    Some(100),
+                    &[Slot::for_key(INDEX, [2; 32])]
+                ),
+                "warm={warm}"
+            );
+            assert_eq!(reg.lookup("h", "debian", INDEX), None, "warm={warm}");
+            let stale = ReleaseStamp {
+                dir: DIR,
+                date: Some(100),
+                date_losses: 0,
+            };
+            assert!(!reg.stamp_current("h", "debian", stale), "warm={warm}");
+            assert_eq!(reg.len(), usize::from(warm), "warm={warm}");
+        }
     }
 
     #[tokio::test]
@@ -3689,7 +4466,7 @@ mod tests {
                 let Admission::Admitted(mut claim, slot) = admit(&ledger, &slots, &path, 0) else {
                     unreachable!("first ingest must be admitted");
                 };
-                let result = ingest_once(&reg, &kind, &mirror, &path, 64 * 1024).await;
+                let result = ingest_once(&reg, &kind, &mirror, &path, 64 * 1024, None).await;
                 assert!(
                     result.is_err(),
                     "a FIFO must fail before sniffing or parsing"
@@ -3728,7 +4505,7 @@ mod tests {
                 let Admission::Admitted(mut claim, slot) = admit(&ledger, &slots, &path, 0) else {
                     unreachable!("a corrected path must remain retryable");
                 };
-                let result = ingest_once(&reg, &kind, &mirror, &path, 64 * 1024).await;
+                let result = ingest_once(&reg, &kind, &mirror, &path, 64 * 1024, None).await;
                 result.as_ref().expect("corrected index ingests");
                 assert!(!claim.finish(ingest_outcome(&result), 0));
                 drop((claim, slot));
@@ -3765,6 +4542,7 @@ mod tests {
             f.path(),
             Some(PackagesCompression::Raw),
             64 * 1024,
+            None,
         )
         .await
         .expect("ingest ok");
@@ -3796,6 +4574,7 @@ mod tests {
                 f.path(),
                 Some(PackagesCompression::Raw),
                 64 * 1024,
+                None,
             )
             .await;
             let registered = reg.lookup("deb.debian.org", "debian", "a_1_amd64.deb");
@@ -3848,6 +4627,7 @@ mod tests {
             f.path(),
             Some(PackagesCompression::Raw),
             64 * 1024,
+            None,
         )
         .await
         .expect("ingest ok");
@@ -3891,7 +4671,7 @@ mod tests {
             compression: Some(PackagesCompression::Raw),
         };
 
-        let result = ingest_once(&reg, &kind, &mirror, f.path(), 64 * 1024).await;
+        let result = ingest_once(&reg, &kind, &mirror, f.path(), 64 * 1024, None).await;
         result.expect("ingest ok");
         assert_eq!(
             reg.lookup("deb.debian.org:8080", "debian", "a_1_amd64.deb"),
@@ -3923,6 +4703,7 @@ mod tests {
             f.path(),
             Some(PackagesCompression::Raw),
             64 * 1024,
+            None,
         )
         .await
         .expect("ingest ok");
@@ -3950,6 +4731,7 @@ mod tests {
             f.path(),
             Some(PackagesCompression::Xz),
             64 * 1024,
+            None,
         )
         .await
         .expect_err("an index past the compressed cap must be refused");
@@ -3974,6 +4756,7 @@ mod tests {
             f.path(),
             Some(PackagesCompression::Gz),
             64 * 1024,
+            None,
         )
         .await
         .expect_err("a decompression bomb must abort Packages ingestion");
@@ -3996,9 +4779,17 @@ mod tests {
         );
         let f = temp_file_with(&gzip(packages.as_bytes()));
 
-        ingest_packages_file(&reg, "deb.debian.org", "debian", f.path(), None, 64 * 1024)
-            .await
-            .expect("ingest ok");
+        ingest_packages_file(
+            &reg,
+            "deb.debian.org",
+            "debian",
+            f.path(),
+            None,
+            64 * 1024,
+            None,
+        )
+        .await
+        .expect("ingest ok");
         assert_eq!(
             reg.lookup("deb.debian.org", "debian", "a_1_amd64.deb"),
             Some(sha)
