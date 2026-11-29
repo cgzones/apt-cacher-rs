@@ -1752,10 +1752,14 @@ struct SendfileFds {
 impl SendfileFds {
     fn dup(socket: &TcpStream, file: &tokio::fs::File) -> Result<Self, InternalError> {
         Ok(Self {
-            socket: nix::unistd::dup(socket.as_fd())
-                .map_err(|errno| InternalError::io("dup of socket fd failed", errno.into()))?,
-            file: nix::unistd::dup(file.as_fd())
-                .map_err(|errno| InternalError::io("dup of file fd failed", errno.into()))?,
+            socket: socket
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|err| InternalError::io("dup of socket fd failed", err))?,
+            file: file
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|err| InternalError::io("dup of file fd failed", err))?,
         })
     }
 }

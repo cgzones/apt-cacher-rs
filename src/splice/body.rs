@@ -254,7 +254,7 @@ pub(super) enum ClientEnd {
     /// failure that ended it is concluded.
     Aborted(ReportedDelivery),
     /// The client was handed to a file-serve task that is still writing the
-    /// response through a `dup(2)` of the connection's socket.
+    /// response through a duplicate of the connection's socket.
     Demoted(DemotedDelivery),
 }
 
@@ -1743,8 +1743,7 @@ fn prepare_file_serve(
     // Duplicate the client socket so the spawned task owns its own fd.
     // The original fd stays open in the connection handler but won't be
     // written to after demotion.
-    let client_fd =
-        nix::unistd::dup(client).map_err(|errno| errno_to_io_error(errno, "dup(2) failed"))?;
+    let client_fd = client.as_fd().try_clone_to_owned()?;
     let std_stream = std::net::TcpStream::from(client_fd);
     std_stream.set_nonblocking(true)?;
     let client_stream = TcpStream::from_std(std_stream)?;

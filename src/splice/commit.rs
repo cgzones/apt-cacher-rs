@@ -19,7 +19,7 @@
 //!   connection, runs the same steps in place.
 //!
 //! A demoted client (`body::PreparedFileServe::spawn`) is still writing this
-//! response through a `dup(2)` of the connection's socket, so the connection
+//! response through a duplicate of the connection's socket, so the connection
 //! must not read its next request before that task ends. The task parks in
 //! `receiver.changed()` with no timeout whenever it has drained the file but
 //! still owes bytes, and its guaranteed wake-up is the watch sender's drop
