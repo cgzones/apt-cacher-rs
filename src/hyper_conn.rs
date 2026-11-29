@@ -2081,8 +2081,7 @@ async fn serve_new_file_worker(
                 &file_path,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
-            let (file, renewal) = touch_volatile_mtime(file, &metadata, &file_path).await;
-            renewal.record(conn_details);
+            touch_volatile_mtime(&file, &metadata, &file_path).record(conn_details);
 
             let settled = ibarrier.finished(file_path.clone()).await;
 

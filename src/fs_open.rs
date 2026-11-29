@@ -159,6 +159,17 @@ pub(crate) struct CacheAccessFailure(pub(crate) Logged);
 /// `fstat(2)` carries no btime and nix (as of 0.32) wraps no `statx`, so the fd is
 /// borrowed into a `std::fs::File` and std's own `statx` is used.
 fn borrowed_metadata(file: &tokio::fs::File) -> std::io::Result<std::fs::Metadata> {
+    with_borrowed_std(file, |std_file| {
+        borrowed_metadata_with(|| std_file.metadata())
+    })
+}
+
+/// Run `op` on a `std::fs::File` view of `file`'s descriptor, for the std
+/// calls tokio would route through its blocking pool (or, like `statx`,
+/// does not offer at all) -- without the `into_std()` / `from_std()`
+/// round trip, which waits for the file's in-flight operation and
+/// reallocates tokio's state.
+fn with_borrowed_std<T>(file: &tokio::fs::File, op: impl FnOnce(&std::fs::File) -> T) -> T {
     use std::mem::ManuallyDrop;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
 
@@ -166,7 +177,7 @@ fn borrowed_metadata(file: &tokio::fs::File) -> std::io::Result<std::fs::Metadat
     // `ManuallyDrop` keeps the wrapper from closing it on drop, so the
     // borrowed `File` never takes ownership of the fd.
     let borrowed = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(file.as_raw_fd()) });
-    borrowed_metadata_with(|| borrowed.metadata())
+    op(&borrowed)
 }
 
 /// The EINTR retry of [`borrowed_metadata`], separated from the `unsafe` fd
@@ -232,26 +243,28 @@ pub(crate) fn regular_file_metadata(
 /// serve as a "last revalidated" timestamp separate from the content creation time.
 /// Only `metadata`'s btime support is read, so a stat from before an earlier touch
 /// is as good as a fresh one.
-/// Takes ownership of the file handle (for the `into_std()` / `from_std()` conversion
-/// needed by `set_modified()`) and returns it for continued use.
-pub(crate) async fn touch_volatile_mtime(
-    file: tokio::fs::File,
+///
+/// The `futimens` runs under `block_in_place` on a borrowed std view of the
+/// descriptor, not through `tokio::fs::File::set_modified` (tokio >= 1.54):
+/// that one is a blocking-pool round trip, and on a journaling filesystem
+/// the timestamp write can block, so it stays off the async worker either way.
+pub(crate) fn touch_volatile_mtime(
+    file: &tokio::fs::File,
     metadata: &std::fs::Metadata,
     display_path: &Path,
-) -> (tokio::fs::File, Renewal) {
+) -> Renewal {
     // Cache entries are replaced, not overwritten. Without birth time, mtime
     // is the only content-age signal, so preserve it instead of refreshing it.
     if metadata.created().is_err() {
-        return (file, Renewal::NoBirthTime);
+        return Renewal::NoBirthTime;
     }
-    // Refactor when https://github.com/tokio-rs/tokio/issues/6368 is resolved
-    let std_file = file.into_std().await;
-    let renewal = tokio::task::block_in_place(|| {
+    tokio::task::block_in_place(|| {
         renew_volatile_mtime(display_path, || {
-            std_file.set_modified(std::time::SystemTime::now())
+            with_borrowed_std(file, |std_file| {
+                std_file.set_modified(std::time::SystemTime::now())
+            })
         })
-    });
-    (tokio::fs::File::from_std(std_file), renewal)
+    })
 }
 
 /// The syscall is a parameter so a test can exercise a failed timestamp

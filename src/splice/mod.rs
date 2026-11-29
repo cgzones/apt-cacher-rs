@@ -167,8 +167,7 @@ async fn serve_volatile_304_via_sendfile(
         path,
         metadata,
     } = stale;
-    let (file, renewal) = touch_volatile_mtime(file, &metadata, &path).await;
-    renewal.record(conn_details);
+    touch_volatile_mtime(&file, &metadata, &path).record(conn_details);
     let _settled = ibarrier.finished(path.clone()).await;
 
     // The pre-touch metadata serves as well as a fresh stat: the head's
