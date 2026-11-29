@@ -405,24 +405,21 @@ fn wrap_packages(
     input_cap: NonZero<u64>,
     buffer_size: usize,
 ) -> Box<dyn AsyncBufRead + Unpin + Send> {
-    match compression {
-        PackagesCompression::Raw => Box::new(tokio::io::BufReader::with_capacity(
-            buffer_size,
-            LimitedReader::decompressed(InputReader::from(input), limit),
-        )),
-        PackagesCompression::Gz | PackagesCompression::Xz => {
-            let decoder = if compression == PackagesCompression::Gz {
-                gz_decoder
-            } else {
-                xz_decoder
-            };
-            let input = LimitedReader::compressed(blocking_input(input), input_cap);
-            Box::new(tokio::io::BufReader::with_capacity(
+    let decoder = match compression {
+        PackagesCompression::Raw => {
+            return Box::new(tokio::io::BufReader::with_capacity(
                 buffer_size,
-                LimitedReader::decompressed(decoder(input), limit),
-            ))
+                LimitedReader::decompressed(InputReader::from(input), limit),
+            ));
         }
-    }
+        PackagesCompression::Gz => gz_decoder,
+        PackagesCompression::Xz => xz_decoder,
+    };
+    let input = LimitedReader::compressed(blocking_input(input), input_cap);
+    Box::new(tokio::io::BufReader::with_capacity(
+        buffer_size,
+        LimitedReader::decompressed(decoder(input), limit),
+    ))
 }
 
 /// `input` as the blocking reader a decode task reads (see
