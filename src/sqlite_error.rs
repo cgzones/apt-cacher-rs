@@ -8,7 +8,7 @@
 //! bundled SQLite bindings. The numeric values are public ABI and never
 //! renumbered; a bump of the bundled SQLite can only append entries. Replace
 //! the table with `SqliteError::code_name()` once
-//! https://github.com/transact-rs/sqlx/pull/4564 is released.
+//! <https://github.com/transact-rs/sqlx/pull/4564> is released.
 //!
 //! [`SqlxErrorReport`] exists because `sqlx::Error::Database` embeds its
 //! cause in its own `Display` *and* exposes it through `source()`, so
