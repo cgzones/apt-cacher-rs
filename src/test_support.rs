@@ -36,6 +36,7 @@ pub(crate) fn connection_details(debname: &str) -> ConnectionDetails {
         client: local_client(),
         request_received_at: PreciseInstant::now(),
         upstream_host: mirror.host().clone(),
+        remapped_from: None,
         mirror,
         debname: debname.to_owned(),
         resource_kind: ResourceKind::Pool,

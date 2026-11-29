@@ -1194,6 +1194,7 @@ mod tests {
             client: crate::test_support::local_client(),
             request_received_at: crate::precise_instant::PreciseInstant::now(),
             upstream_host: key.mirror.host().clone(),
+            remapped_from: None,
             mirror: key.mirror.clone(),
             debname: key.debname.clone(),
             resource_kind: ResourceKind::Pool,

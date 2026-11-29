@@ -1527,9 +1527,10 @@ async fn download_file(
         ""
     };
     info!(
-        "Finished download of {volatile}file {} from mirror {} for client {} in {} ({}){}",
+        "Finished download of {volatile}file {} from mirror {}{} for client {} in {} ({}){}",
         conn_details.debname,
         conn_details.mirror,
+        conn_details.alias_suffix(),
         conn_details.client,
         HumanFmt::Time(in_time),
         rate_log::upstream_segment(bytes, t_upstream_done.duration_since(request_sent)),

@@ -482,9 +482,10 @@ fn log_splice_completion(
         Ok(())
     });
     info!(
-        "{event} {volatile}file {} from mirror {} for client {} in {} via splice{conn_label} ({segments}){resume}{failure}",
+        "{event} {volatile}file {} from mirror {}{} for client {} in {} via splice{conn_label} ({segments}){resume}{failure}",
         conn_details.debname,
         conn_details.mirror,
+        conn_details.alias_suffix(),
         conn_details.client,
         HumanFmt::Time(in_time),
     );

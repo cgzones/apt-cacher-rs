@@ -606,6 +606,8 @@ const MIRROR_HEADER: &str = "<span title=\"The dot is the mirror's upstream heal
 
 /// The [`mirror_cells::SchemeChip`] parts of `mirror`: its own verdict and
 /// one per alias host configured for it, each looked up on the mirror's port.
+/// A `remaps` group adds none: its names are never dialled, so a verdict
+/// for one could never apply.
 fn scheme_verdicts<'a>(
     mirror: &MirrorStatEntry,
     config: &'a Config,
@@ -621,7 +623,7 @@ fn scheme_verdicts<'a>(
     let aliases = config
         .aliases
         .iter()
-        .filter(|alias| alias.main.as_str() == mirror.host.as_str())
+        .filter(|alias| !alias.remap && alias.main.as_str() == mirror.host.as_str())
         .flat_map(|alias| &alias.aliases)
         .map(|host| {
             let key = SchemeKeyRef {

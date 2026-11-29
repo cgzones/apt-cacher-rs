@@ -438,6 +438,9 @@ pub(crate) struct ConnectionDetails {
     /// `remaps` lists that name.  Equal to `mirror.host()` unless an alias
     /// of a plain `aliases` group matched.
     pub(crate) upstream_host: ClientHost,
+    /// The host the client named when `remaps` lists it: neither the cache
+    /// identity nor the dial carries it, so only the log lines keep it.
+    pub(crate) remapped_from: Option<ClientHost>,
     pub(crate) debname: String,
     pub(crate) resource_kind: ResourceKind,
     /// The `Origin` this request would register, for real-arch index
@@ -585,8 +588,9 @@ impl ConnectionDetails {
         }
     }
 
-    /// Log suffix naming the alias the client used (` via alias host X`),
-    /// empty when the request named the canonical host itself.
+    /// Log suffix naming the alias the client used (` via alias host X`,
+    /// or ` (remapped from X)` for a name `remaps` lists), empty when the
+    /// request named the canonical host itself.
     #[must_use]
     pub(crate) const fn alias_suffix(&self) -> AliasSuffix<'_> {
         AliasSuffix(self)
@@ -604,7 +608,9 @@ pub(crate) struct AliasSuffix<'a>(&'a ConnectionDetails);
 impl std::fmt::Display for AliasSuffix<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self(conn_details) = self;
-        if &conn_details.upstream_host == conn_details.mirror.host() {
+        if let Some(remapped_from) = &conn_details.remapped_from {
+            write!(f, " (remapped from {remapped_from})")
+        } else if &conn_details.upstream_host == conn_details.mirror.host() {
             Ok(())
         } else {
             write!(f, " via alias host {}", conn_details.upstream_host)
@@ -2080,6 +2086,13 @@ mod tests {
         assert_eq!(
             details.alias_suffix().to_string(),
             " via alias host alias.test"
+        );
+        // A remap dials the main host and names the client's host instead.
+        details.upstream_host = details.mirror.host().clone();
+        details.remapped_from = Some(ClientHost::new("remapped.test").unwrap());
+        assert_eq!(
+            details.alias_suffix().to_string(),
+            " (remapped from remapped.test)"
         );
     }
 }

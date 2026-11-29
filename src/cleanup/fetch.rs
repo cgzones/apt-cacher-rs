@@ -140,6 +140,7 @@ pub(super) async fn fetch_packages(
             request_received_at: PreciseInstant::now(),
             mirror: mirror.clone(),
             upstream_host: mirror.host().clone(),
+            remapped_from: None,
             debname: debname.cache_name(compression),
             resource_kind: debname.resource_kind(),
             origin_fields: None,

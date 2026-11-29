@@ -589,6 +589,16 @@ pub(crate) struct Alias {
     pub(crate) remap: bool,
 }
 
+impl Alias {
+    /// How a configuration error names the group: after the key it was
+    /// configured under, so a conflict between the two keys says which
+    /// group is a remap.
+    #[must_use]
+    const fn noun(&self) -> &'static str {
+        if self.remap { "Remap" } else { "Alias" }
+    }
+}
+
 /// Resolve a client-supplied host through `aliases` to the group listing
 /// it; `None` when `host` is no alias of any configured group.
 ///
@@ -1656,7 +1666,11 @@ impl Config {
             // would fold that row into itself and delete it, with its
             // origins, on every start.
             if lists(alias, &alias.main) {
-                invalid!("Alias {} lists itself as one of its aliases", alias.main);
+                invalid!(
+                    "{} {} lists itself as one of its aliases",
+                    alias.noun(),
+                    alias.main
+                );
             }
 
             if let Some(falias) = self.aliases[pos + 1..].iter().find(|ialias| {
@@ -1668,7 +1682,13 @@ impl Config {
                         .iter()
                         .any(|a| alias.aliases.binary_search(a).is_ok())
             }) {
-                invalid!("Alias {} conflicts with alias {}", alias.main, falias.main);
+                invalid!(
+                    "{} {} conflicts with {} {}",
+                    alias.noun(),
+                    alias.main,
+                    falias.noun().to_ascii_lowercase(),
+                    falias.main
+                );
             }
         }
 
@@ -3376,21 +3396,35 @@ mod test {
 
     #[test]
     fn remaps_share_the_alias_conflict_rules() {
-        for (case, input) in [
+        // The `remaps` groups follow the `aliases` ones, and each message
+        // names a group after the key it came from.
+        for (case, input, message) in [
             (
                 "a host aliased and remapped",
                 "aliases = [ ['deb.debian.org', ['x.debian.org']] ]\n\
                  remaps = [ ['other.debian.org', ['x.debian.org']] ]",
+                "Alias deb.debian.org conflicts with remap other.debian.org",
             ),
             (
                 "a remap of an alias' main",
                 "aliases = [ ['deb.debian.org', ['a.debian.org']] ]\n\
                  remaps = [ ['b.debian.org', ['deb.debian.org']] ]",
+                "Alias deb.debian.org conflicts with remap b.debian.org",
+            ),
+            (
+                "two remaps claiming one host",
+                "remaps = [ ['a.debian.org', ['x.debian.org']], ['b.debian.org', ['x.debian.org']] ]",
+                "Remap a.debian.org conflicts with remap b.debian.org",
+            ),
+            (
+                "a remap listing itself",
+                "remaps = [ ['a.debian.org', ['a.debian.org']] ]",
+                "Remap a.debian.org lists itself as one of its aliases",
             ),
         ] {
             let mut cfg = Config::from_toml(input).expect("config parses");
             let err = cfg.validate().expect_err(case).to_string();
-            assert!(err.contains("conflicts with alias"), "{case}: {err}");
+            assert!(err.contains(message), "{case}: {err}");
         }
     }
 

@@ -680,11 +680,16 @@ fn decide_request(
                         layout.mirror_kind(),
                     );
 
+                    let (upstream_host, remapped_from) = match remapped_host {
+                        Some(main) => (main, Some(requested_host)),
+                        None => (requested_host, None),
+                    };
                     return DispatchOutcome::Cache(ConnectionDetails {
                         client: *client,
                         request_received_at,
                         mirror,
-                        upstream_host: remapped_host.unwrap_or(requested_host),
+                        upstream_host,
+                        remapped_from,
                         debname: class.debname,
                         resource_kind: class.resource_kind,
                         origin_fields: class.origin_fields.map(Box::new),
@@ -1281,6 +1286,7 @@ mod tests {
         assert_eq!(conn_details.site().host, main.as_cache_host());
         // ... while the dial still goes to the mirror the client named.
         assert_eq!(conn_details.upstream_host, alias);
+        assert_eq!(conn_details.remapped_from, None);
         assert_eq!(conn_details.upstream_authority(), "ftp.ca.debian.org");
     }
 
@@ -1364,6 +1370,7 @@ mod tests {
             expect_cache(decide("/debian/pool/main/f/firefox/firefox_1.0_amd64.deb"));
         assert_eq!(conn_details.mirror.host(), &main);
         assert_eq!(conn_details.upstream_host, main);
+        assert_eq!(conn_details.remapped_from.as_ref(), Some(&alias));
         assert_eq!(conn_details.upstream_authority(), "deb.debian.org");
 
         let passthrough = match decide("/debian/dists/sid/main/binary-amd64/Packages?x=1") {
