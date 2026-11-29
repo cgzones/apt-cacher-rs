@@ -731,6 +731,16 @@ pub(crate) const fn origin_index_name_len(
     distribution.len() + component.len() + architecture.len() + SEPARATORS + LONGEST_FILENAME.len()
 }
 
+/// The cache debname of a suite's `Release`, `InRelease` or `Release.gpg`.
+/// [`classify_request`] mints it for a request and the startup digest
+/// registration (`integrity::ingest_cached_suite`) to find the cached file:
+/// if the two disagreed, the pass would find no `Release` and register
+/// nothing.
+#[must_use]
+pub(crate) fn dists_release_debname(distribution: &str, filename: &str) -> String {
+    format!("{distribution}_{filename}")
+}
+
 const PDIFF_SEPARATOR: &str = ".diff_";
 
 /// Whether the cache name `debname` is that of a cached pdiff patch
@@ -890,7 +900,7 @@ pub(crate) fn classify_request<'a>(
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname: format!("{distribution}_{filename}"),
+                debname: dists_release_debname(&distribution, &filename),
                 resource_kind: ResourceKind::Release,
                 origin_fields: None,
                 origin_too_long: false,

@@ -54,6 +54,7 @@ use crate::xattr_helpers;
 use crate::{
     cache_layout::{
         ByHashContent, CacheEntryKey, CacheLayout, ConnectionDetails, ResourceKind, dists_debname,
+        dists_release_debname,
     },
     cache_paths::{CachePath, CachePaths},
     cleanup::{Verdict, verify_cache_file},
@@ -1915,7 +1916,7 @@ async fn restore_suite(
         let path = cache.entry_file(
             CacheLayout::Dists,
             mirror.site(),
-            Path::new(&format!("{distribution}_{leaf}")),
+            Path::new(&dists_release_debname(distribution, leaf)),
         );
         // Most suites cache only one of the two; a missing one is no failure,
         // an unreadable one is unusable.
