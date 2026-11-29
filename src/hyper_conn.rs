@@ -879,6 +879,9 @@ fn passthrough_response(
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_bytes())),
     );
+    // Collect-then-remove, since http has no `HeaderMap::retain` yet. Replace
+    // with `parts.headers.retain(|name, _| relayed.keeps(name.as_str()))` once
+    // https://github.com/hyperium/http/pull/892 is released.
     let dropped: Vec<HeaderName> = parts
         .headers
         .keys()
