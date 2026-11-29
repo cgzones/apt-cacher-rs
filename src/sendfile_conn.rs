@@ -38,6 +38,7 @@ use tracing::{debug, error, info, trace};
 use crate::active_downloads::at_capacity_refusal;
 #[cfg(feature = "hyper")]
 use crate::hyper_conn::{HandoffPlan, handle_hyper_connection, serve_handoff_request};
+use crate::limits::MAX_REQUEST_HEAD_SIZE;
 #[cfg(feature = "splice")]
 use crate::request_dispatch::PassthroughRequest;
 #[cfg(feature = "splice")]
@@ -100,13 +101,10 @@ use crate::{
     write_stall::WriteStallTimeout,
 };
 
-/// Matches hyper's default.
-const MAX_HEADER_SIZE: usize = 8192;
-
-/// A request head that outgrew [`MAX_HEADER_SIZE`], answered 431 (RFC 6585
-/// §5) rather than the generic 400 of an unreadable head.
+/// A request head that outgrew [`MAX_REQUEST_HEAD_SIZE`], answered 431
+/// (RFC 6585 §5) rather than the generic 400 of an unreadable head.
 #[derive(Debug, thiserror::Error)]
-#[error("request headers larger than {MAX_HEADER_SIZE} bytes")]
+#[error("request headers larger than {MAX_REQUEST_HEAD_SIZE} bytes")]
 struct HeadersTooLarge;
 
 /// Upper bound for `async_sendfile`'s inline single-syscall fast path.
@@ -533,7 +531,7 @@ async fn read_request_headers(
 /// `scanned` is the length of `buf` that call found no terminator in.
 /// Rescanning from the start on every read would make a client that
 /// dribbles its head one byte per segment cost time quadratic in the head
-/// size. The empty lines do not count against [`MAX_HEADER_SIZE`].
+/// size. The empty lines do not count against [`MAX_REQUEST_HEAD_SIZE`].
 fn resume_header_end(buf: &mut BytesMut, scanned: &mut usize) -> HeadEnd {
     let skipped = leading_empty_lines(buf);
     buf.advance(skipped);
@@ -541,7 +539,7 @@ fn resume_header_end(buf: &mut BytesMut, scanned: &mut usize) -> HeadEnd {
     // last two bytes scanned may have been cut short then.
     let from = scanned.saturating_sub(skipped).saturating_sub(2);
     *scanned = buf.len();
-    capped_header_end(buf, from, MAX_HEADER_SIZE)
+    capped_header_end(buf, from, MAX_REQUEST_HEAD_SIZE)
 }
 
 /// A peer that hung up or timed out logs at INFO, every other I/O error at

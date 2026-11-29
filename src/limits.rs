@@ -17,9 +17,18 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, ReadBuf};
 use crate::nonzero;
 use crate::xz_stream::xz_decoder;
 
+/// Largest request head (bytes, request line included) a client may send;
+/// a longer one is answered 431 (RFC 6585 section 5). The sendfile backend
+/// enforces it while it reads a head, hyper's server through its
+/// `max_header_size`, so the byte limit is the same whichever backend reads
+/// it, except for empty lines before the request line, which sendfile skips
+/// and hyper counts. Other head errors still differ: past 100 fields hyper
+/// answers 431 where sendfile answers 400.
+pub(crate) const MAX_REQUEST_HEAD_SIZE: usize = 8 * 1024;
+
 /// Maximum size (bytes) of an upstream HTTP response header block, and of a
-/// chunked body's trailer section. Twice the sendfile backend's request-head
-/// cap: a response head also carries what the mirror's CDN adds.
+/// chunked body's trailer section. Twice [`MAX_REQUEST_HEAD_SIZE`]: a
+/// response head also carries what the mirror's CDN adds.
 #[cfg_attr(
     not(feature = "splice"),
     expect(

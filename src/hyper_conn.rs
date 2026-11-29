@@ -31,6 +31,7 @@ use hyper_util::{client::legacy::connect::HttpConnector, rt::tokio::TokioIo};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tracing::{debug, error, info, trace, warn};
 
+use crate::limits::MAX_REQUEST_HEAD_SIZE;
 use crate::write_stall::WriteStallTimeout;
 
 use crate::{
@@ -2875,19 +2876,19 @@ fn accounted_body_failure<'a>(
     error_chain(err).find_map(|e| e.downcast_ref::<DeliveryFailure>())
 }
 
-/// The request-head allowance in [`client_max_buf_size`]: the sendfile
-/// backend refuses a head past 8 KiB, and twice that leaves room for a
+/// The request-head allowance in [`client_max_buf_size`]: twice the largest
+/// head either backend accepts ([`MAX_REQUEST_HEAD_SIZE`]) leaves room for a
 /// pipelined request behind a maximal head in a sendfile handoff.
-const CLIENT_HEAD_ALLOWANCE: usize = 16 * 1024;
+const CLIENT_HEAD_ALLOWANCE: usize = 2 * MAX_REQUEST_HEAD_SIZE;
 
 /// `max_buf_size` of the client-facing server connection, i.e. hyper
 /// serving an apt client. Not the upstream hyper client's read buffer,
 /// which `main.rs` caps separately (`limits::MAX_UPSTREAM_READ_BUFFER`).
 ///
 /// It bounds two buffers, because hyper has one setting for both:
-/// - the read buffer, and so the request head hyper accepts (a longer one is
-///   answered 431). hyper's default is ~400 KiB, held per connection for up
-///   to `client_idle_timeout`.
+/// - the read buffer. hyper's default is ~400 KiB, held per connection for
+///   up to `client_idle_timeout`. The request head itself is capped tighter,
+///   at [`MAX_REQUEST_HEAD_SIZE`] (`max_header_size`).
 /// - the write queue (`WriteBuf::can_buffer`): once the queued bytes reach
 ///   the limit, hyper flushes before it polls the body for the next frame.
 ///   Below one body frame (`buffer_size`) that serialises every file read
@@ -2897,7 +2898,7 @@ const CLIENT_HEAD_ALLOWANCE: usize = 16 * 1024;
 ///
 /// Hence `buffer_size` plus [`CLIENT_HEAD_ALLOWANCE`]: one queued frame
 /// (plus its response head) stays under the limit, so the next file read
-/// overlaps the write, while the head bound (48 KiB at the default 32 KiB
+/// overlaps the write, while the read buffer (48 KiB at the default 32 KiB
 /// `buffer_size`) stays far below hyper's default.
 #[must_use]
 pub(crate) fn client_max_buf_size(buffer_size: usize) -> usize {
@@ -2909,6 +2910,7 @@ fn client_http1_builder() -> http1::Builder {
     builder
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(global_config().client_idle_timeout)
+        .max_header_size(MAX_REQUEST_HEAD_SIZE)
         .max_buf_size(client_max_buf_size(global_config().buffer_size));
     builder
 }
@@ -3129,6 +3131,17 @@ fn log_client_connection_error(client: ClientInfo, err: &hyper::Error) {
         client_trouble::record(&client, Trouble::Slow);
         info!(
             "Connection to client {client} timed out; closing the connection:  {}",
+            ErrorReport(err)
+        );
+    } else if err.is_parse_too_large() {
+        // hyper answered 431 itself: a head past `max_header_size` (or the
+        // read buffer). A client refusal, gated and counted like the
+        // sendfile backend's, not a daemon error; the request never reached
+        // the service, which counts every other one.
+        metrics::REQUESTS_TOTAL.increment();
+        metrics::record_client_status(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+        warn_once_or_info!(
+            "Failed to read a request from client {client}; returning 431 and closing the connection:  {}",
             ErrorReport(err)
         );
     } else if err.is_timeout() {
