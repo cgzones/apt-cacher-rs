@@ -306,7 +306,7 @@ impl ResponseHead<'_> {
     #[must_use]
     pub(crate) fn into_hyper<B>(self, body: B) -> http::Response<B> {
         use http::{
-            HeaderValue,
+            HeaderMap, HeaderValue,
             header::{
                 ACCEPT_RANGES, AGE, ALLOW, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
                 DATE, ETAG, LAST_MODIFIED, RETRY_AFTER, SERVER, VIA,
@@ -334,54 +334,80 @@ impl ResponseHead<'_> {
             retry_after,
         } = self;
 
-        let mut builder = http::Response::builder().status(status);
+        // Sized up front: an unsized map holds 6 entries, so a typical
+        // cache hit's 8-10 headers would make it grow (two allocations and a
+        // rehash). The extra slot is `into_hyper_closing`'s `Connection:`.
+        let header_count = 2 // Via, Date
+            + usize::from(emits_server)
+            + usize::from(emits_connection)
+            + usize::from(content_type.is_some())
+            + usize::from(content_length.is_some())
+            + usize::from(content_range.is_some())
+            + usize::from(last_modified.is_some())
+            + usize::from(etag.is_some())
+            + usize::from(accept_ranges)
+            + usize::from(age.is_some())
+            + usize::from(retry_after.is_some())
+            + usize::from(emits_allow);
+        let mut headers = HeaderMap::with_capacity(header_count + 1);
         if emits_server {
-            builder = builder.header(SERVER, HeaderValue::from_static(APP_NAME));
+            headers.insert(SERVER, HeaderValue::from_static(APP_NAME));
         }
-        builder = builder
-            .header(VIA, HeaderValue::from_static(APP_VIA))
-            .header(DATE, &*format_http_date());
+        headers.insert(VIA, HeaderValue::from_static(APP_VIA));
+        headers.insert(
+            DATE,
+            HeaderValue::try_from(&*format_http_date()).expect("HTTP date is valid"),
+        );
         if emits_connection {
-            builder = builder.header(CONNECTION, HeaderValue::from_static("keep-alive"));
+            headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
         }
         if let Some(content_type) = content_type {
-            builder = builder.header(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
         }
         if let Some(content_length) = content_length {
-            builder = builder.header(CONTENT_LENGTH, HeaderValue::from(content_length));
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(content_length));
         }
         if let Some(content_range) = content_range {
-            builder = builder.header(
+            headers.insert(
                 CONTENT_RANGE,
                 HeaderValue::try_from(content_range.to_string()).expect("content range is valid"),
             );
         }
         if let Some(last_modified) = last_modified {
-            builder = builder.header(
+            headers.insert(
                 LAST_MODIFIED,
                 HeaderValue::try_from(last_modified.as_ref()).expect("HTTP date is valid"),
             );
         }
         if let Some(etag) = etag {
-            builder = builder.header(
+            headers.insert(
                 ETAG,
                 HeaderValue::try_from(&**etag).expect("ETag is validated before passing"),
             );
         }
         if accept_ranges {
-            builder = builder.header(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         }
         if let Some(age) = age {
-            builder = builder.header(AGE, HeaderValue::from(age));
+            headers.insert(AGE, HeaderValue::from(age));
         }
         if let Some(retry_after) = retry_after {
-            builder = builder.header(RETRY_AFTER, HeaderValue::from(retry_after));
+            headers.insert(RETRY_AFTER, HeaderValue::from(retry_after));
         }
         if emits_allow {
-            builder = builder.header(ALLOW, HeaderValue::from_static("GET"));
+            headers.insert(ALLOW, HeaderValue::from_static("GET"));
         }
 
-        builder.body(body).expect("HTTP response is valid")
+        debug_assert_eq!(
+            headers.len(),
+            header_count,
+            "header_count must cover every header inserted above"
+        );
+
+        let mut response = http::Response::new(body);
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        response
     }
 }
 
