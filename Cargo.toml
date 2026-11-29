@@ -101,8 +101,7 @@ tower-service = { version = "0.3.3", optional = true }
 # enabling tracing's defaults: https://github.com/transact-rs/sqlx/pull/4562
 tracing = "0.1"
 tracing-appender = "0.2"
-tracing-log = "0.2"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "ansi"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "ansi", "tracing-log"] }
 webpki-roots = { version = "1.0.7", optional = true }
 xattr = "1.6.1"
 

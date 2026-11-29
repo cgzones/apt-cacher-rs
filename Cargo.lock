@@ -71,7 +71,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-appender",
- "tracing-log",
  "tracing-subscriber",
  "webpki-roots",
  "xattr",
@@ -2108,6 +2107,7 @@ dependencies = [
  "sharded-slab",
  "thread_local",
  "tracing-core",
+ "tracing-log",
 ]
 
 [[package]]

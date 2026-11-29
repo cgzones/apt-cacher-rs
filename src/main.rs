@@ -467,8 +467,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         return Ok(std::process::ExitCode::FAILURE);
     }
 
-    tracing_log::LogTracer::init()?;
-
     let config::LoadedConfig {
         config,
         defaults_used,
@@ -497,8 +495,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     if let Some(path) = &exported_sqlite_tmpdir {
         // SAFETY: edition 2024 makes `set_var` unsafe because a concurrent
         // `getenv` on another thread races it. The process is still
-        // single-threaded here: config load, `LogTracer::init` and clap
-        // spawn nothing, and the log appender's worker starts below.
+        // single-threaded here: config load and clap spawn nothing, and
+        // the log appender's worker starts below.
         unsafe { std::env::set_var("SQLITE_TMPDIR", path.as_os_str()) };
     }
 
@@ -534,6 +532,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     let output_thread_names = output_log_level >= tracing::level_filters::LevelFilter::DEBUG;
     let stderr_is_tty = std::io::stderr().is_terminal();
 
+    // `.init()` also installs the `log` bridge for the crates logging through
+    // `log` (rustls, hyper-rustls), capped at the most verbose level any layer
+    // admits. tracing-subscriber's `tracing-log` feature makes every layer
+    // drop the bridge's `log.*` fields from such a record, and the dashboard
+    // layer, the only one printing targets, show the original target.
+    //
     // The `non_blocking` `WorkerGuard` flushes the file appender on drop, so
     // it must outlive every log call: keep it bound here in `main()`, never
     // in a shorter scope.
