@@ -975,7 +975,9 @@ impl Database {
     /// autocommit a failed commit (full disk, WAL I/O error) would still hand
     /// back the id. The caller caches that id for good, and once the
     /// rolled-back `AUTOINCREMENT` value is reused another mirror's rows
-    /// would land under it. `commit` surfaces the failure instead.
+    /// would land under it. `commit` surfaces the failure instead. Drop the
+    /// transaction once https://github.com/transact-rs/sqlx/pull/4563 is
+    /// released.
     pub(crate) async fn upsert_mirror_id(&self, mirror: &Mirror) -> Result<(i64, bool), Error> {
         let host = mirror.host();
         let port = mirror.port().map_or(0, NonZero::get);

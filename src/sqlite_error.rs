@@ -6,7 +6,9 @@
 //! carries (`disk I/O error` for `SQLITE_IOERR_GETTEMPPATH`). The name is
 //! what an operator needs, so [`CODE_NAMES`] names the result codes from the
 //! bundled SQLite bindings. The numeric values are public ABI and never
-//! renumbered; a bump of the bundled SQLite can only append entries.
+//! renumbered; a bump of the bundled SQLite can only append entries. Replace
+//! the table with `SqliteError::code_name()` once
+//! https://github.com/transact-rs/sqlx/pull/4564 is released.
 //!
 //! [`SqlxErrorReport`] exists because `sqlx::Error::Database` embeds its
 //! cause in its own `Display` *and* exposes it through `source()`, so
