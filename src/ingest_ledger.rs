@@ -32,6 +32,17 @@ pub(crate) enum Outcome {
     Retry,
 }
 
+/// Why [`IngestLedger::claim`] refused a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unclaimed {
+    /// Ingested under the current epoch.
+    Ingested,
+    /// Failed for good; not run again until a commit replaces the file.
+    Failed,
+    /// Another task's ingest owns the path.
+    Running,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
     Ingested { epoch: u64 },
@@ -54,14 +65,15 @@ impl IngestLedger {
     }
 
     /// Claim `path` for an ingest run, `epoch` being its registry scope's
-    /// current eviction epoch. `None` when there is nothing to do: the file
-    /// is ingested under this epoch, failed, or already being ingested.
+    /// current eviction epoch. Refused, saying why, when there is nothing to
+    /// do: the file is ingested under this epoch, failed, or already being
+    /// ingested.
     ///
     /// At the cap, every entry but the running ones is dropped first: a
     /// running entry's task still owns its path, and dropping it would let
     /// a second task ingest the same path and lose a pending rerun. A
     /// dropped `Failed` mark only costs one more (failing) decode.
-    pub(crate) fn claim(&self, path: &Path, epoch: u64) -> Option<Claim<'_>> {
+    pub(crate) fn claim(&self, path: &Path, epoch: u64) -> Result<Claim<'_>, Unclaimed> {
         let running = State::Running {
             rerun: false,
             epoch_at_start: epoch,
@@ -70,7 +82,9 @@ impl IngestLedger {
         if let Some(state) = paths.get_mut(path) {
             match *state {
                 State::Ingested { epoch: marked } if marked != epoch => {}
-                State::Ingested { .. } | State::Failed | State::Running { .. } => return None,
+                State::Ingested { epoch: _ } => return Err(Unclaimed::Ingested),
+                State::Failed => return Err(Unclaimed::Failed),
+                State::Running { .. } => return Err(Unclaimed::Running),
             }
             *state = running;
         } else {
@@ -80,7 +94,7 @@ impl IngestLedger {
             paths.insert(path.to_path_buf(), running);
         }
         drop(paths);
-        Some(Claim {
+        Ok(Claim {
             ledger: self,
             path: path.to_path_buf(),
             open: true,
@@ -196,7 +210,7 @@ mod tests {
         let mut claim = ledger.claim(&p("a"), 0).expect("first claim");
         assert!(!claim.finish(Outcome::Ingested, 0));
         drop(claim);
-        assert!(ledger.claim(&p("a"), 0).is_none());
+        assert_eq!(ledger.claim(&p("a"), 0).err(), Some(Unclaimed::Ingested));
         assert_eq!(ledger.state(&p("a")), Some(State::Ingested { epoch: 0 }));
     }
 
@@ -206,7 +220,7 @@ mod tests {
         let mut claim = ledger.claim(&p("a"), 0).expect("first claim");
         assert!(!claim.finish(Outcome::Ingested, 0));
         drop(claim);
-        assert!(ledger.claim(&p("a"), 1).is_some(), "epoch 1 > mark 0");
+        assert!(ledger.claim(&p("a"), 1).is_ok(), "epoch 1 > mark 0");
     }
 
     #[test]
@@ -222,7 +236,7 @@ mod tests {
     fn a_running_path_is_not_claimed_twice() {
         let ledger = IngestLedger::new(16);
         let _claim = ledger.claim(&p("a"), 0).expect("claim");
-        assert!(ledger.claim(&p("a"), 0).is_none());
+        assert_eq!(ledger.claim(&p("a"), 0).err(), Some(Unclaimed::Running));
     }
 
     #[test]
@@ -231,9 +245,13 @@ mod tests {
         let mut claim = ledger.claim(&p("a"), 0).expect("claim");
         assert!(!claim.finish(Outcome::Failed, 0));
         drop(claim);
-        assert!(ledger.claim(&p("a"), 7).is_none(), "no epoch revives it");
+        assert_eq!(
+            ledger.claim(&p("a"), 7).err(),
+            Some(Unclaimed::Failed),
+            "no epoch revives it"
+        );
         ledger.invalidate(&p("a"));
-        assert!(ledger.claim(&p("a"), 7).is_some(), "a commit does");
+        assert!(ledger.claim(&p("a"), 7).is_ok(), "a commit does");
     }
 
     #[test]
@@ -242,7 +260,7 @@ mod tests {
         let mut claim = ledger.claim(&p("a"), 0).expect("claim");
         assert!(!claim.finish(Outcome::Retry, 0));
         drop(claim);
-        assert!(ledger.claim(&p("a"), 0).is_some());
+        assert!(ledger.claim(&p("a"), 0).is_ok());
     }
 
     #[test]
@@ -258,7 +276,7 @@ mod tests {
                 epoch_at_start: 0
             })
         );
-        assert!(ledger.claim(&p("a"), 0).is_none(), "still owned");
+        assert!(ledger.claim(&p("a"), 0).is_err(), "still owned");
         assert!(!claim.finish(Outcome::Ingested, 0));
         assert_eq!(ledger.state(&p("a")), Some(State::Ingested { epoch: 0 }));
     }
@@ -280,7 +298,7 @@ mod tests {
         let ledger = IngestLedger::new(16);
         drop(ledger.claim(&p("a"), 0).expect("claim"));
         assert_eq!(ledger.state(&p("a")), None);
-        assert!(ledger.claim(&p("a"), 0).is_some());
+        assert!(ledger.claim(&p("a"), 0).is_ok());
     }
 
     #[test]

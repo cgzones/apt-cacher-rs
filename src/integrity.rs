@@ -47,7 +47,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::error::ErrorReport;
 use crate::fs_open::{count_cache_failure, hint_sequential_read, nofollow_nonblock_options};
-use crate::ingest_ledger::{Claim, IngestLedger, Outcome};
+use crate::ingest_ledger::{Claim, IngestLedger, Outcome, Unclaimed};
 use crate::limits::{self, PackagesCompression};
 use crate::mem_usage::{ARC_HEADER, Footprint, buffer_bytes};
 use crate::{
@@ -1399,7 +1399,7 @@ fn admit<'l, 's>(
     path: &Path,
     epoch: u64,
 ) -> Admission<'l, 's> {
-    let Some(claim) = ledger.claim(path, epoch) else {
+    let Ok(claim) = ledger.claim(path, epoch) else {
         return Admission::Nothing;
     };
     match slots.try_acquire() {
@@ -1525,21 +1525,21 @@ async fn run_ingest_job(
 }
 
 /// One claimed path's ingest, run again while commits keep replacing the
-/// file under it.
+/// file under it; the outcome of its last run.
 async fn ingest_claimed(
     registry: &ChecksumRegistry,
     claim: &mut Claim<'_>,
     kind: &IngestKind,
     mirror: &Mirror,
     buffer_size: usize,
-) {
+) -> Outcome {
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     loop {
         let result = ingest_once(registry, kind, mirror, claim.path(), buffer_size).await;
         let outcome = ingest_outcome(&result);
         log_ingest_result(&result, outcome, authority, mirror_path, claim.path());
         if !claim.finish(outcome, registry.scope_epoch(authority, mirror_path)) {
-            return;
+            return outcome;
         }
     }
 }
@@ -1552,9 +1552,9 @@ async fn ingest_claimed(
 ///
 /// Per active origin's suite, its cached `InRelease`/`Release` is ingested
 /// as a touch would, then each `(component, architecture)`'s first cached
-/// `Packages` index whose content is one the cached `Release` lists (see
-/// [`ingest_cached_suite`]). A suite whose cached index is stale or absent
-/// registers nothing, as on a cold cache.
+/// `Packages` index whose content is one the cached `Release` lists and
+/// that ingests (see [`ingest_cached_suite`]). A suite whose cached index is
+/// stale or absent registers nothing, as on a cold cache.
 ///
 /// An origin's mirror qualifies while a request may still reach its cache:
 /// [`cache_permitted`], which also admits a main host only an alias of it
@@ -1637,6 +1637,9 @@ fn restorable_suites<'o>(
 /// later clamped `Date:` wins, with ties going to `InRelease` as apt
 /// prefers it. Only that source is ingested, including for the dashboard.
 /// The verified marker a commit stamps spares a file the re-read.
+///
+/// A matching file that does not ingest (a decode or size cap, an I/O
+/// error) gives way to the scope's next candidate.
 async fn ingest_cached_suite(
     registry: &ChecksumRegistry,
     cache: CachePaths<'_>,
@@ -1685,6 +1688,8 @@ async fn ingest_cached_suite(
         return 0;
     };
     let kind = IngestKind::Release { release_dir };
+    // A `Release` that does not ingest still lists what the cached
+    // `Packages` files are matched against.
     ingest_awaited(registry, &kind, mirror, &release, buffer_size).await;
 
     let mut ingested = 0;
@@ -1715,9 +1720,10 @@ async fn ingest_cached_suite(
                     Verdict::Match
                 ) {
                     let kind = IngestKind::Packages { compression };
-                    ingest_awaited(registry, &kind, mirror, &path, buffer_size).await;
-                    ingested += 1;
-                    continue 'scope;
+                    if ingest_awaited(registry, &kind, mirror, &path, buffer_size).await {
+                        ingested += 1;
+                        continue 'scope;
+                    }
                 }
             }
         }
@@ -1727,24 +1733,34 @@ async fn ingest_cached_suite(
 
 /// [`schedule_ingest`] for a caller that can wait: the slot is awaited
 /// rather than refused, so the startup pass leaves the queue to client
-/// touches.
+/// touches. Whether the file's digests are in the registry: ingested now or
+/// already. `false` for a file that failed (now or before) or hit an I/O
+/// error, for one another task is ingesting, whose outcome is unknown yet,
+/// and for one whose run an eviction from its scope overlapped, which may
+/// have dropped what it registered (the ledger leaves it unmarked too): the
+/// caller tries its next candidate, at worst decoding the same digests once
+/// more per candidate.
 async fn ingest_awaited(
     registry: &ChecksumRegistry,
     kind: &IngestKind,
     mirror: &Mirror,
     path: &Path,
     buffer_size: usize,
-) {
+) -> bool {
     let epoch = registry.scope_epoch(mirror.format_authority(), mirror.path());
-    let Some(mut claim) = INGEST_LEDGER.claim(path, epoch) else {
-        return;
+    let mut claim = match INGEST_LEDGER.claim(path, epoch) {
+        Ok(claim) => claim,
+        Err(Unclaimed::Ingested) => return true,
+        Err(Unclaimed::Failed | Unclaimed::Running) => return false,
     };
     let _slot = kind
         .slots()
         .acquire()
         .await
         .expect("the ingest slots are never closed");
-    ingest_claimed(registry, &mut claim, kind, mirror, buffer_size).await;
+    let outcome = ingest_claimed(registry, &mut claim, kind, mirror, buffer_size).await;
+    outcome == Outcome::Ingested
+        && registry.scope_epoch(mirror.format_authority(), mirror.path()) == epoch
 }
 
 async fn ingest_once(
@@ -3259,6 +3275,123 @@ mod tests {
         }
     }
 
+    /// A cached suite whose `InRelease` lists `listed` (leaf, body) under
+    /// `main/binary-amd64/`, each cached by name, with an optional `Date:`.
+    fn cache_suite(
+        cache: CachePaths<'_>,
+        mirror: &Mirror,
+        date: Option<&str>,
+        listed: &[(&str, &[u8])],
+    ) {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+
+        let write = |leaf: &str, body: &[u8]| {
+            let path = cache.entry_file(CacheLayout::Dists, mirror.site(), Path::new(leaf));
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, body).expect("write");
+        };
+        let date_line = date.map_or(String::new(), |date| format!("Date: {date}\n"));
+        let mut release = format!("Origin: Test\n{date_line}SHA256:\n");
+        for &(leaf, body) in listed {
+            writeln!(
+                release,
+                " {} {} main/binary-amd64/{leaf}",
+                index_parser::hex_encode(&sha2::Sha256::digest(body)),
+                body.len(),
+            )
+            .expect("writing to a String");
+            write(&format!("sid_main_binary-amd64_{leaf}"), body);
+        }
+        write("sid_InRelease", release.as_bytes());
+    }
+
+    fn hello_packages(sha: [u8; 32]) -> String {
+        format!(
+            "Package: hello\nFilename: pool/main/h/hello/hello_1.0_amd64.deb\nSHA256: {}\n",
+            index_parser::hex_encode(&sha),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_restart_falls_through_a_matching_index_that_does_not_decode() {
+        let deb_sha = [0x5a; 32];
+        let packages = hello_packages(deb_sha);
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror("restart-undecodable.test", "debian");
+        // Listed first, matches its digest, and is no gzip stream.
+        cache_suite(
+            cache,
+            &mirror,
+            None,
+            &[
+                ("Packages.gz", b"not a gzip stream"),
+                ("Packages", packages.as_bytes()),
+            ],
+        );
+
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let ingested = ingest_cached_suite(
+            &reg,
+            cache,
+            &mirror,
+            "sid",
+            &[("main", "binary-amd64")],
+            64 * 1024,
+        )
+        .await;
+        assert_eq!(ingested, 1);
+        assert_eq!(
+            reg.lookup("restart-undecodable.test", "debian", "hello_1.0_amd64.deb"),
+            Some(deb_sha)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_count_an_index_another_task_is_ingesting() {
+        let deb_sha = [0x5a; 32];
+        let packages = hello_packages(deb_sha);
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror("restart-running.test", "debian");
+        cache_suite(
+            cache,
+            &mirror,
+            None,
+            &[
+                ("Packages.gz", b"not a gzip stream"),
+                ("Packages", packages.as_bytes()),
+            ],
+        );
+        // A client's touch owns the undecodable file, its ingest still
+        // queued: whether it will register anything is unknown yet.
+        let gz = cache.entry_file(
+            CacheLayout::Dists,
+            mirror.site(),
+            Path::new("sid_main_binary-amd64_Packages.gz"),
+        );
+        let touch = INGEST_LEDGER.claim(&gz, 0).expect("the touch's claim");
+
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let ingested = ingest_cached_suite(
+            &reg,
+            cache,
+            &mirror,
+            "sid",
+            &[("main", "binary-amd64")],
+            64 * 1024,
+        )
+        .await;
+        drop(touch);
+        assert_eq!(ingested, 1);
+        assert_eq!(
+            reg.lookup("restart-running.test", "debian", "hello_1.0_amd64.deb"),
+            Some(deb_sha),
+            "the usable sibling is ingested"
+        );
+    }
+
     #[tokio::test]
     async fn a_restart_restores_a_cache_only_a_permitted_alias_reaches() {
         use crate::config::{Alias, ClientHost, ConfigDomainName};
@@ -3296,6 +3429,54 @@ mod tests {
         assert_eq!(
             suites.get(&(mirror, "sid")).map(Vec::as_slice),
             Some(&[("main", "binary-amd64")][..])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_tries_a_sibling_when_eviction_drops_the_restored_digests() {
+        let host = "restart-evicted.test";
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror(host, "debian");
+        let packages = format!(
+            "{}\n{}",
+            hello_packages([0x5a; 32]),
+            hello_packages([0x6b; 32]).replace("hello", "world"),
+        );
+        let gz = gzip(packages.as_bytes());
+        cache_suite(
+            cache,
+            &mirror,
+            None,
+            &[("Packages", packages.as_bytes()), ("Packages.gz", &gz)],
+        );
+        // Six other mirrors' digests: the Release's two `Packages` keys fit
+        // the cap of 8, its first `Packages` file's two do not, and the
+        // eviction takes three of the largest scope's oldest entries -- its
+        // `Release` keys and `hello` -- leaving `world` and the dates.
+        let reg = ChecksumRegistry::new(NonZero::new(8).expect("non-zero"));
+        for n in 0..6 {
+            reg.insert(
+                &format!("o{n}.test"),
+                "debian",
+                "other_1.0_amd64.deb",
+                [3; 32],
+            );
+        }
+        let ingested = ingest_cached_suite(
+            &reg,
+            cache,
+            &mirror,
+            "sid",
+            &[("main", "binary-amd64")],
+            64 * 1024,
+        )
+        .await;
+        assert_eq!(ingested, 1);
+        assert_eq!(
+            reg.lookup(host, "debian", "hello_1.0_amd64.deb"),
+            Some([0x5a; 32]),
+            "the gzip sibling re-registers what the eviction dropped"
         );
     }
 
