@@ -7,9 +7,8 @@ use std::{
 };
 
 use sqlx::{
-    ConnectOptions as _, Error, Executor as _, Pool, Sqlite, SqliteConnection, SqlitePool, query,
-    query_as,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous},
+    ConnectOptions as _, Error, Executor as _, Pool, Sqlite, SqliteConnection, query, query_as,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use tracing::{debug, info, trace, warn};
 
@@ -438,7 +437,14 @@ impl Database {
             // `log` use — don't drop the `log` dep to "modernize" onto tracing.
             .log_statements(log::LevelFilter::Trace)
             .log_slow_statements(log::LevelFilter::Warn, slow_timeout);
-        let conn = SqlitePool::connect_with(opts).await?;
+        // No ping before each acquire: for SQLite it is a round trip to the
+        // connection's worker thread, which answers it unconditionally, so it
+        // catches nothing short of a dead worker -- whose next query fails
+        // just the same.
+        let conn = SqlitePoolOptions::new()
+            .test_before_acquire(false)
+            .connect_with(opts)
+            .await?;
 
         if let Some(size) = database_file_size(path).await {
             info!("Database {path} opened (size: {})", HumanFmt::Size(size));
@@ -1697,7 +1703,7 @@ mod retention_tests {
 
         // SQLite's statement cache belongs to the connection.
         let db = Database {
-            conn: sqlx::sqlite::SqlitePoolOptions::new()
+            conn: SqlitePoolOptions::new()
                 .max_connections(1)
                 .connect("sqlite::memory:")
                 .await
