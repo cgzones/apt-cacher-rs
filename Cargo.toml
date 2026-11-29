@@ -260,6 +260,11 @@ panic = 'abort'
 [profile.dev]
 debug = "line-tables-only"
 
+# Line tables for this crate only: nothing reads the dependencies' DWARF,
+# which is most of it
+[profile.dev.package."*"]
+debug = false
+
 # Speed up compile-time query checking
 [profile.dev.package.sqlx-macros]
 opt-level = 3
@@ -271,8 +276,6 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.aws-lc-sys]
 opt-level = 3
-# its C sources carry ~28 MiB of DWARF nothing ever reads
-debug = false
 
 [profile.profiling]
 inherits = "release"
