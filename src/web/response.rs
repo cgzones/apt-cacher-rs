@@ -12,7 +12,7 @@ use std::{
 use http::StatusCode;
 #[cfg(feature = "hyper")]
 use http::{
-    Response,
+    HeaderMap, HeaderName, HeaderValue, Response,
     header::{CONNECTION, CONTENT_TYPE, DATE, SERVER},
 };
 #[cfg(feature = "hyper")]
@@ -189,22 +189,36 @@ impl WebResponse {
 
     #[cfg(feature = "hyper")]
     pub(crate) fn into_hyper_response(self) -> Response<ProxyCacheBody> {
-        let mut builder = Response::builder()
-            .status(self.status)
-            .header(SERVER, APP_NAME)
-            .header(DATE, &*format_http_date())
-            .header(CONNECTION, "keep-alive")
-            .header(CONTENT_TYPE, self.content_type());
-        for &(name, value) in self.extra_headers() {
-            builder = builder.header(name, value);
+        let extra_headers = self.extra_headers();
+        // Sized up front, like `ResponseHead::into_hyper`: an HTML page's 12
+        // headers would outgrow an unsized map's 6 slots.
+        let mut headers = HeaderMap::with_capacity(4 + extra_headers.len());
+        headers.insert(SERVER, HeaderValue::from_static(APP_NAME));
+        headers.insert(
+            DATE,
+            HeaderValue::try_from(&*format_http_date()).expect("HTTP date is valid"),
+        );
+        headers.insert(CONNECTION, HeaderValue::from_static("keep-alive"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(self.content_type()));
+        for &(name, value) in extra_headers {
+            // The values borrow the static table instead of being copied.
+            // The names stay text for the sendfile backend's title-case
+            // wire form; a standard one parses to its interned constant,
+            // only the three custom ones (`X-Robots-Tag`, `Cross-Origin-*`)
+            // get an owned lowercase copy.
+            headers.insert(
+                HeaderName::from_bytes(name.as_bytes()).expect("header name is valid"),
+                HeaderValue::from_static(value),
+            );
         }
         let body = WebUiCountedBody {
             inner: Full::new(self.body),
             delivered: sticky::Bool::new(),
         };
-        builder
-            .body(ProxyCacheBody::new(body.map_err(|never| match never {})))
-            .expect("HTTP response is valid")
+        let mut response = Response::new(ProxyCacheBody::new(body.map_err(|never| match never {})));
+        *response.status_mut() = self.status;
+        *response.headers_mut() = headers;
+        response
     }
 }
 
