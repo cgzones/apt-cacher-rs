@@ -35,10 +35,9 @@ use crate::{
     upstream_retry::RetryStop,
 };
 
-/// Log level a terminal failure is reported at, per the table in
-/// `docs/logging.md`: a client timeout and a client rate breach are INFO
-/// alongside a peer disconnect, because both are expected client behaviour
-/// that is already counter-backed.
+/// Log level a terminal failure is reported at: a client timeout and a client
+/// rate breach are INFO alongside a peer disconnect, because both are expected
+/// client behaviour that is already counter-backed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Severity {
     Info,

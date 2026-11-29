@@ -549,8 +549,7 @@ fn resume_header_end(buf: &mut BytesMut, scanned: &mut usize) -> HeadEnd {
 }
 
 /// A peer that hung up or timed out logs at INFO, every other I/O error at
-/// WARN (`docs/logging.md`).  `what` names the response, e.g.
-/// `"304 response"`.
+/// WARN.  `what` names the response, e.g. `"304 response"`.
 fn log_client_write_failure(client: ClientInfo, what: &str, err: &std::io::Error) {
     info_or_warn!(
         is_expected_client_end(err),

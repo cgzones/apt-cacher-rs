@@ -57,7 +57,7 @@ pub(crate) fn is_peer_disconnect(err: &std::io::Error) -> bool {
 /// Whether a failed client write is an expected end of the exchange: the
 /// peer hung up ([`is_peer_disconnect`]) or stalled past its deadline
 /// (`TimedOut`, already counted by an `HTTP_TIMEOUT_*` counter). Logged at
-/// INFO; anything else is WARN (see `docs/logging.md`).
+/// INFO; anything else is WARN.
 #[cfg(feature = "sendfile")]
 #[must_use]
 pub(crate) fn is_expected_client_end(err: &std::io::Error) -> bool {

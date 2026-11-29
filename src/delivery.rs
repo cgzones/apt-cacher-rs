@@ -248,9 +248,9 @@ mod tests {
         }
     }
 
-    /// `docs/logging.md` fixes the completion-line wording: a late-joiner
-    /// serve says "joining client", never "client", and the mechanism token
-    /// is the `via <token>` an operator greps for.
+    /// The completion-line wording is fixed: a late-joiner serve says
+    /// "joining client", never "client", and the mechanism token is the
+    /// `via <token>` an operator greps for.
     #[test]
     fn completion_line_wording_stays_the_documented_one() {
         assert_eq!(Role::Cached.words(), ("cached", "client"));

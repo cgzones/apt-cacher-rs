@@ -64,7 +64,7 @@ pub(crate) static CANCELLED_DOWNLOAD: LazyLock<Arc<DownloadFailure>> =
     LazyLock::new(|| Arc::new(DownloadFailure::Cancelled));
 
 /// What the caller does after the runner reported the failure. It ends the
-/// abort log line as the consequence clause `docs/logging.md` requires.
+/// abort log line as its consequence clause.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Consequence {
     /// Nothing went out yet, so the failure still becomes a response.

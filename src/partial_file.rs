@@ -232,10 +232,9 @@ pub(crate) async fn prepare_partial_resume(
 }
 
 /// Which backend's voice [`prepare_partial_resume`]'s lines take. The hyper
-/// path logs unprefixed sentences, the splice path its registry prefix
-/// (`docs/logging.md`, "Subsystem prefixes"), and the two capitalize the
-/// first word differently, so the line start is rendered here rather than
-/// by concatenating a prefix.
+/// path logs unprefixed sentences, the splice path its subsystem prefix,
+/// and the two capitalize the first word differently, so the line start is
+/// rendered here rather than by concatenating a prefix.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ResumeLog {
     #[cfg_attr(

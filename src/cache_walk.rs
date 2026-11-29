@@ -89,9 +89,8 @@ impl WalkContext {
     }
 }
 
-/// Level of a walk's anomaly lines (`docs/logging.md`, "Flood control"):
-/// a plain `warn!` per artifact is earned only by a walk whose rate no
-/// client drives.
+/// Level of a walk's anomaly lines, for flood control: a plain `warn!` per
+/// artifact is earned only by a walk whose rate no client drives.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AnomalyLevel {
     /// A walk run once per startup scan or cleanup cycle: each line names

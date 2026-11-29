@@ -5,9 +5,9 @@
 //! mirrors report. A unit is promoted at 999.5 rather than at 1000, so the
 //! zero-decimal rendering can never read `1000kB`.
 //!
-//! [`HumanFmt::Rate`] renders `???B/s` for a zero-length window; see
-//! `docs/logging.md` for why that is the formatter's own output rather than
-//! the "unknown value" placeholder.
+//! [`HumanFmt::Rate`] renders `???B/s` for a zero-length window: that is the
+//! formatter's own output for a rate it cannot divide out, not a placeholder
+//! for an unknown value.
 
 #[must_use]
 pub(crate) enum HumanFmt {

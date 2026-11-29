@@ -3,8 +3,7 @@
 //! Each `*_once` macro plants its own `static` gate, so "once" means once per
 //! call site, not once per process. A [`KeyedGate`] is the exception: one
 //! gate per key, for a fact that repeats per key (an unreachable upstream
-//! host) rather than per call site. `docs/logging.md` is the binding policy
-//! for which level each variant carries.
+//! host) rather than per call site.
 
 use tracing::error;
 
@@ -58,10 +57,10 @@ impl KeyedGate {
 
 /// Emit one message at INFO when `$expected` holds and at WARN otherwise.
 ///
-/// For the delivery split `docs/logging.md` mandates: a client that hung up
-/// or stalled is an expected end to a transfer and logs at INFO, while any
-/// other I/O failure is the operator's business. Not gated: these lines are
-/// the per-request narrative, which the flood-control policy exempts.
+/// For the delivery split: a client that hung up or stalled is an expected
+/// end to a transfer and logs at INFO, while any other I/O failure is the
+/// operator's business. Not gated: these lines are the per-request
+/// narrative, which the flood-control policy exempts.
 #[macro_export]
 macro_rules! info_or_warn {
     ($expected:expr, $($arg:tt)*) => {{
