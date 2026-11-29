@@ -301,6 +301,13 @@ impl std::io::Write for ReopenableLogFile {
     }
 }
 
+/// Lines the log worker queues before a logging thread has to wait for the
+/// sink. Each line is its own heap allocation: behind a stalled sink,
+/// tracing-appender's default of 128,000 could hold about 1 GiB at TRACE
+/// level (a request dump runs up to ~8 KiB). 8,192 lines stay within ~64 MiB
+/// at TRACE and ~2 MB at INFO.
+const LOG_QUEUE_LINES: usize = 8 * 1024;
+
 #[derive(Copy, Clone, Debug)]
 struct UtcTimer;
 
@@ -532,36 +539,28 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     let output_thread_names = output_log_level >= tracing::level_filters::LevelFilter::DEBUG;
     let stderr_is_tty = std::io::stderr().is_terminal();
 
-    // `.init()` also installs the `log` bridge for the crates logging through
-    // `log` (rustls, hyper-rustls), capped at the most verbose level any layer
-    // admits. tracing-subscriber's `tracing-log` feature makes every layer
-    // drop the bridge's `log.*` fields from such a record, and the dashboard
-    // layer, the only one printing targets, show the original target.
+    // Both destinations write through tracing-appender's non-lossy worker
+    // thread: an inline write(2) would block the logging thread, usually a
+    // Tokio worker, for as long as journald, a terminal or the disk is slow.
+    // A full queue (`LOG_QUEUE_LINES`) applies back-pressure instead of
+    // dropping lines. A panic still reaches stderr directly through the
+    // panic hook.
     //
-    // The `non_blocking` `WorkerGuard` flushes the file appender on drop, so
-    // it must outlive every log call: keep it bound here in `main()`, never
-    // in a shorter scope.
-    let _log_guard: Option<tracing_appender::non_blocking::WorkerGuard> = match output_log_file {
-        config::LogDestination::Console => {
-            let base = tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr as fn() -> std::io::Stderr)
-                .with_ansi(stderr_is_tty)
-                .with_target(false)
-                .with_thread_names(output_thread_names)
-                .with_level(true);
-            let layer = if skip_timestamp {
-                base.without_time().with_filter(output_log_level).boxed()
-            } else {
-                base.with_timer(UtcTimer)
-                    .with_filter(output_log_level)
-                    .boxed()
-            };
-            tracing_subscriber::registry()
-                .with(internal_layer)
-                .with(layer)
-                .init();
-            None
-        }
+    // The `WorkerGuard` drains the queue on drop, so it must outlive every log
+    // call: keep it bound here in `main()`, never in a shorter scope. The drain
+    // waits 100 ms to queue the shutdown, then up to 1 s for the worker; lines
+    // queued behind a sink stalled past that are lost. If the queue is still
+    // full after the 100 ms, the appender instead reports that with a blocking
+    // `println!`, which under systemd feeds the same journal stream, so the
+    // exit waits for the stalled sink.
+    let ((writer, _log_guard), ansi) = match output_log_file {
+        config::LogDestination::Console => (
+            tracing_appender::non_blocking::NonBlockingBuilder::default()
+                .lossy(false)
+                .buffered_lines_limit(LOG_QUEUE_LINES)
+                .finish(std::io::stderr()),
+            stderr_is_tty,
+        ),
 
         config::LogDestination::File(path) => {
             #[expect(
@@ -591,30 +590,38 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
                 .set(Arc::clone(&log_file_handle.control))
                 .expect("Initial set in main() should succeed");
 
-            let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .lossy(false)
-                .finish(log_file_handle);
-
-            let base = tracing_subscriber::fmt::layer()
-                .with_writer(writer)
-                .with_ansi(false)
-                .with_target(false)
-                .with_thread_names(output_thread_names)
-                .with_level(true);
-            let layer = if skip_timestamp {
-                base.without_time().with_filter(output_log_level).boxed()
-            } else {
-                base.with_timer(UtcTimer)
-                    .with_filter(output_log_level)
-                    .boxed()
-            };
-            tracing_subscriber::registry()
-                .with(internal_layer)
-                .with(layer)
-                .init();
-            Some(guard)
+            (
+                tracing_appender::non_blocking::NonBlockingBuilder::default()
+                    .lossy(false)
+                    .buffered_lines_limit(LOG_QUEUE_LINES)
+                    .finish(log_file_handle),
+                false,
+            )
         }
     };
+
+    let base = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .with_ansi(ansi)
+        .with_target(false)
+        .with_thread_names(output_thread_names)
+        .with_level(true);
+    let layer = if skip_timestamp {
+        base.without_time().with_filter(output_log_level).boxed()
+    } else {
+        base.with_timer(UtcTimer)
+            .with_filter(output_log_level)
+            .boxed()
+    };
+    // `.init()` also installs the `log` bridge for the crates logging through
+    // `log` (rustls, hyper-rustls), capped at the most verbose level any layer
+    // admits. tracing-subscriber's `tracing-log` feature makes every layer
+    // drop the bridge's `log.*` fields from such a record, and the dashboard
+    // layer, the only one printing targets, show the original target.
+    tracing_subscriber::registry()
+        .with(internal_layer)
+        .with(layer)
+        .init();
 
     #[cfg(target_env = "gnu")]
     allocator_tuning.log();
