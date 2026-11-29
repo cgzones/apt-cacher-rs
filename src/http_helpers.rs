@@ -215,7 +215,8 @@ async fn write_all(stream: &TcpStream, mut data: &[u8], mode: WriteMode) -> std:
                     // send(2) EAGAIN is invisible to it otherwise.
                     WriteMode::MsgMore => stream.try_io(tokio::io::Interest::WRITABLE, || {
                         // nix's MsgFlags does not re-export MSG_MORE; build the
-                        // flag set from the libc constants it wraps.
+                        // flag set from the libc constants it wraps. Drop once
+                        // https://github.com/nix-rust/nix/pull/2884 is released.
                         let flags = MsgFlags::from_bits_retain(
                             nix::libc::MSG_MORE | nix::libc::MSG_DONTWAIT,
                         );
