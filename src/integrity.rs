@@ -445,12 +445,12 @@ struct ScopeState {
     /// of its key.
     index: HashTable<u64>,
     hasher: DefaultHashBuilder,
-    /// Per `Release` directory, the `Date:` (unix seconds; `None` when the
-    /// file had none) of the newest `Release`/`InRelease` whose entries were
-    /// registered. The two files of one directory write the same keys, so
-    /// an older one ingested later must not overwrite the newer digests.
-    /// Dropped with the scope when eviction drains it.
-    release_dates: HashMap<Box<str>, Option<i64>>,
+    /// Per `Release` directory, the `Date:` (unix seconds) of the newest
+    /// dated `Release`/`InRelease` registered; an undated one holds off no
+    /// source, so it records nothing. The two files of one directory write
+    /// the same keys, so an older one ingested later must not overwrite the
+    /// newer digests. Dropped with the scope when eviction drains it.
+    release_dates: HashMap<Box<str>, i64>,
     /// How many live slots are [`KeyKind::Package`] keys; the rest are
     /// [`KeyKind::Index`] ones. Read only to explain a miss
     /// ([`RegistryMiss`]).
@@ -678,36 +678,32 @@ impl ChecksumRegistry {
         if !inner.release_not_older(authority, mirror_path, release_dir, date) {
             return false;
         }
-        // Also a dated `Release` listing no `Packages` it registers (a
-        // SHA512-only one) creates the scope, so its date holds off an older
-        // source, the startup pass's restored `Packages` included, after a
-        // restart too -- up to [`DATE_ONLY_SCOPE_LIMIT`]. An undated one
-        // holds off nothing (any source beats it), so it creates none: a
-        // soft-404 page answering for `InRelease` parses as just that.
-        // Recorded before the eviction, which drops the dates with the scope
-        // if it drains it (a drained scope rebuilds its dates on re-ingest,
-        // and `date_losses` remembers the drain).
+        // A dated `Release` listing no `Packages` it registers (a SHA512-only
+        // one) still creates the scope, up to [`DATE_ONLY_SCOPE_LIMIT`], so
+        // its date holds off an older source. An undated one holds off
+        // nothing: it records no date and creates no scope for one (a
+        // soft-404 page answering for `InRelease` parses as just that).
+        // Recorded before the eviction, which drops the dates with a scope
+        // it drains and counts that in `date_losses`.
         let scope = inner.scope(authority, mirror_path);
-        let room = inner.dated_dirs < RELEASE_DATE_LIMIT
+        let has_scope =
+            !slots.is_empty() || scope.is_some() || inner.map.len() < DATE_ONLY_SCOPE_LIMIT;
+        let has_room = inner.dated_dirs < RELEASE_DATE_LIMIT
             || scope.is_some_and(|state| state.release_dates.contains_key(release_dir));
-        let exists = scope.is_some();
-        let date_only = slots.is_empty() && !exists;
-        if !room || (date_only && date.is_some() && inner.map.len() >= DATE_ONLY_SCOPE_LIMIT) {
+        let recorded = date.filter(|_| has_scope && has_room);
+        if date.is_some() && recorded.is_none() {
             info_once!(
-                "Checksum registry holds the {RELEASE_DATE_LIMIT} Release dates or {DATE_ONLY_SCOPE_LIMIT} scopes it keeps at most; newer Release/InRelease files of further suites are not recorded, so a restart's digest registration cannot tell them from older ones"
+                "Checksum registry holds the {RELEASE_DATE_LIMIT} Release dates it keeps at most, or the {DATE_ONLY_SCOPE_LIMIT} scopes from which it adds none only for a date; some newer Release/InRelease files are not recorded, so a restart's digest registration cannot tell them from older ones"
             );
         }
-        if !slots.is_empty()
-            || exists
-            || (room && date.is_some() && inner.map.len() < DATE_ONLY_SCOPE_LIMIT)
-        {
+        if !slots.is_empty() || recorded.is_some() {
             let state = inner.insert(authority, mirror_path, slots);
-            let added = room
+            if let Some(date) = recorded
                 && state
                     .release_dates
                     .insert(release_dir.into(), date)
-                    .is_none();
-            if added {
+                    .is_none()
+            {
                 inner.dated_dirs += 1;
             }
         }
@@ -749,7 +745,7 @@ impl ChecksumRegistry {
     }
 
     /// Whether no eviction removed the scope with its `Release` dates since
-    /// the stamp was taken, and the stamp is [`not_older`] than the date
+    /// the stamp was taken, and the stamp is not older than the date
     /// recorded for its directory, if any. A removed scope's dates are gone
     /// for good: a newer source registered before the removal can no longer
     /// be told apart, not even once the pass's own `Release` ingest records
@@ -899,17 +895,6 @@ impl ChecksumRegistry {
     }
 }
 
-/// Whether a `Release`/`InRelease` dated `date` is not older than one dated
-/// `recorded`: a dated source beats an undated one, between dated ones the
-/// later (or same) `Date:` wins, and an undated one beats an undated one.
-fn not_older(recorded: Option<i64>, date: Option<i64>) -> bool {
-    match (recorded, date) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(recorded), Some(date)) => date >= recorded,
-    }
-}
-
 impl RegistryInner {
     fn scope(&self, authority: &str, mirror_path: &str) -> Option<&ScopeState> {
         self.map.get(&RegistryScopeRef {
@@ -918,9 +903,9 @@ impl RegistryInner {
         })
     }
 
-    /// Whether a `Release`/`InRelease` of `release_dir` dated `date` is
-    /// [`not_older`] than the newest one registered for it; with none
-    /// recorded, any source is.
+    /// Whether a `Release`/`InRelease` of `release_dir` dated `date` is not
+    /// older than the date recorded for it: the later (or same) date wins
+    /// and an undated source loses. With none recorded, any source wins.
     fn release_not_older(
         &self,
         authority: &str,
@@ -930,7 +915,7 @@ impl RegistryInner {
     ) -> bool {
         self.scope(authority, mirror_path)
             .and_then(|state| state.release_dates.get(release_dir))
-            .is_none_or(|&recorded| not_older(recorded, date))
+            .is_none_or(|&recorded| date.is_some_and(|date| date >= recorded))
     }
 
     /// Insert (or refresh) one scope's slots, resolving the scope once for
@@ -3908,6 +3893,30 @@ mod tests {
             assert!(reg.insert_release("h", &mirror_path, &dir, None, &[]));
         }
         assert_eq!(reg.inner.lock().map.len(), 0);
+    }
+
+    /// Nor may it, on a scope that exists, use up the dates' room or count
+    /// as a lost date once evicted, which would stop an undated suite's
+    /// restore.
+    #[test]
+    fn an_undated_release_records_no_date() {
+        const DIR: &str = "debian/dists/sid";
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let slot = Slot::for_key("debian/dists/sid/main/binary-amd64/Packages", [1; 32]);
+        assert!(reg.insert_release("z.test", "debian", DIR, None, &[slot]));
+        assert!(reg.insert_release("z.test", "debian", "debian/dists/soft404", None, &[]));
+        assert_eq!(reg.inner.lock().dated_dirs, 0);
+
+        let undated = ReleaseStamp {
+            dir: DIR,
+            date: None,
+            date_losses: reg.date_loss_count("z.test", "debian"),
+        };
+        for n in 0..4 {
+            reg.insert(&format!("a{n}.test"), "debian", "o_1_amd64.deb", [3; 32]);
+        }
+        assert!(reg.inner.lock().scope("z.test", "debian").is_none());
+        assert!(reg.stamp_current("z.test", "debian", undated));
     }
 
     #[tokio::test]
