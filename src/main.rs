@@ -550,20 +550,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     let output_thread_names = output_log_level >= tracing::level_filters::LevelFilter::DEBUG;
     let stderr_is_tty = std::io::stderr().is_terminal();
 
-    // Both destinations write through tracing-appender's non-lossy worker
-    // thread: an inline write(2) would block the logging thread, usually a
-    // Tokio worker, for as long as journald, a terminal or the disk is slow.
-    // A full queue (`LOG_QUEUE_LINES`) applies back-pressure instead of
-    // dropping lines. A panic still reaches stderr directly through the
-    // panic hook.
+    // Both destinations write through tracing-appender's non-lossy worker: an
+    // inline write(2) would block a Tokio worker while the sink is slow.
     //
     // The `WorkerGuard` drains the queue on drop, so it must outlive every log
-    // call: keep it bound here in `main()`, never in a shorter scope. The drain
-    // waits 100 ms to queue the shutdown, then up to 1 s for the worker; lines
-    // queued behind a sink stalled past that are lost. If the queue is still
-    // full after the 100 ms, the appender instead reports that with a blocking
-    // `println!`, which under systemd feeds the same journal stream, so the
-    // exit waits for the stalled sink.
+    // call: keep it bound here, never in a shorter scope. The drop waits up to
+    // 100 ms to queue the shutdown, then up to 1 s for the worker; lines not
+    // written by then can be lost when the process exits. If the queue stays
+    // full for the 100 ms, the appender instead reports that with a
+    // `println!` that can block.
     let ((writer, _log_guard), ansi) = match output_log_file {
         config::LogDestination::Console => (
             tracing_appender::non_blocking::NonBlockingBuilder::default()
