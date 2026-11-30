@@ -20,6 +20,10 @@
   - `request_with_retry`'s scheme-probe task in *src/hyper_conn.rs*
   - `sweep_candidates` in *src/cleanup/sweep.rs* (`JoinError::into_panic()` panics on a cancelled job)
 
+* make the startup pass ingest the `Packages` file it verified: `restore_suite` in *src/integrity.rs* checks a path with
+  `verify_cache_file`, then `ingest_packages_file` reopens it. In between, a replacement gets its digests registered
+  without that check, and a deletion logs a warning
+
 * cleanups deferred because they require Rust 1.100 (released 2026-11-12) as minimum compiler:
   - `str::trim_prefix()` / `str::trim_suffix()` instead of `s.strip_prefix(..).unwrap_or(s)`
     (*src/http_etag.rs*, *src/request_dispatch.rs*, *src/web/host_gate.rs*, *src/deb_mirror.rs*)
