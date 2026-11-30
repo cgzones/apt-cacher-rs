@@ -374,27 +374,29 @@ pub(crate) async fn main_loop(
     // build has no upstream HTTP client to issue the warm-up HEAD requests).
     #[cfg(feature = "hyper")]
     {
-        let database = database.clone();
+        // Do not initialize stale mirrors
+        const STALE_THRESHOLD: Duration = Duration::from_hours(30 * 24);
+
         let client = https_client.clone();
+        // Read before the listener binds: the warm-up is for the mirrors of
+        // earlier runs, and a list read later would include (and probe) a
+        // mirror this run's first request has just registered.
+        let mut mirrors = match database.get_recent_mirrors(STALE_THRESHOLD).await {
+            Ok(m) => m,
+            Err(err) => {
+                metrics::DB_OPERATION_FAILED.increment();
+                error!(
+                    "Failed to read the mirror list for the scheme-cache warm-up; the scheme cache starts empty and every host's scheme is decided on first use:  {}",
+                    SqlxErrorReport(&err)
+                );
+                Vec::new()
+            }
+        };
 
         tokio::task::spawn(async move {
             const MAX_CONCURRENT_REQUESTS: usize = 10;
-            // Do not initialize stale mirrors
-            const STALE_THRESHOLD: Duration = Duration::from_hours(30 * 24);
 
             debug!("Scheme cache initialization task started");
-
-            let mut mirrors = match database.get_recent_mirrors(STALE_THRESHOLD).await {
-                Ok(m) => m,
-                Err(err) => {
-                    metrics::DB_OPERATION_FAILED.increment();
-                    error!(
-                        "Failed to read the mirror list for the scheme-cache warm-up; the scheme cache starts empty and every host's scheme is decided on first use:  {}",
-                        SqlxErrorReport(&err)
-                    );
-                    return;
-                }
-            };
 
             // A row outlives its host's (or port's) removal from the
             // allow-lists by up to the stale threshold; the daemon must not
