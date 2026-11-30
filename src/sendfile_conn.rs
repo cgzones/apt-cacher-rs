@@ -82,6 +82,7 @@ use crate::{
     humanfmt::HumanFmt,
     info_or_warn,
     integrity::note_cached_index_touch,
+    lingering_close::{DRAIN_BUDGET, DRAIN_TIMEOUT},
     metrics,
     permitted_host_cache::authorize_cache_access,
     precise_instant::PreciseInstant,
@@ -562,8 +563,6 @@ fn log_client_write_failure(client: ClientInfo, what: &str, err: &std::io::Error
 async fn graceful_close(stream: &TcpStream) {
     use std::os::fd::AsRawFd as _;
 
-    const DRAIN_BUDGET: usize = 64 * 1024;
-
     // FIN out: response bytes flush; the read half stays open to drain.
     if nix::sys::socket::shutdown(stream.as_raw_fd(), nix::sys::socket::Shutdown::Write).is_err() {
         return;
@@ -571,7 +570,7 @@ async fn graceful_close(stream: &TcpStream) {
 
     let mut scratch = [0u8; 4096];
     let mut drained = 0usize;
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(1));
+    let deadline = tokio::time::sleep(DRAIN_TIMEOUT);
     tokio::pin!(deadline);
 
     loop {

@@ -62,6 +62,7 @@ mod index_parser;
 mod ingest_ledger;
 mod integrity;
 mod limits;
+mod lingering_close;
 mod log_once;
 mod log_value;
 mod logstore;

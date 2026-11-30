@@ -12,7 +12,16 @@
 //! pipeline stage each variant enters).
 
 use crate::log_value::Quoted;
-use std::{borrow::Cow, convert::Infallible, fmt, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    convert::Infallible,
+    fmt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use futures_util::StreamExt as _;
 use http::{
@@ -26,12 +35,13 @@ use http::{
 };
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt as _, Empty};
-use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::OnUpgrade};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::tokio::TokioIo};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::limits::MAX_REQUEST_HEAD_SIZE;
+use crate::lingering_close::{Linger, LingeringClose};
 use crate::write_stall::WriteStallTimeout;
 
 use crate::{
@@ -54,7 +64,8 @@ use crate::{
     client_trouble::{self, Trouble},
     config::Config,
     connect_tunnel::{
-        ConnectReject, authorize, connect_upstream, copy_bidirectional_idle, report_tunnel_outcome,
+        ConnectReject, TunnelPermit, TunnelTarget, authorize, connect_upstream,
+        copy_bidirectional_idle, report_tunnel_outcome,
     },
     content_type::{content_type_for_cached_file, warn_on_content_type_mismatch},
     database_task::{DatabaseCommand, DbCmdTransfer, TransferKind, send_db_command},
@@ -2403,20 +2414,54 @@ pub(crate) async fn process_cache_request(
     }
 }
 
-/// Keeps [`handle_hyper_connection`] -- and with it the connection's
-/// admission slot (`client_counter::ClientCounter`, owned by the task that
-/// runs the handler) -- alive while a tunnel upgraded from the connection
-/// runs.
-///
-/// hyper finishes serving a connection as soon as it has handed the upgraded
-/// socket to the tunnel task; without this the slot would be released while
-/// the tunnel still holds the client socket, and every hyper tunnel would
-/// escape `max_connections` and `max_connections_per_client_ip`. Each tunnel
-/// task holds a clone; the handler waits until every clone is gone.
-#[derive(Clone)]
-struct ConnectionHold {
-    /// Never sends: the receiver only waits for every clone to drop.
-    _sender: tokio::sync::mpsc::Sender<Never>,
+/// A tunnel [`connect_response`] accepted. [`serve_client_connection`]
+/// relays it once hyper has sent the `200` and released the client stream.
+/// It runs on the connection's own task, so it keeps the connection's
+/// admission slot (`client_counter::ClientCounter`) under `max_connections`
+/// and `max_connections_per_client_ip`.
+struct AcceptedTunnel {
+    target: TunnelTarget,
+    upstream: tokio::net::TcpStream,
+    permit: TunnelPermit,
+    start: PreciseInstant,
+}
+
+impl AcceptedTunnel {
+    /// `early` is what hyper read past the `CONNECT` head, such as a
+    /// pipelined TLS `ClientHello`.
+    async fn relay<T>(self, config: &Config, client: ClientInfo, stream: T, early: bytes::Bytes)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let Self {
+            target,
+            mut upstream,
+            permit: _permit,
+            start,
+        } = self;
+        let (reader, writer) = tokio::io::split(stream);
+        let stream = tokio::io::join(std::io::Cursor::new(early).chain(reader), writer);
+        // The stream retains WriteStallTimeout; the idle watchdog also bounds
+        // a tunnel with no traffic either way.
+        let outcome = copy_bidirectional_idle(
+            stream,
+            &mut upstream,
+            config.buffer_size,
+            config.client_idle_timeout,
+        )
+        .await;
+        report_tunnel_outcome(&outcome, &client, &target, start.elapsed());
+    }
+}
+
+/// How the requests of one client connection used hyper's upgrades.
+#[derive(Default)]
+struct Upgrades {
+    /// Whether hyper holds an upgrade: it keeps one for every `CONNECT` and
+    /// every HTTP/1.1 request with an `Upgrade` header, granted or not,
+    /// until the connection ends (keep-alive does not clear it).
+    offered: AtomicBool,
+    tunnel: parking_lot::Mutex<Option<AcceptedTunnel>>,
 }
 
 /// Answer a `CONNECT` whose client already passed the proxy-client ACL in
@@ -2425,52 +2470,30 @@ struct ConnectionHold {
 async fn connect_response(
     config: &Config,
     client: ClientInfo,
-    req: Request<Incoming>,
-    hold: ConnectionHold,
+    uri: &Uri,
+    upgrades: &Upgrades,
 ) -> Response<ProxyCacheBody> {
     // `authorize` is shared with the sendfile/splice backend so tunnel policy
     // stays identical across backends. Every refusal below closes the
     // connection, as sendfile's `handle_connect` does: a refused client gets
     // no keep-alive connection to probe further targets on.
-    let (target, tunnel_guard) = match authorize(config, &client, req.uri()) {
+    let (target, permit) = match authorize(config, &client, uri) {
         Ok(authorized) => authorized,
         Err(ConnectReject { status, msg }) => return quick_response_closing(status, msg),
     };
 
     metrics::TUNNEL_CONNECTS_TOTAL.increment();
     let start = PreciseInstant::now();
-    let mut upstream = match connect_upstream(config, &client, &target).await {
+    let upstream = match connect_upstream(config, &client, &target).await {
         Ok(upstream) => upstream,
         Err(ConnectReject { status, msg }) => return quick_response_closing(status, msg),
     };
     info!("Using uncached tunnel for client {client} to {target}");
-    let buffer_size = config.buffer_size;
-    let idle_timeout = config.client_idle_timeout;
-
-    tokio::task::spawn(async move {
-        let _tunnel_guard = tunnel_guard;
-        let _hold = hold;
-        match hyper::upgrade::on(req).await {
-            Ok(upgraded) => {
-                // The upgraded stream retains WriteStallTimeout; the idle
-                // watchdog also bounds a tunnel with no traffic either way.
-                let outcome = copy_bidirectional_idle(
-                    TokioIo::new(upgraded),
-                    &mut upstream,
-                    buffer_size,
-                    idle_timeout,
-                )
-                .await;
-                report_tunnel_outcome(&outcome, &client, &target, start.elapsed());
-            }
-            Err(err) => {
-                metrics::TUNNEL_TRANSFER_FAILED.increment();
-                error!(
-                    "Failed to upgrade connection for client {client} to {target}; abandoning the tunnel:  {}",
-                    ErrorReport(&err)
-                );
-            }
-        }
+    *upgrades.tunnel.lock() = Some(AcceptedTunnel {
+        target,
+        upstream,
+        permit,
+        start,
     });
 
     let response = ResponseHead::tunnel_established().into_hyper(empty_body());
@@ -2533,7 +2556,7 @@ async fn pre_process_client_request_wrapper(
     req: Request<Incoming>,
     appstate: AppState,
     handoff: Option<HandoffPlan>,
-    hold: ConnectionHold,
+    upgrades: Arc<Upgrades>,
 ) -> Result<Response<ProxyCacheBody>, Infallible> {
     if let Err(msg) = crate::request_dispatch::preflight_headers(
         req.version() == http::Version::HTTP_11,
@@ -2549,7 +2572,7 @@ async fn pre_process_client_request_wrapper(
     // hidden TE+CL ambiguity can never reach another request on this socket
     // (RFC 9112 section 6.1). Request bodies are discarded, never forwarded.
     let close = req.headers().contains_key(http::header::TRANSFER_ENCODING);
-    let mut response = pre_process_client_request(client, req, appstate, handoff, hold).await;
+    let mut response = pre_process_client_request(client, req, appstate, handoff, upgrades).await;
     if close {
         response
             .headers_mut()
@@ -2599,7 +2622,7 @@ async fn pre_process_client_request(
     req: Request<Incoming>,
     appstate: AppState,
     handoff: Option<HandoffPlan>,
-    hold: ConnectionHold,
+    upgrades: Arc<Upgrades>,
 ) -> Response<ProxyCacheBody> {
     trace!("Incoming request: {req:?}");
 
@@ -2639,7 +2662,7 @@ async fn pre_process_client_request(
 
         match preflight_method(req.method().as_str(), &client, &acls) {
             Ok(RequestKind::Connect) => {
-                return connect_response(global_config(), client, req, hold).await;
+                return connect_response(global_config(), client, req.uri(), &upgrades).await;
             }
             Ok(RequestKind::Get) => {}
             Err(reason) => return reject_response(reason),
@@ -2906,13 +2929,13 @@ pub(crate) fn client_max_buf_size(buffer_size: usize) -> usize {
     buffer_size.saturating_add(CLIENT_HEAD_ALLOWANCE)
 }
 
-fn client_http1_builder() -> http1::Builder {
+fn client_http1_builder(config: &Config) -> http1::Builder {
     let mut builder = http1::Builder::new();
     builder
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(global_config().client_idle_timeout)
+        .header_read_timeout(config.client_idle_timeout)
         .max_header_size(MAX_REQUEST_HEAD_SIZE)
-        .max_buf_size(client_max_buf_size(global_config().buffer_size));
+        .max_buf_size(client_max_buf_size(config.buffer_size));
     builder
 }
 
@@ -2936,36 +2959,82 @@ pub(crate) async fn handle_hyper_connection<T>(
     // makes every later invocation run the full pipeline.
     let handoff = parking_lot::Mutex::new(handoff);
 
-    // Lent to every tunnel this connection upgrades into; see
-    // `ConnectionHold`. The service owns the sender, so it is dropped with
-    // the connection future below.
-    let (sender, mut tunnels_done) = tokio::sync::mpsc::channel::<Never>(1);
-    let hold = ConnectionHold { _sender: sender };
-
-    if let Err(err) = client_http1_builder()
-        .serve_connection(
-            TokioIo::new(WriteStallTimeout::new(stream, global_config().http_timeout)),
-            service_fn(move |req| {
-                pre_process_client_request_wrapper(
-                    client,
-                    req,
-                    appstate.clone(),
-                    handoff.lock().take(),
-                    hold.clone(),
-                )
-            }),
+    serve_client_connection(stream, client, global_config(), move |req, upgrades| {
+        pre_process_client_request_wrapper(
+            client,
+            req,
+            appstate.clone(),
+            handoff.lock().take(),
+            upgrades,
         )
-        .with_upgrades()
-        .await
-    {
-        log_client_connection_error(client, &err);
+    })
+    .await;
+}
+
+/// Serve `stream` with `respond` until the connection, or the tunnel it
+/// became, has ended.
+///
+/// When hyper holds an upgrade ([`Upgrades::offered`]), the connection future
+/// first resolves without flushing or shutting down. `with_upgrades()` would
+/// take the stream out at that point, and response bytes hyper has yet to
+/// write would be lost. Without it the stream stays in the connection, which
+/// no longer holds the upgrade, so polling it again ends it like any other.
+async fn serve_client_connection<T, R, F>(
+    stream: T,
+    client: ClientInfo,
+    config: &Config,
+    respond: R,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    R: Fn(Request<Incoming>, Arc<Upgrades>) -> F + Send,
+    F: Future<Output = Result<Response<ProxyCacheBody>, Infallible>> + Send,
+{
+    let linger = Linger::default();
+    // Outermost, for a tunnel to take off.
+    let stream = LingeringClose::new(
+        WriteStallTimeout::new(stream, config.http_timeout),
+        linger.clone(),
+    );
+    let upgrades = Arc::<Upgrades>::default();
+    let service = {
+        let upgrades = Arc::clone(&upgrades);
+        service_fn(move |req: Request<Incoming>| {
+            // hyper reads an unwanted body only if it has already arrived,
+            // and otherwise closes after the response. The client of a
+            // refused CONNECT may already have sent tunnel data.
+            linger.set(req.method() == Method::CONNECT || !req.body().is_end_stream());
+            if req.extensions().get::<OnUpgrade>().is_some() {
+                upgrades.offered.store(true, Ordering::Relaxed);
+            }
+            respond(req, Arc::clone(&upgrades))
+        })
+    };
+    let mut conn = client_http1_builder(config).serve_connection(TokioIo::new(stream), service);
+
+    let mut served = (&mut conn).await;
+    let tunnel = upgrades.tunnel.lock().take();
+    if served.is_ok() && tunnel.is_none() && upgrades.offered.load(Ordering::Relaxed) {
+        served = (&mut conn).await;
     }
 
-    // Return (and so release the connection's slot) only once every tunnel
-    // upgraded from this connection has ended.
-    match tunnels_done.recv().await {
-        None => {}
-        Some(never) => match never {},
+    match (served, tunnel) {
+        (Ok(()), None) => {}
+        (Ok(()), Some(tunnel)) => {
+            let http1::Parts { io, read_buf, .. } = conn.into_parts();
+            let stream = io.into_inner().into_inner();
+            tunnel.relay(config, client, stream, read_buf).await;
+        }
+        (Err(err), tunnel) => {
+            log_client_connection_error(client, &err);
+            if let Some(tunnel) = tunnel {
+                metrics::TUNNEL_TRANSFER_FAILED.increment();
+                error!(
+                    "Failed to upgrade connection for client {client} to {}; abandoning the tunnel:  {}",
+                    tunnel.target,
+                    ErrorReport(&err)
+                );
+            }
+        }
     }
 }
 
@@ -3005,21 +3074,19 @@ where
     // connection alive.
     let keep_alive = Arc::new(std::sync::OnceLock::new());
     let plan = parking_lot::Mutex::new(Some(plan));
-    // A handed-off request is never a CONNECT (the sendfile backend runs
-    // every tunnel itself) and this connection is served without upgrades,
-    // so no tunnel can borrow the hold: nothing waits on its receiver.
-    let (sender, _tunnels_done) = tokio::sync::mpsc::channel::<Never>(1);
-    let hold = ConnectionHold { _sender: sender };
+    // Never holds a tunnel: a handed-off request is never a CONNECT (the
+    // sendfile backend runs every tunnel itself).
+    let upgrades = Arc::<Upgrades>::default();
     let service = {
         let keep_alive = Arc::clone(&keep_alive);
         service_fn(move |req| -> ServiceFuture {
             let plan = plan.lock().take();
             let keep_alive = Arc::clone(&keep_alive);
             let appstate = appstate.clone();
-            let hold = hold.clone();
+            let upgrades = Arc::clone(&upgrades);
             Box::pin(async move {
                 let response =
-                    pre_process_client_request_wrapper(client, req, appstate, plan, hold).await;
+                    pre_process_client_request_wrapper(client, req, appstate, plan, upgrades).await;
                 if let Ok(response) = &response {
                     // Ignored when already set: the gated stream admits one
                     // request, so there is no second invocation to record.
@@ -3030,7 +3097,7 @@ where
         })
     };
 
-    let mut conn = client_http1_builder().serve_connection(
+    let mut conn = client_http1_builder(global_config()).serve_connection(
         TokioIo::new(WriteStallTimeout::new(stream, global_config().http_timeout)),
         service,
     );
@@ -3170,38 +3237,17 @@ mod tests {
 
     fn connect_server(
         config: crate::config::Config,
-    ) -> (
-        tokio::io::DuplexStream,
-        tokio::task::JoinHandle<()>,
-        tokio::sync::mpsc::Receiver<crate::Never>,
-    ) {
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
         let (client, server) = tokio::io::duplex(4096);
-        let (sender, done) = tokio::sync::mpsc::channel(1);
-        let hold = super::ConnectionHold { _sender: sender };
-        let config = std::sync::Arc::new(config);
         let driver = tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
-                let config = std::sync::Arc::clone(&config);
-                let hold = hold.clone();
-                async move {
-                    Ok::<_, std::convert::Infallible>(
-                        super::connect_response(
-                            &config,
-                            crate::test_support::local_client(),
-                            req,
-                            hold,
-                        )
-                        .await,
-                    )
-                }
-            });
-            hyper::server::conn::http1::Builder::new()
-                .serve_connection(hyper_util::rt::TokioIo::new(server), service)
-                .with_upgrades()
-                .await
-                .expect("CONNECT server");
+            let client = crate::test_support::local_client();
+            let config = &config;
+            super::serve_client_connection(server, client, config, |req, upgrades| async move {
+                Ok(super::connect_response(config, client, req.uri(), &upgrades).await)
+            })
+            .await;
         });
-        (client, driver, done)
+        (client, driver)
     }
 
     async fn connect_head(client: &mut tokio::io::DuplexStream) -> Vec<u8> {
@@ -3232,7 +3278,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target = listener.local_addr().unwrap();
-        let (mut client, driver, mut done) = connect_server(tunnel_config());
+        let (mut client, driver) = connect_server(tunnel_config());
         client
             .write_all(
                 format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\nping").as_bytes(),
@@ -3242,29 +3288,80 @@ mod tests {
         let head = connect_head(&mut client).await;
         assert!(head.starts_with(b"HTTP/1.1 200 "), "{head:?}");
         let (mut upstream, _) = listener.accept().await.unwrap();
-        driver.await.unwrap();
-        assert!(
-            matches!(
-                done.try_recv(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-            ),
-            "upgraded tunnel still holds the connection"
-        );
         let mut payload = [0; 4];
         upstream.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"ping");
         upstream.write_all(b"pong").await.unwrap();
         client.read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"pong");
+        // The upstream's half-close leaves the client's direction open. Fill
+        // it until the relay blocks on the upstream: a draining shutdown
+        // would swallow the input the relay does not read meanwhile.
+        upstream.shutdown().await.unwrap();
+        assert_eq!(client.read(&mut payload).await.unwrap(), 0);
+        let mut sent = 0;
+        while let Ok(written) = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            client.write(&[0; 4096]),
+        )
+        .await
+        {
+            sent += written.unwrap();
+        }
+        assert!(
+            !driver.is_finished(),
+            "a running tunnel holds the connection"
+        );
+        client.shutdown().await.unwrap();
+        let mut received = Vec::new();
+        upstream.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received.len(), sent);
         drop(client);
         drop(upstream);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), done.recv())
-                .await
-                .unwrap()
-                .is_none(),
-            "finished tunnel releases its hold"
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), driver)
+            .await
+            .expect("a finished tunnel releases the connection")
+            .unwrap();
+    }
+
+    /// Nothing hyper has buffered may be lost when it holds an upgrade at
+    /// the end of the connection, nor may the stream skip its FIN and drain.
+    #[tokio::test]
+    async fn an_unclaimed_upgrade_does_not_truncate_the_response() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const BODY: usize = 64 * 1024;
+        const UPGRADE: &str = "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: h2c\r\n";
+        const PLAIN: &str = "GET / HTTP/1.1\r\nHost: a\r\n";
+        for (requests, responses) in [
+            (format!("{PLAIN}Content-Length: 16\r\n\r\n"), 1),
+            (format!("{UPGRADE}Content-Length: 16\r\n\r\n"), 1),
+            // The upgrade of an earlier request.
+            (format!("{UPGRADE}\r\n{PLAIN}Content-Length: 16\r\n\r\n"), 2),
+        ] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let driver = tokio::spawn(async move {
+                let config = crate::config::Config::default();
+                super::serve_client_connection(
+                    server,
+                    crate::test_support::local_client(),
+                    &config,
+                    |_req, _upgrades| async {
+                        Ok(http::Response::new(super::full_body(vec![0; BODY])))
+                    },
+                )
+                .await;
+            });
+            client.write_all(requests.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            client.read_to_end(&mut raw).await.unwrap();
+            let received: usize = raw.iter().map(|byte| usize::from(*byte == 0)).sum();
+            assert_eq!(received, responses * BODY, "{requests:?}");
+            // The late body is drained until the client closes.
+            assert!(!driver.is_finished(), "{requests:?}");
+            client.write_all(&[1; 16]).await.unwrap();
+            drop(client);
+            driver.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -3276,7 +3373,7 @@ mod tests {
         let before = crate::connect_tunnel::active_tunnels();
         let failed = crate::metrics::TUNNEL_TRANSFER_FAILED.get();
         let accepted = crate::metrics::TUNNEL_CONNECTS_TOTAL.get();
-        let (mut client, driver, mut done) = connect_server(tunnel_config());
+        let (mut client, driver) = connect_server(tunnel_config());
         client
             .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
             .await
@@ -3286,8 +3383,9 @@ mod tests {
         let mut body = Vec::new();
         client.read_to_end(&mut body).await.unwrap();
         assert_eq!(body, b"Upstream Error");
+        assert!(!driver.is_finished(), "a refusal drains early tunnel data");
+        drop(client);
         driver.await.unwrap();
-        assert!(done.recv().await.is_none());
         assert_eq!(crate::connect_tunnel::active_tunnels(), before);
         assert_eq!(crate::metrics::TUNNEL_TRANSFER_FAILED.get(), failed + 1);
         assert_eq!(crate::metrics::TUNNEL_CONNECTS_TOTAL.get(), accepted + 1);
