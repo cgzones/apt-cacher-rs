@@ -11,6 +11,11 @@ disallowed-methods = [
     { path = "std::fs::OpenOptions::new", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "tokio::fs::File::options", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "tokio::fs::OpenOptions::new", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
+    { path = "http::uri::Authority::port", reason = "reads an overflowing port such as `:65536` as no port and accepts a signed one such as `:+443`", replacement = "crate::uri_authority::port" },
+    { path = "http::uri::Authority::port_u16", reason = "reads an overflowing port such as `:65536` as no port and accepts a signed one such as `:+443`", replacement = "crate::uri_authority::port" },
+    { path = "http::Uri::port", reason = "reads an overflowing port such as `:65536` as no port and accepts a signed one such as `:+443`", replacement = "crate::uri_authority::port" },
+    { path = "http::Uri::port_u16", reason = "reads an overflowing port such as `:65536` as no port and accepts a signed one such as `:+443`", replacement = "crate::uri_authority::port" },
+    { path = "http_body_util::BodyExt::map_frame", reason = "`MapFrame` drops `size_hint`, so hyper loses the relayed `Content-Length`; use a wrapper that forwards it, e.g. `inspect_frame`" },
 ]
 allow-unwrap-in-tests = true
 semicolon-inside-block-ignore-singleline = true
