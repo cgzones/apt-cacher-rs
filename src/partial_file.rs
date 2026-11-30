@@ -220,7 +220,7 @@ impl PartialDownload {
                 Ok((tokio::fs::File::from_std(file), guard))
             })
             .await
-            .expect("partial resume preparation task failed"),
+            .unwrap_or_else(|err| Err(job_failed("prepare partial resume", err))),
             Self::Fresh(guard) => create_partial_file(guard, 0o640, initial).await,
             Self::Scratch => {
                 let path = CachePaths::global().scratch_file(filename);
@@ -391,7 +391,8 @@ enum PartialOpenError {
     /// A regular file whose link count is `nlink`, not one: resuming would
     /// write an inode other names share.
     HardLinked { nlink: u64, guard: TempPath },
-    /// Any other open/stat/seek failure, already counted.
+    /// Any other open/stat/seek failure, already counted, or a cancelled or
+    /// panicked open job ([`job_failed`]), which counts nowhere.
     Failed {
         failure: CacheError,
         guard: TempPath,
@@ -659,6 +660,13 @@ impl AsRef<Path> for TempPath {
 /// `tmp/` directory; `cache_layout::MAX_DEBNAME_LEN` reserves room for it.
 pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
 
+/// Runtime shutdown cancels a job spawned meanwhile. That fails the download,
+/// as with `tokio::fs`; a panic would abort a release build. Intentionally does
+/// not bump `CACHE_IO_FAILURE`: no file operation failed.
+fn job_failed(operation: &'static str, err: tokio::task::JoinError) -> CacheError {
+    CacheError::io(operation, std::io::Error::other(err))
+}
+
 /// Create a readable/writable temporary file with a unique extension.
 /// Splice demotion duplicates this descriptor to read the growing file without
 /// reopening its pathname.
@@ -714,7 +722,7 @@ pub(crate) async fn tokio_tempfile(
         }
     })
     .await
-    .expect("scratch file creation task failed")
+    .unwrap_or_else(|err| Err(job_failed("create temporary cache file", err)))
 }
 
 /// The `tmp/` sibling of the eventual rename target
@@ -830,7 +838,7 @@ async fn open_partial_file(
     let path = CachePath::clone(&guard);
     let result = tokio::task::spawn_blocking(move || file_ops(&path))
         .await
-        .expect("partial file open task failed");
+        .unwrap_or_else(|err| Err(FileOpsError::Failed(job_failed("open partial file", err))));
     match result {
         Ok(opened) => Ok((opened, guard)),
         Err(FileOpsError::NotFound) => {
@@ -913,7 +921,7 @@ async fn create_partial_file(
         Ok((tokio::fs::File::from_std(file), guard))
     })
     .await
-    .expect("partial file creation task failed")
+    .unwrap_or_else(|err| Err(job_failed("create partial cache file", err)))
 }
 
 #[cfg(test)]
@@ -1255,6 +1263,49 @@ mod tests {
             "the queued job replaced the leftover with a new partial"
         );
         assert!(!is_claimed(&path), "the finished job released the claim");
+    }
+
+    /// The runtime cancels a job a still running worker spawns during
+    /// shutdown.
+    #[test]
+    fn a_job_cancelled_by_shutdown_is_an_error() {
+        use crate::xattr_helpers::XattrValue as _;
+        use futures_util::FutureExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x.partial");
+        seed(&path, b"12345");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let _context = handle.enter();
+        let io_failure = metrics::CACHE_IO_FAILURE.get();
+
+        let scratch = tokio_tempfile(dir.path().join("volatile").into(), 0o640, None);
+        assert!(scratch.now_or_never().expect("cancelled").is_err());
+        assert!(matches!(
+            open_partial_file(claim(&path), None).now_or_never(),
+            Some(Err(PartialOpenError::Failed {
+                failure: _,
+                guard: _
+            }))
+        ));
+        let create = create_partial_file(TempPath::keeping(claim(&path), None), 0o640, None);
+        assert!(create.now_or_never().expect("cancelled").is_err());
+        let resume = PartialDownload::Resumable(ResumablePartial {
+            file: nofollow_options().read(true).open(&path).unwrap(),
+            guard: TempPath::keeping(claim(&path), None),
+            stored: UpstreamMetadata::default(),
+            offset: std::num::NonZero::new(5).unwrap(),
+            expected_total: None,
+            validator: ETag::parse("\"strong\"").unwrap().into_strong().unwrap(),
+        })
+        .into_target(Path::new("x.deb"), None);
+        assert!(resume.now_or_never().expect("cancelled").is_err());
+        assert!(!is_claimed(&path), "every failure released the claim");
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
     }
 
     #[tokio::test]
