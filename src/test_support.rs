@@ -234,20 +234,31 @@ pub(crate) async fn download_barrier(
     (active, barrier)
 }
 
-pub(crate) fn install_runtime_details() {
+fn runtime_details(config: crate::config::Config) -> crate::RuntimeDetails {
     use crate::{
-        config::Config, integrity::ChecksumRegistry, nonzero, verify_throttle::VerifyThrottle,
+        integrity::ChecksumRegistry, nonzero, verify_throttle::VerifyThrottle,
         web::host_gate::WebifHosts,
     };
 
-    crate::RUNTIMEDETAILS.get_or_init(|| crate::RuntimeDetails {
+    crate::RuntimeDetails {
         start_time: time::OffsetDateTime::UNIX_EPOCH,
-        config: Config::default(),
+        config,
         cache_quota: CacheQuota::new(0, None),
         checksum_registry: ChecksumRegistry::new(nonzero!(1), Vec::new()),
         verify_throttle: VerifyThrottle::new(std::time::Duration::ZERO, std::time::Duration::ZERO),
         webif_hosts: WebifHosts::NONE,
-    });
+    }
+}
+
+pub(crate) fn install_runtime_details() {
+    crate::RUNTIMEDETAILS.get_or_init(|| runtime_details(crate::config::Config::default()));
+}
+
+/// Install `config` as the process-wide configuration. Works once per
+/// process; nextest gives each test its own.
+#[cfg(feature = "splice")]
+pub(crate) fn install_config(config: crate::config::Config) {
+    crate::RUNTIMEDETAILS.set(runtime_details(config)).unwrap();
 }
 
 /// Occupy the sole blocking worker until the returned sender is sent or dropped.

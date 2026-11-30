@@ -886,7 +886,8 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
     /// Record bytes just delivered to the client and feed them to both
     /// client checkers. Returns why the client is to be demoted when one of
     /// them tripped, `min_download_rate` first; the caller lands the batch
-    /// and hands the trigger to [`Self::request_demote`].
+    /// and hands the trigger to [`Self::request_demote`]. Never for the
+    /// client's last bytes, which leave nothing to hand over.
     ///
     /// Only a successful write feeds the floor. A parked write ticks the
     /// `min_download_rate` checker alone (`wait_writable_rated`), whose
@@ -900,6 +901,9 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
             .client_remaining
             .checked_sub(sent as u64)
             .expect("client_remaining tracks bytes still owed to the client");
+        if self.client_remaining == 0 {
+            return None;
+        }
 
         let below_min = self.client_rate_checker.as_mut().and_then(|rc| {
             rc.add(sent);
@@ -974,17 +978,20 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
     ///
     /// Slow upstream is the most common reason the client RC trips, so the
     /// upstream rate is checked first and its failure surfaces the root
-    /// cause instead of spinning up a doomed file-serve task. Only when the
-    /// upstream is healthy is the client really the bottleneck: accounting
-    /// is handed to the spawned task (its `async_sendfile_unfinished`
-    /// creates its own `ClientDownload`, so `ACTIVE_CLIENT_DOWNLOADS` stays
-    /// at 1 across the transition).
+    /// cause instead of spinning up a doomed file-serve task. Once the whole
+    /// body arrived, that check is skipped: failing would discard a complete
+    /// download. If no failure surfaces, the client is the bottleneck:
+    /// accounting is handed to the spawned task (its
+    /// `async_sendfile_unfinished` creates its own `ClientDownload`, so
+    /// `ACTIVE_CLIENT_DOWNLOADS` stays at 1 across the transition).
     fn maybe_demote(&mut self) -> Result<(), DownloadFailure> {
         let ClientStatus::DemoteRequested { client, trigger } = self.client_status else {
             return Ok(());
         };
 
-        self.check_upstream_rate()?;
+        if self.remaining > 0 {
+            self.check_upstream_rate()?;
+        }
 
         let demote_pos = self.client_file_pos;
         let demote_remaining = self.client_remaining;
@@ -2673,7 +2680,7 @@ mod tests {
             writer.install_buffer(1).unwrap(),
             &mut barrier,
             SpliceRangeFilter { skip: 2, send: 1 },
-            1,
+            2,
             None,
             &config,
         );
@@ -2710,6 +2717,7 @@ mod tests {
             "the client accounting is not handed off"
         );
 
+        assert_eq!(xfer.note_chunk(1), 1..2);
         let outcome = xfer.finish();
         assert!(
             matches!(
@@ -2825,6 +2833,53 @@ mod tests {
         assert_demotion_suffix(handle, peer).await;
     }
 
+    /// With the whole body received, a slow upstream window fails nothing:
+    /// the client is demoted and reads the rest from the complete file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_complete_body_is_not_failed_by_the_upstream_rate() {
+        use crate::nonzero;
+
+        install_runtime_details();
+        let scratch = ScratchFile::new();
+        let mut barrier = cache_barrier(&scratch.path).await;
+        let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
+        let (peer, client) = connected_tcp_pair().await;
+
+        let mut config = crate::config::Config::default();
+        config.min_download_rate = Some(nonzero!(1_000_000));
+        config.rate_check_timeframe = nonzero!(1);
+        let mut xfer = BodyTransfer::new(
+            BodyClient::Attached(&client, local_client()),
+            writer.install_pipes().unwrap(),
+            &mut barrier,
+            SpliceRangeFilter { skip: 0, send: 10 },
+            10,
+            None,
+            &config,
+        );
+        accumulate(xfer.cache.pipes_mut(), b"sentsuffix");
+        xfer.write_cache_only(10).await.unwrap();
+        xfer.flush().await.unwrap();
+        assert_eq!(xfer.note_chunk(10), 0..10);
+        assert!(xfer.check_upstream_rate().is_err(), "the window is armed");
+        let trigger = xfer
+            .note_client_bytes(4)
+            .expect("4 client bytes fall below the minimum");
+        xfer.request_demote(&client, trigger);
+        xfer.maybe_demote()
+            .expect("no upstream byte is left to be slow");
+
+        let delivery = match xfer.finish().client {
+            ClientEnd::Demoted(handle) => Some(handle),
+            ClientEnd::Served | ClientEnd::Absent | ClientEnd::Aborted(_) => None,
+        };
+        let handle = delivery.expect("the unsent bytes are the file-serve task's");
+        drop(client);
+
+        let _rename = barrier.begin_rename();
+        assert_demotion_suffix(handle, peer).await;
+    }
+
     #[test]
     fn demotion_floor_needs_a_peak_above_the_minimum_rate() {
         use crate::nonzero;
@@ -2860,14 +2915,14 @@ mod tests {
         config.rate_check_timeframe = nonzero!(1);
         let filter = SpliceRangeFilter {
             skip: 0,
-            send: 4_000,
+            send: 4_500,
         };
         let mut xfer = BodyTransfer::new(
             BodyClient::Attached(&client, local_client()),
             writer.install_buffer(4_000).unwrap(),
             &mut barrier,
             filter,
-            4_000,
+            4_500,
             NonZero::new(8 * 1_000_000),
             &config,
         );
@@ -2890,6 +2945,10 @@ mod tests {
             trigger.to_string(),
             "the client read 2.00kB/s over the last 1.00s, below the demotion floor of 1.00MB/s (1/8 of the mirror's peak throughput of 8.00MB/s)"
         );
+        assert!(
+            xfer.note_client_bytes(500).is_none(),
+            "a fully served client has nothing to demote"
+        );
         drop(xfer);
 
         let mut xfer = BodyTransfer::new(
@@ -2897,7 +2956,7 @@ mod tests {
             writer.install_buffer(4_000).unwrap(),
             &mut barrier,
             filter,
-            4_000,
+            4_500,
             NonZero::new(8 * 1_000_000),
             &config,
         );

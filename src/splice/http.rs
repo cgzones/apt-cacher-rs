@@ -616,15 +616,18 @@ fn upstream_read_timeout(timeout: Duration) -> UpstreamError {
 }
 
 /// The upstream half of every body reader below: one read under the
-/// `http_timeout` deadline, counted, optionally capped ([`Self::capped`]) and
-/// gated on the mirror rate. A `0` (EOF) passes no check and is the caller's
-/// to interpret.
+/// `http_timeout` deadline, counted and optionally capped
+/// ([`Self::capped`]). The mirror rate is judged before each read, as in the
+/// body loops: the bytes a read brings never fail it, only the read after
+/// it; see [`Self::until_eof`] for a body only its EOF completes. A `0` (EOF)
+/// is the caller's to interpret.
 struct UpstreamReader {
     /// `None` when `min_download_rate` is disabled.
     rate_checker: Option<RateChecker>,
     http_timeout: Duration,
     phase: &'static str,
     cap: Option<RelayCap>,
+    until_eof: bool,
 }
 
 struct RelayCap {
@@ -639,11 +642,20 @@ impl UpstreamReader {
             http_timeout: config.http_timeout,
             phase,
             cap: None,
+            until_eof: false,
         }
     }
 
-    /// Fail the read that takes the body past `max_bytes`. Checked before
-    /// the rate gate, so a read crossing both reports the cap.
+    /// The body ends at EOF, so it may be complete already: too low a rate
+    /// fails only a read that brings more data.
+    fn until_eof(self) -> Self {
+        Self {
+            until_eof: true,
+            ..self
+        }
+    }
+
+    /// Fail the read that takes the body past `max_bytes`.
     fn capped(self, max_bytes: usize) -> Self {
         Self {
             cap: Some(RelayCap {
@@ -658,6 +670,13 @@ impl UpstreamReader {
         &mut self,
         read: impl Future<Output = std::io::Result<usize>>,
     ) -> Result<usize, UpstreamError> {
+        let too_slow = self.rate_checker.as_ref().and_then(RateChecker::check_fail);
+        if let Some(rate) = too_slow
+            && !self.until_eof
+        {
+            return Err(UpstreamError::rate(rate));
+        }
+
         let n = match tokio::time::timeout(self.http_timeout, read).await {
             Ok(result) => result.map_err(|error| UpstreamError::io(self.phase, error))?,
             Err(_timeout @ tokio::time::error::Elapsed { .. }) => {
@@ -679,11 +698,11 @@ impl UpstreamReader {
             }
         }
 
+        if let Some(rate) = too_slow {
+            return Err(UpstreamError::rate(rate));
+        }
         if let Some(rate_checker) = self.rate_checker.as_mut() {
             rate_checker.add(n);
-            if let Some(rate) = rate_checker.check_fail() {
-                return Err(UpstreamError::rate(rate));
-            }
         }
         Ok(n)
     }
@@ -703,7 +722,7 @@ async fn forward_upstream_body(
     let config = global_config();
     let mut reader = UpstreamReader::new(config, "body forward");
     if length.is_none() {
-        reader = reader.capped(max_bytes);
+        reader = reader.capped(max_bytes).until_eof();
     }
     // No larger than the body when its length is known: most relayed bodies
     // are small error pages, which need no full read buffer.
@@ -1148,7 +1167,7 @@ async fn read_body_to_vec_until_eof(
     let size = (prefix.len() + 4096).min(max_bytes.saturating_add(1));
     let mut body = Vec::with_capacity(size);
     body.extend_from_slice(prefix);
-    let mut reader = UpstreamReader::new(global_config(), "volatile body buffering");
+    let mut reader = UpstreamReader::new(global_config(), "volatile body buffering").until_eof();
 
     loop {
         if body.len() > max_bytes {
@@ -1490,6 +1509,87 @@ mod tests {
             .expect("should parse");
         assert_eq!(resp.etag.as_deref(), Some("not-a-valid-etag"));
         assert_eq!(resp.last_modified.as_deref(), Some("not a date"));
+    }
+
+    #[tokio::test]
+    async fn a_body_is_rate_checked_only_while_incomplete() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut config = Config::default();
+        config.min_download_rate = Some(crate::nonzero!(1_000_000));
+        config.rate_check_timeframe = crate::nonzero!(1);
+        crate::test_support::install_config(config);
+
+        // `then` follows as a read of its own, an empty one as the EOF.
+        for (framing, wire, then, complete) in [
+            (BodyFraming::ContentLength(1), b"x".as_slice(), None, true),
+            (BodyFraming::Chunked, b"1\r\nx\r\n0\r\n\r\n", None, true),
+            (BodyFraming::CloseDelimited, b"x", Some(""), true),
+            (BodyFraming::ContentLength(2), b"x", None, false),
+            (BodyFraming::Chunked, b"1\r\nx\r\n", None, false),
+            (BodyFraming::CloseDelimited, b"x", Some("y"), false),
+        ] {
+            for relay in [false, true] {
+                let (mut peer, stream) = crate::test_support::connected_tcp_pair().await;
+                let (mut receiver, client) = crate::test_support::connected_tcp_pair().await;
+                let upstream = ResponseBody::new(
+                    UpstreamConn::Tcp(stream),
+                    crate::config::ClientHost::new("127.0.0.1").unwrap(),
+                    peer.local_addr().unwrap().port(),
+                    false,
+                );
+                let arrived = metrics::BYTES_DOWNLOADED_UPSTREAM.get() + wire.len() as u64;
+                let transfer = async {
+                    if relay {
+                        framing
+                            .relay_to_client(
+                                upstream,
+                                &client,
+                                ConnectionVersion::Http11,
+                                &[],
+                                1024,
+                            )
+                            .await
+                            .map(|_relayed| ())
+                    } else {
+                        framing
+                            .read_to_vec(upstream, &[], 1024)
+                            .await
+                            .map(|body| assert_eq!(body, b"x"))
+                            .map_err(DeliveryFailure::from)
+                    }
+                };
+                let fed = async {
+                    peer.write_all(wire).await.unwrap();
+                    let Some(then) = then else { return };
+                    while metrics::BYTES_DOWNLOADED_UPSTREAM.get() < arrived {
+                        tokio::task::yield_now().await;
+                    }
+                    if then.is_empty() {
+                        peer.shutdown().await.unwrap();
+                    } else {
+                        peer.write_all(then.as_bytes()).await.unwrap();
+                    }
+                };
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(transfer, fed)
+                })
+                .await
+                .expect("the transfer ends");
+                let too_slow =
+                    matches!(&result, Err(DeliveryFailure::Upstream(err)) if err.is_rate());
+                assert!(
+                    if complete { result.is_ok() } else { too_slow },
+                    "{framing:?}, relay: {relay}: {result:?}"
+                );
+                if relay {
+                    drop(client);
+                    let mut relayed = Vec::new();
+                    receiver.read_to_end(&mut relayed).await.unwrap();
+                    assert_eq!(relayed, wire, "what arrived was relayed: {framing:?}");
+                }
+            }
+        }
     }
 
     #[test]
