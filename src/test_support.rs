@@ -59,16 +59,34 @@ pub(crate) fn passthrough_subject() -> crate::accounted_body::Subject {
 
 /// Collect the levels of every event emitted while `f` runs.
 pub(crate) fn levels_during(f: impl FnOnce()) -> Vec<tracing::Level> {
+    events_during(f)
+        .into_iter()
+        .map(|(level, _)| level)
+        .collect()
+}
+
+/// Collect the level and message of every event emitted while `f` runs.
+pub(crate) fn events_during(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
     use std::sync::Arc;
 
     use parking_lot::Mutex;
     use tracing::{
         Event, Metadata, Subscriber,
+        field::{Field, Visit},
         span::{Attributes, Id, Record},
     };
 
-    struct Levels(Mutex<Vec<tracing::Level>>);
-    impl Subscriber for Levels {
+    struct Message(String);
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    struct Events(Mutex<Vec<(tracing::Level, String)>>);
+    impl Subscriber for Events {
         fn enabled(&self, _: &Metadata<'_>) -> bool {
             true
         }
@@ -78,17 +96,19 @@ pub(crate) fn levels_during(f: impl FnOnce()) -> Vec<tracing::Level> {
         fn record(&self, _: &Id, _: &Record<'_>) {}
         fn record_follows_from(&self, _: &Id, _: &Id) {}
         fn event(&self, event: &Event<'_>) {
-            self.0.lock().push(*event.metadata().level());
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().push((*event.metadata().level(), message.0));
         }
         fn enter(&self, _: &Id) {}
         fn exit(&self, _: &Id) {}
     }
 
-    let levels = Arc::new(Levels(Mutex::new(Vec::new())));
-    let guard = tracing::subscriber::set_default(Arc::clone(&levels));
+    let events = Arc::new(Events(Mutex::new(Vec::new())));
+    let guard = tracing::subscriber::set_default(Arc::clone(&events));
     f();
     drop(guard);
-    levels.0.lock().clone()
+    events.0.lock().clone()
 }
 
 /// Occupy the sole blocking worker until the returned sender is sent or dropped.

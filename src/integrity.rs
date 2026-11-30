@@ -63,6 +63,7 @@ use crate::{
     guards::DownloadWriteLease,
     humanfmt::HumanFmt,
     index_parser::{self, Digest, HashAlgo, ReleaseHeader, StanzaStream, StreamedDigest},
+    log_once::{KeyedGate, Logged},
     log_value::LogPathExt as _,
     metrics,
     mirror_indexes::{self, SuiteIndex},
@@ -1823,6 +1824,10 @@ async fn ingest_cached_suite(
     restored.into_iter().filter(|&done| done).count()
 }
 
+/// Keyed by path: several digests, scopes, suites and restarts can try one
+/// file.
+static NON_REGULAR_INDEX_GATE: KeyedGate = KeyedGate::new(1024);
+
 /// How often [`ingest_cached_suite`] starts a suite over after its
 /// `Release` was superseded; each restart re-reads the cached files.
 const SUITE_RESTARTS: usize = 2;
@@ -1930,17 +1935,37 @@ async fn restore_suite(
                 }
                 // A commit replacing the file after this check brings its
                 // own verification and ingest.
-                if matches!(
-                    verify_cache_file(path.clone(), digest.clone()).await,
-                    Verdict::Match
-                ) {
-                    let kind = IngestKind::Packages { compression };
-                    if ingest_awaited(registry, &kind, mirror, &path, buffer_size, Some(stamp))
-                        .await
-                    {
-                        *done = true;
-                        continue 'scope;
+                match verify_cache_file(path.clone(), digest.clone()).await {
+                    Verdict::Match => {
+                        let kind = IngestKind::Packages { compression };
+                        if ingest_awaited(registry, &kind, mirror, &path, buffer_size, Some(stamp))
+                            .await
+                        {
+                            *done = true;
+                            continue 'scope;
+                        }
                     }
+                    Verdict::IoError(err) => error!(
+                        "Failed to verify cached index {path} against its {} digest; not using it to register digests at startup:  {}",
+                        digest.algo().as_str(),
+                        ErrorReport(&err)
+                    ),
+                    Verdict::NonRegular => {
+                        let _logged = Logged::warn_once_or_info_keyed(
+                            &NON_REGULAR_INDEX_GATE,
+                            &path.to_string(),
+                            format_args!(
+                                "Cached index {path} is not a regular file; not using it to register digests at startup"
+                            ),
+                        );
+                    }
+                    // Stale, replaced or absent.
+                    Verdict::Mismatch {
+                        computed: _,
+                        size: _,
+                    }
+                    | Verdict::Raced
+                    | Verdict::Vanished => {}
                 }
             }
         }
@@ -2658,7 +2683,7 @@ impl PendingDigests {
 mod tests {
     use super::*;
     use crate::fs_open::nofollow_options;
-    use crate::test_support::{gzip, structured_mirror};
+    use crate::test_support::{events_during, gzip, structured_mirror};
     use std::io::Write as _;
     use std::path::PathBuf;
 
@@ -3485,6 +3510,79 @@ mod tests {
             let lookup = reg.lookup("deb.debian.org", "debian", "hello_1.0_amd64.deb");
             assert_eq!(lookup, registered.then_some(deb_sha), "{label}");
             assert_eq!(ingested, usize::from(registered), "{label}");
+        }
+    }
+
+    /// Two scopes list one digest, so each by-hash problem is met twice.
+    #[test]
+    fn a_restart_reports_only_unreadable_and_non_regular_indexes() {
+        use tracing::Level;
+
+        type Seed = fn(&Path, &Path);
+        let cases: [(&str, Seed, &[Level]); 4] = [
+            (
+                "non-regular",
+                |by_hash, _| std::fs::create_dir_all(by_hash).expect("mkdir"),
+                &[Level::WARN, Level::INFO],
+            ),
+            (
+                // Its directory is a file: ENOTDIR, also for root.
+                "unreadable",
+                |by_hash, _| std::fs::write(by_hash.parent().expect("parent"), b"").expect("write"),
+                &[Level::ERROR, Level::ERROR],
+            ),
+            (
+                "stale",
+                |_, by_name| std::fs::write(by_name, b"stale").expect("write"),
+                &[],
+            ),
+            ("absent", |_, _| {}, &[]),
+        ];
+        let hex = "11".repeat(32);
+        let mirror = structured_mirror("restart-report.test", "debian");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        for (label, seed, expected) in cases {
+            let root = tempfile::tempdir().expect("tempdir");
+            let cache = CachePaths::new(root.path());
+            let entry =
+                |layout, leaf: &str| cache.entry_file(layout, mirror.site(), Path::new(leaf));
+            let release = entry(CacheLayout::Dists, "sid_InRelease");
+            std::fs::create_dir_all(release.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &release,
+                format!(
+                    "Origin: Test\nSHA256:\n {hex} 1 main/binary-amd64/Packages\n {hex} 1 main/binary-arm64/Packages\n"
+                ),
+            )
+            .expect("write");
+            let by_hash = entry(CacheLayout::DistsByHash, &hex);
+            seed(
+                &by_hash,
+                &entry(CacheLayout::Dists, "sid_main_binary-amd64_Packages"),
+            );
+
+            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+            let mut events = events_during(|| {
+                runtime.block_on(ingest_cached_suite(
+                    &reg,
+                    cache,
+                    &mirror,
+                    "sid",
+                    &[("main", "binary-amd64"), ("main", "binary-arm64")],
+                    64 * 1024,
+                ));
+            });
+            events.retain(|&(level, _)| level <= Level::INFO);
+            let levels: Vec<_> = events.iter().map(|&(level, _)| level).collect();
+            assert_eq!(levels, expected, "{label}");
+            for (level, message) in events {
+                assert!(message.contains(&by_hash.to_string()), "{message}");
+                if level == Level::ERROR {
+                    assert!(message.contains("Not a directory"), "{message}");
+                }
+            }
         }
     }
 

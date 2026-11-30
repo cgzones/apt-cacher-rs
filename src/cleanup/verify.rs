@@ -137,8 +137,8 @@ fn hash_and_compare(
     // lstat, so a symlink planted at `path` after the open cannot point at a
     // file whose identity happens to match.
     //
-    // A stat failure (e.g. another cleanup task already unlinked the file)
-    // must not fall through to `Mismatch`: that would emit a false
+    // An unlinked file (e.g. by another cleanup task) or a failed stat must
+    // not fall through to `Mismatch`: that would emit a false
     // checksum-corruption warn and attempt a doomed `remove_file`.
     match std::fs::symlink_metadata(path) {
         Ok(post_meta) if FileIdentity::of(&post_meta) != pre_identity => Verdict::Raced,
@@ -146,6 +146,7 @@ fn hash_and_compare(
             computed,
             size: pre_size,
         },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Verdict::Vanished,
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
             Verdict::IoError(err)
@@ -266,6 +267,21 @@ mod tests {
             verify_file_sync(&missing, &sha256(&[0u8; 32])),
             Verdict::Vanished
         ));
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
+    }
+
+    #[test]
+    fn a_mismatching_file_unlinked_after_its_open_vanished() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Packages");
+        std::fs::write(&path, b"stale").expect("write");
+        let file = std::fs::File::open(&path).expect("open");
+        let identity = FileIdentity::of(&file.metadata().expect("stat"));
+        std::fs::remove_file(&path).expect("unlink");
+
+        let io_failure = metrics::CACHE_IO_FAILURE.get();
+        let verdict = hash_and_compare(file, &path, identity, &sha256(&[0u8; 32]));
+        assert!(matches!(verdict, Verdict::Vanished), "{verdict:?}");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
     }
 
