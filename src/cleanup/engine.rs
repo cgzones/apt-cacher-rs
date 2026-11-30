@@ -251,18 +251,23 @@ pub(super) async fn run_mirror_units(
         read_self_origins(&appstate, &mirror).await
     };
 
-    let ctx = MirrorCtx {
-        mirror: &mirror,
-        appstate: &appstate,
-        config,
-        self_origins: self_origins.as_deref(),
-        now,
-    };
-
     let mut totals = UnitStats::default();
     let mut failed_units = 0;
 
+    // A structured row also has flat units. Build their shared key once
+    // and keep the original mirror for the database and structured units.
+    let flat = mirror.as_flat();
     for unit in &units {
+        let ctx = MirrorCtx {
+            mirror: match unit.mirror_kind() {
+                Some(MirrorKind::Flat) => &flat,
+                Some(MirrorKind::Structured) | None => &mirror,
+            },
+            appstate: &appstate,
+            config,
+            self_origins: self_origins.as_deref(),
+            now,
+        };
         match run_unit(unit, &ctx).await {
             Ok(unit_stats) => {
                 failed_units += u64::from(unit_stats.failed());
@@ -284,8 +289,11 @@ pub(super) async fn run_mirror_units(
     }
 }
 
-/// Everything a unit needs that is fixed for the whole mirror.
+/// Everything a unit needs besides its payload; only `mirror` differs
+/// between the units of one row.
 struct MirrorCtx<'a> {
+    /// Of the kind the serve path keys the unit's entries with
+    /// ([`CleanupUnit::mirror_kind`]).
     mirror: &'a Mirror,
     appstate: &'a AppState,
     config: &'a Config,

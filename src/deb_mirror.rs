@@ -85,6 +85,16 @@ impl Mirror {
         self.kind
     }
 
+    /// Flat requests keep their own cache identity even after a structured
+    /// request has upgraded the shared database row.
+    #[must_use]
+    pub(crate) fn as_flat(&self) -> Self {
+        Self {
+            kind: MirrorKind::Flat,
+            ..self.clone()
+        }
+    }
+
     #[must_use]
     pub(crate) fn format_authority(&self) -> &str {
         // Fast path: no allocation needed for DNS/IPv4 hosts without a port.

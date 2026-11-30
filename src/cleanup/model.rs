@@ -91,6 +91,20 @@ impl CleanupUnit {
             Self::ByHash(_) | Self::Metadata(_) | Self::Partials(_) => false,
         }
     }
+
+    /// The serve path keys entries by the tree's layout. A row can latch
+    /// to `Structured` while its flat files keep the `Flat` kind.
+    /// `None` for `tmp/`, whose files are in no keyed store.
+    #[must_use]
+    pub(super) const fn mirror_kind(&self) -> Option<MirrorKind> {
+        let layout = match self {
+            Self::Reconcile(unit) => unit.facet.cache_layout(),
+            Self::ByHash(unit) => unit.layout,
+            Self::Metadata(unit) => unit.layout,
+            Self::Partials(_) => return None,
+        };
+        Some(layout.mirror_kind())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -882,6 +896,22 @@ mod tests {
                 skip_subdirs: &[SUBDIR_FLAT_BYHASH, SUBDIR_TMP],
                 boundaries: nested,
             }
+        );
+    }
+
+    #[test]
+    fn a_unit_is_keyed_by_the_kind_of_its_tree_not_of_its_row() {
+        let entry = test_entry("repo.example", "debian", MirrorKind::Structured);
+        let kinds: Vec<_> = classify_mirror(&entry, Vec::new(), &test_config("/cache"))
+            .iter()
+            .map(CleanupUnit::mirror_kind)
+            .collect();
+        let (structured, flat) = (Some(MirrorKind::Structured), Some(MirrorKind::Flat));
+        assert_eq!(
+            kinds,
+            [
+                None, None, structured, flat, structured, flat, structured, flat
+            ]
         );
     }
 
