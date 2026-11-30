@@ -1339,7 +1339,13 @@ async fn download_file_worker(
                 .into());
             }
             writer.write(chunk).await?;
-            barrier.ping_batched(count);
+            if barrier.ping_due(count) {
+                // The bytes may still sit in the buffer or in tokio's
+                // queued write; a reader woken now would find none of them
+                // and wait for the next ping.
+                writer.flush().await?;
+                barrier.ping();
+            }
         }
     }
     match content_length {

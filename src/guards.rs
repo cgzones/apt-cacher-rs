@@ -443,18 +443,33 @@ impl DownloadBarrier {
             .expect("every sink consumes the instance")
     }
 
-    /// Accumulate `bytes` and ping receivers once `PING_BATCH_THRESHOLD` is
-    /// crossed. The very first ping is sent unbatched: the originating client
-    /// reads the partial file itself, so a download smaller than the
-    /// threshold would otherwise deliver its first byte only when finished.
-    pub(crate) fn ping_batched(&mut self, bytes: u64) {
+    /// Accumulate `bytes`; whether a ping is due: `PING_BATCH_THRESHOLD` is
+    /// crossed, or none was sent yet. The very first ping is unbatched: the
+    /// originating client reads the partial file itself, so a download
+    /// smaller than the threshold would otherwise deliver its first byte
+    /// only when finished.
+    #[must_use]
+    pub(crate) fn ping_due(&mut self, bytes: u64) -> bool {
         /// Roughly 1 MiB; tunes between wake-up overhead and joiner latency.
         const PING_BATCH_THRESHOLD: u64 = 1024 * 1024;
 
         let data = self.data_mut();
         data.bytes_since_ping = data.bytes_since_ping.saturating_add(bytes);
-        if !data.pinged_once.get() || data.bytes_since_ping >= PING_BATCH_THRESHOLD {
-            data.internal_ping();
+        !data.pinged_once.get() || data.bytes_since_ping >= PING_BATCH_THRESHOLD
+    }
+
+    /// Wake the readers of the growing file. They read it on waking, so
+    /// every byte counted so far must already be readable there.
+    pub(crate) fn ping(&mut self) {
+        self.data_mut().internal_ping();
+    }
+
+    /// [`Self::ping_due`] then [`Self::ping`], for a writer whose bytes are
+    /// in the file as soon as it counts them.
+    #[cfg(feature = "splice")]
+    pub(crate) fn ping_batched(&mut self, bytes: u64) {
+        if self.ping_due(bytes) {
+            self.ping();
         }
     }
 
