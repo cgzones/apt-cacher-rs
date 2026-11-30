@@ -12,6 +12,14 @@
 * cache package list files and prefetch them every 30min?
 * add option to import packages locally
 
+* return an error instead of panicking (a release build aborts) when runtime shutdown cancels an awaited job:
+  - `TempPath::renew` in *src/partial_file.rs* (its guard moves into the job, so a lost job loses it)
+  - `discard_partial` in *src/guards.rs* (the partial's guard and the write lease move into the job)
+  - `pwrite_buf_to_file` and `drain_pipe_to_file` in *src/splice/body.rs*
+  - `sendfile_chunk_loop` in *src/sendfile_conn.rs*
+  - `request_with_retry`'s scheme-probe task in *src/hyper_conn.rs*
+  - `sweep_candidates` in *src/cleanup/sweep.rs* (`JoinError::into_panic()` panics on a cancelled job)
+
 * cleanups deferred because they require Rust 1.100 (released 2026-11-12) as minimum compiler:
   - `str::trim_prefix()` / `str::trim_suffix()` instead of `s.strip_prefix(..).unwrap_or(s)`
     (*src/http_etag.rs*, *src/request_dispatch.rs*, *src/web/host_gate.rs*, *src/deb_mirror.rs*)
