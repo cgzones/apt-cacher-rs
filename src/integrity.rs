@@ -372,7 +372,7 @@ pub(crate) struct ChecksumRegistry {
     /// Behind a lock of its own: every index cache-hit touch reads an epoch
     /// ([`Self::scope_epoch`]), and must not wait out an eviction pass,
     /// which runs under `inner`. Lock order: `inner`, then `epochs`, then
-    /// `date_losses` (`evict` and `footprint` take more than one).
+    /// `date_losses`.
     epochs: Mutex<EvictionEpochs>,
     /// The same bookkeeping, bumped only when `evict` removes a scope that
     /// held `Release` dates: what the startup pass's restore guard reads
