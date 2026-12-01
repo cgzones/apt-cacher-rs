@@ -53,18 +53,33 @@ pub(crate) struct TargetMetadata {
     pub(crate) expected_size: Option<u64>,
 }
 
-impl TargetMetadata {
-    fn write(&self, file: &std::fs::File, path: &Path, target: TargetFile) {
-        if xattr_helpers::xattr_supported() {
-            write_upstream_metadata_blocking(
-                file,
-                path,
-                &self.validators,
-                self.expected_size,
-                target,
-            );
-        }
+/// Hand over a target file acquired in a blocking job, persisting `initial`
+/// in that same job first.
+fn finish_target(
+    file: std::fs::File,
+    guard: TempPath,
+    initial: Option<TargetMetadata>,
+    target: TargetFile,
+) -> Result<DownloadTarget, CacheError> {
+    if let Some(TargetMetadata {
+        validators,
+        expected_size,
+    }) = initial
+        && xattr_helpers::xattr_supported()
+    {
+        write_upstream_metadata_blocking(&file, &guard, &validators, expected_size, target);
     }
+    DownloadTarget::new(file, guard)
+}
+
+/// Exclusively create the readable/writable file a download is written into.
+fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+    nofollow_options()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PARTIAL_FILE_MODE)
+        .open(path)
 }
 
 /// Tri-state of an in-progress download's partial-file handling.
@@ -217,10 +232,7 @@ impl PartialDownload {
                         format!("file has {nlink} hard links instead of one"),
                     ));
                 }
-                if let Some(initial) = initial {
-                    initial.write(&file, &guard, TargetFile::Resumed);
-                }
-                DownloadTarget::new(file, guard)
+                finish_target(file, guard, initial, TargetFile::Resumed)
             })
             .await
             .unwrap_or_else(|err| Err(job_failed("prepare partial resume", err))),
@@ -695,19 +707,10 @@ pub(crate) async fn create_scratch_file(
             );
 
             // A retry's `set_extension` replaces the name that collided.
-            match nofollow_options()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .mode(PARTIAL_FILE_MODE)
-                .open(&path)
-            {
+            match create_exclusive(&path) {
                 Ok(file) => {
                     let guard = TempPath::scratch(path);
-                    if let Some(initial) = initial {
-                        initial.write(&file, &guard, TargetFile::New);
-                    }
-                    return DownloadTarget::new(file, guard);
+                    return finish_target(file, guard, initial, TargetFile::New);
                 }
                 Err(err)
                     if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
@@ -830,19 +833,10 @@ async fn create_partial_file(
     guard: TempPath,
     initial: Option<TargetMetadata>,
 ) -> Result<DownloadTarget, CacheError> {
-    fn open(path: &Path) -> std::io::Result<std::fs::File> {
-        nofollow_options()
-            .create_new(true)
-            .write(true)
-            .read(true)
-            .mode(PARTIAL_FILE_MODE)
-            .open(path)
-    }
-
     fn file_ops(guard: &mut TempPath) -> Result<std::fs::File, CacheError> {
         // Open first: a missing parent or an existing leftover each allow one
         // recovery step before we retry exclusive creation.
-        match open(guard) {
+        match create_exclusive(guard) {
             Ok(file) => {
                 guard.set_on_disk(true);
                 return Ok(file);
@@ -874,7 +868,7 @@ async fn create_partial_file(
                 ));
             }
         }
-        let file = open(guard)
+        let file = create_exclusive(guard)
             .map_err(|err| CacheError::counted_io("create partial cache file", guard, err))?;
         guard.set_on_disk(true);
         Ok(file)
@@ -885,10 +879,7 @@ async fn create_partial_file(
     tokio::task::spawn_blocking(move || {
         let mut guard = guard;
         let file = file_ops(&mut guard)?;
-        if let Some(initial) = initial {
-            initial.write(&file, &guard, TargetFile::New);
-        }
-        DownloadTarget::new(file, guard)
+        finish_target(file, guard, initial, TargetFile::New)
     })
     .await
     .unwrap_or_else(|err| Err(job_failed("create partial cache file", err)))
