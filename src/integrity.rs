@@ -2280,7 +2280,8 @@ fn ingest_outcome(result: &std::io::Result<()>) -> Outcome {
 }
 
 /// Registry identity of an already-classified URI path. Routing validates
-/// fields before this boundary; decode the path once, after collapsing
+/// fields before this boundary, for cleanup's synthetic requests too
+/// (`DebnameKind::check_routed`); decode the path once, after collapsing
 /// redundant separators and dot segments. Release metadata paths are literal
 /// filesystem names and must never pass through this URI-only helper.
 fn registry_path_from_uri(raw_uri_path: &str) -> Cow<'_, str> {

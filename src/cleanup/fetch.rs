@@ -16,17 +16,18 @@
 use std::future::Future;
 
 use http::{StatusCode, Uri};
-use tracing::debug;
+use tracing::{debug, error};
 
 use crate::{
     AppState, Never,
     cache_layout::{ConnectionDetails, ResourceKind, dists_debname},
     client_info::ClientInfo,
-    deb_mirror::Mirror,
-    error::UpstreamFetchError,
+    deb_mirror::{Mirror, Origin, OriginFields},
+    error::{ErrorReport, UpstreamFetchError},
     limits::{PackagesCompression, PackagesInput},
     log_value::Quoted,
     precise_instant::PreciseInstant,
+    transfer_error::Severity,
 };
 
 #[cfg(not(feature = "hyper"))]
@@ -83,23 +84,82 @@ impl DebnameKind<'_> {
             Self::Flat => format!("flat_packages{}", fmt.extension()),
         }
     }
+
+    /// Fail `uri` unless the router would send a client's request for it to
+    /// this index. Cleanup's request skips `classify_request`, yet the commit
+    /// decodes the path assuming it ran (`registry_path_from_uri`), so a
+    /// database field the router never mints (`%FF`) would abort the daemon
+    /// there. The decoded fields must equal the raw ones: a valid escape
+    /// (`%41`) names an index other than the row's.
+    fn check_routed(&self, mirror: &Mirror, uri: &Uri) -> Result<(), FetchFailure> {
+        match self {
+            Self::OriginScoped {
+                distribution,
+                component,
+                architecture,
+            } => {
+                let routed = Origin::from_path(
+                    uri.path(),
+                    mirror.host().clone(),
+                    mirror.port(),
+                    &ClientInfo::new_cleanup(),
+                );
+                let matches = routed.is_some_and(
+                    |Origin {
+                         mirror: routed_mirror,
+                         fields:
+                             OriginFields {
+                                 distribution: routed_distribution,
+                                 component: routed_component,
+                                 architecture: routed_architecture,
+                             },
+                     }| {
+                        routed_mirror.path() == mirror.path()
+                            && routed_distribution == *distribution
+                            && routed_component == *component
+                            && routed_architecture == *architecture
+                    },
+                );
+                if matches {
+                    return Ok(());
+                }
+                error!(
+                    "Cleanup index URI `{uri}` does not name the index of its database row; not fetching that index"
+                );
+                Err(FetchFailure::InvalidIndexUri)
+            }
+            // Cached as `FlatMetadata`, whose commit neither verifies nor
+            // ingests by path.
+            Self::Flat => Ok(()),
+        }
+    }
 }
 
-/// Why a cleanup `Packages` fetch failed. `status` is the best-known status (a
-/// real upstream code, or a `BAD_GATEWAY` sentinel); `upstream` is `Some` only
-/// when the upstream fetch itself failed, and then carries the real transport
-/// reason for the log.
+/// Why a cleanup `Packages` fetch failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FetchFailure {
-    pub(crate) status: StatusCode,
-    pub(crate) upstream: Option<UpstreamFetchError>,
+pub(crate) enum FetchFailure {
+    /// An upstream status or the proxy's status for a failed fetch.
+    Status(StatusCode),
+    Upstream(UpstreamFetchError),
+    /// The URI could not be built or routed. The fetcher logged the cause.
+    InvalidIndexUri,
+}
+
+impl FetchFailure {
+    pub(super) const fn decision_severity(&self) -> Severity {
+        match self {
+            Self::InvalidIndexUri => Severity::Info,
+            Self::Status(_) | Self::Upstream(_) => Severity::Warn,
+        }
+    }
 }
 
 impl std::fmt::Display for FetchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.upstream {
-            Some(upstream) => upstream.fmt(f),
-            None => write!(f, "{}", self.status),
+        match self {
+            Self::Status(status) => status.fmt(f),
+            Self::Upstream(upstream) => upstream.fmt(f),
+            Self::InvalidIndexUri => StatusCode::INTERNAL_SERVER_ERROR.fmt(f),
         }
     }
 }
@@ -146,7 +206,11 @@ pub(super) async fn fetch_packages(
             origin_fields: None,
         };
         let name = Quoted(debname.index_name(compression));
-        fetch_format(conn_details, uri, compression, name, appstate)
+        let routed = debname.check_routed(mirror, &uri);
+        async move {
+            routed?;
+            fetch_format(conn_details, uri, compression, name, appstate).await
+        }
     })
     .await
 }
@@ -163,8 +227,20 @@ where
         PackagesCompression::Gz,
         PackagesCompression::Raw,
     ] {
-        let uri = Uri::try_from(format!("{base_uri}{}", compression.extension()))
-            .expect("cleanup index URI should be valid");
+        let uri_text = format!("{base_uri}{}", compression.extension());
+        let uri = match Uri::try_from(uri_text.as_str()) {
+            Ok(uri) => uri,
+            // A database row can hold bytes `Uri` refuses (a space); every
+            // format shares them, so the chain ends here.
+            Err(err) => {
+                error!(
+                    "Failed to build the cleanup index URI `{}`; not fetching that index:  {}",
+                    uri_text.escape_debug(),
+                    ErrorReport(&err)
+                );
+                return Err(FetchFailure::InvalidIndexUri);
+            }
+        };
 
         let status = match attempt(compression, uri.clone()).await? {
             IndexAnswer::Complete(index) => return Ok(index),
@@ -187,18 +263,12 @@ where
                 debug!(
                     "cleanup request {uri} failed with status code {status}; aborting the Packages format-fallback chain"
                 );
-                return Err(FetchFailure {
-                    status,
-                    upstream: None,
-                });
+                return Err(FetchFailure::Status(status));
             }
         };
     }
 
-    Err(FetchFailure {
-        status: last_missing,
-        upstream: None,
-    })
+    Err(FetchFailure::Status(last_missing))
 }
 
 #[cfg(feature = "hyper")]
@@ -226,10 +296,7 @@ mod via_hyper {
 
     /// The conservative failure of a 200 whose body could not be buffered whole;
     /// the cause was logged where it was observed.
-    const BODY_FAILURE: FetchFailure = FetchFailure {
-        status: StatusCode::BAD_GATEWAY,
-        upstream: None,
-    };
+    const BODY_FAILURE: FetchFailure = FetchFailure::Status(StatusCode::BAD_GATEWAY);
 
     pub(super) async fn fetch_format(
         conn_details: ConnectionDetails,
@@ -254,10 +321,7 @@ mod via_hyper {
         // synthetic 502 carrying the real reason as a response extension.
         // The download runner already logged it -- don't re-warn.
         if let Some(upstream) = response.extensions_mut().remove::<UpstreamFetchError>() {
-            return Err(FetchFailure {
-                status: StatusCode::BAD_GATEWAY,
-                upstream: Some(upstream),
-            });
+            return Err(FetchFailure::Upstream(upstream));
         }
 
         let status = response.status();
@@ -504,10 +568,7 @@ mod tests {
     use super::*;
 
     /// A 200 whose body could not be buffered whole.
-    const BODY_FAILURE: FetchFailure = FetchFailure {
-        status: StatusCode::BAD_GATEWAY,
-        upstream: None,
-    };
+    const BODY_FAILURE: FetchFailure = FetchFailure::Status(StatusCode::BAD_GATEWAY);
 
     #[test]
     fn debname_kind_derives_cache_and_index_names() {
@@ -590,10 +651,7 @@ mod tests {
         .await;
         assert_eq!(
             result,
-            Err(FetchFailure {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                upstream: None,
-            }),
+            Err(FetchFailure::Status(StatusCode::SERVICE_UNAVAILABLE)),
             "a non-missing status must not fall through to the next format"
         );
         assert_eq!(requested.len(), 2);
@@ -601,12 +659,9 @@ mod tests {
 
     #[tokio::test]
     async fn probe_formats_ends_on_a_failed_fetch_with_its_cause() {
-        let failure = FetchFailure {
-            status: StatusCode::BAD_GATEWAY,
-            upstream: Some(UpstreamFetchError {
-                reason: "connection error:  timed out".to_owned(),
-            }),
-        };
+        let failure = FetchFailure::Upstream(UpstreamFetchError {
+            reason: "connection error:  timed out".to_owned(),
+        });
         let (result, requested) = probe(vec![Err(failure.clone())]).await;
         assert_eq!(result, Err(failure));
         assert_eq!(requested.len(), 1);
@@ -617,6 +672,49 @@ mod tests {
         assert_eq!(requested.len(), 2);
     }
 
+    /// Escapes in a database row's fields or mirror path, which the router
+    /// never mints, fail the index instead of reaching the commit.
+    #[test]
+    fn check_routed_refuses_a_row_the_router_never_mints() {
+        let mirror = crate::test_support::structured_mirror("mirror", "debian");
+        let origin = |distribution| DebnameKind::OriginScoped {
+            distribution,
+            component: "main",
+            architecture: "binary-amd64",
+        };
+        let uri = |path: &str| Uri::try_from(format!("http://mirror/{path}")).unwrap();
+        let refused = Err(FetchFailure::InvalidIndexUri);
+
+        let clean = uri("debian/dists/sid/main/binary-amd64/Packages.xz");
+        assert_eq!(origin("sid").check_routed(&mirror, &clean), Ok(()));
+        // Invalid UTF-8 once decoded: the commit's `expect` would abort.
+        let invalid = uri("debian/dists/%FF/main/binary-amd64/Packages.xz");
+        assert_eq!(origin("%FF").check_routed(&mirror, &invalid), refused);
+        // Valid, but the router would name the index `sAd`.
+        let escaped = uri("debian/dists/s%41d/main/binary-amd64/Packages.xz");
+        assert_eq!(origin("s%41d").check_routed(&mirror, &escaped), refused);
+        let bad_mirror = crate::test_support::structured_mirror("mirror", "deb%FFian");
+        let in_mirror = uri("deb%FFian/dists/sid/main/binary-amd64/Packages.xz");
+        assert_eq!(origin("sid").check_routed(&bad_mirror, &in_mirror), refused);
+        // A flat index's commit never decodes its path.
+        let flat = uri("apt/Packages.xz");
+        assert_eq!(DebnameKind::Flat.check_routed(&mirror, &flat), Ok(()));
+    }
+
+    /// A database row `is_plain_relative_path` admits but `Uri` refuses (a
+    /// space) fails that index instead of panicking.
+    #[tokio::test]
+    async fn probe_formats_fails_an_invalid_uri_without_fetching() {
+        let mut requested = Vec::new();
+        let result = probe_formats("http://mirror/de bian/Packages", |_compression, uri| {
+            requested.push(uri);
+            async { Ok(IndexAnswer::Complete(())) }
+        })
+        .await;
+        assert_eq!(requested, Vec::<Uri>::new());
+        assert_eq!(result, Err(FetchFailure::InvalidIndexUri));
+    }
+
     #[tokio::test]
     async fn probe_formats_reports_the_last_missing_status() {
         let (result, requested) = probe(vec![
@@ -625,30 +723,18 @@ mod tests {
             Ok(status(StatusCode::GONE)),
         ])
         .await;
-        assert_eq!(
-            result,
-            Err(FetchFailure {
-                status: StatusCode::GONE,
-                upstream: None,
-            })
-        );
+        assert_eq!(result, Err(FetchFailure::Status(StatusCode::GONE)));
         assert_eq!(requested.len(), 3);
     }
 
     #[test]
     fn fetch_failure_display_prefers_upstream_reason() {
-        let with_upstream = FetchFailure {
-            status: StatusCode::BAD_GATEWAY,
-            upstream: Some(UpstreamFetchError {
-                reason: "connection error:  timed out".to_owned(),
-            }),
-        };
+        let with_upstream = FetchFailure::Upstream(UpstreamFetchError {
+            reason: "connection error:  timed out".to_owned(),
+        });
         assert_eq!(with_upstream.to_string(), "connection error:  timed out");
 
-        let status_only = FetchFailure {
-            status: StatusCode::NOT_FOUND,
-            upstream: None,
-        };
+        let status_only = FetchFailure::Status(StatusCode::NOT_FOUND);
         assert_eq!(status_only.to_string(), "404 Not Found");
     }
 }

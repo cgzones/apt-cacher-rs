@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use coarsetime::Clock;
 use hashbrown::HashMap;
-use tracing::{debug, error, info, trace, warn};
+use tracing::{debug, error, info, trace};
 
 use crate::{
     AppState,
@@ -20,6 +20,7 @@ use crate::{
     error::ErrorReport,
     humanfmt::HumanFmt,
     limits::RETENTION_TIME,
+    log_at,
     log_once::Logged,
     metrics,
     sqlite_error::SqlxErrorReport,
@@ -621,7 +622,7 @@ async fn run_reconcile_unit(
 
     let (spans, reason) = match decide_sweep(policy, &results) {
         SweepAction::Sweep { spans, reason } => (spans, reason),
-        // The resolver already emitted the per-origin warn.
+        // The resolver already logged the per-origin failure.
         SweepAction::Bail => {
             tally.bailed += 1;
             return Ok(tally);
@@ -629,7 +630,8 @@ async fn run_reconcile_unit(
     };
 
     if let SweepReason::AgeFallback { primary } = &reason {
-        warn!(
+        log_at!(
+            primary.decision_severity(),
             "Failed to fetch the flat Packages index for mirror {mirror} ({primary}); falling back to time-based retention over {}",
             HumanFmt::Time(spans.deb)
         );
@@ -1000,10 +1002,12 @@ async fn resolve_origin_packages_self(
             mirror,
             format_args!("the Packages index"),
             "skipping cleanup for this mirror",
-            |status| {
-                warn!(
-                    "Failed to fetch the Packages index for host {} path {} ({status}); skipping cleanup for mirror {mirror}",
-                    origin.host, origin.mirror_path
+            |failure| {
+                log_at!(
+                    failure.decision_severity(),
+                    "Failed to fetch the Packages index for host {} path {} ({failure}); skipping cleanup for mirror {mirror}",
+                    origin.host,
+                    origin.mirror_path
                 );
             },
         );

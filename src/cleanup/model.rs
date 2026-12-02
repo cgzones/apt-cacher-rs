@@ -330,10 +330,9 @@ pub(super) fn decide_sweep(policy: ReconcilePolicy, groups: &[GroupOutcome]) -> 
                 GroupOutcome::Complete | GroupOutcome::NotApplicable(_) => grace_sweep(),
                 // Quirk: a parse error falls back to age retention even when
                 // the root index reduced fine.
-                GroupOutcome::ParseError => age_sweep(FetchFailure {
-                    status: StatusCode::BAD_GATEWAY,
-                    upstream: None,
-                }),
+                GroupOutcome::ParseError => {
+                    age_sweep(FetchFailure::Status(StatusCode::BAD_GATEWAY))
+                }
                 // Only the root-segment group can have completed ahead of
                 // the co-located probe; its reference set then stands.
                 GroupOutcome::FetchFailed(primary) => {
@@ -495,10 +494,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn ff(code: u16) -> FetchFailure {
-        FetchFailure {
-            status: StatusCode::from_u16(code).expect("valid"),
-            upstream: None,
-        }
+        FetchFailure::Status(StatusCode::from_u16(code).expect("valid"))
     }
 
     /// The `Grace` decision both test policies produce (their grace is 1s).

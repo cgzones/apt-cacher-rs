@@ -150,12 +150,9 @@ fn reject_upstream_response(
 /// The failure of an upstream fetch no download runner owns: concluded by the
 /// caller, its report becomes the cause cleanup's decision log names.
 fn upstream_failure(reported: &UpstreamError) -> FetchFailure {
-    FetchFailure {
-        status: StatusCode::BAD_GATEWAY,
-        upstream: Some(UpstreamFetchError {
-            reason: ErrorReport(reported).to_string(),
-        }),
-    }
+    FetchFailure::Upstream(UpstreamFetchError {
+        reason: ErrorReport(reported).to_string(),
+    })
 }
 
 async fn cleanup_upstream_fetch(
