@@ -43,6 +43,7 @@ use serde::{Deserialize, Deserializer};
 use tracing::level_filters::LevelFilter;
 
 use crate::client_counter;
+use crate::fd_usage;
 use crate::humanfmt::HumanFmt;
 use crate::limits::VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER;
 use crate::nonzero;
@@ -1953,6 +1954,12 @@ impl Config {
             );
         }
 
+        let (soft_limit, _hard) = fd_usage::nofile_limit();
+        warnings.extend(client_counter::fd_limit_warning(
+            self.max_connections,
+            soft_limit,
+        ));
+
         if self.is_set("client_ipv6_prefix_len")
             && self.max_connections_per_client_ip.is_none()
             && (!self.https_tunnel_enabled
@@ -2987,8 +2994,14 @@ mod test {
         assert_eq!(parsed, Config::default());
         assert!(parsed.present.is_empty());
 
-        let warnings = Config::default().validate().expect("defaults validate");
-        assert!(warnings.is_empty(), "defaults must not warn: {warnings:?}");
+        let mut defaults = Config::default();
+        // Only a descriptor limit below the default cap may make them warn.
+        let expected: Vec<String> =
+            client_counter::fd_limit_warning(defaults.max_connections, fd_usage::nofile_limit().0)
+                .into_iter()
+                .collect();
+        let warnings = defaults.validate().expect("defaults validate");
+        assert_eq!(warnings, expected, "defaults must not warn otherwise");
     }
 
     #[test]

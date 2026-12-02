@@ -57,6 +57,22 @@ pub(crate) fn default_max_connections() -> NonZero<usize> {
     derive_max_connections(soft)
 }
 
+/// The configuration warning for a `max_connections` above the soft
+/// `RLIMIT_NOFILE` (`None`: unlimited or unreadable): every connection holds
+/// at least one descriptor, so the cap could never be reached.
+#[must_use]
+pub(crate) fn fd_limit_warning(
+    max_connections: Option<NonZero<usize>>,
+    soft_limit: Option<u64>,
+) -> Option<String> {
+    let (max, soft) = (max_connections?, soft_limit?);
+    (u64::try_from(max.get()).unwrap_or(u64::MAX) > soft).then(|| {
+        format!(
+            "max_connections ({max}) is above the file descriptor limit ({soft}), so the daemon runs out of descriptors before it reaches the cap; lower max_connections or raise the limit (LimitNOFILE= in the systemd unit)"
+        )
+    })
+}
+
 /// Which cap refused a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionCap {
@@ -282,6 +298,20 @@ mod tests {
     fn derived_cap_leaves_a_quarter_of_the_fd_limit() {
         assert_eq!(derive_max_connections(16 * 1024).get(), 12 * 1024);
         assert_eq!(derive_max_connections(1024).get(), 768);
+    }
+
+    #[test]
+    fn a_cap_above_the_fd_limit_warns() {
+        let cap = NonZero::new(1025);
+        let warning = fd_limit_warning(cap, Some(1024)).expect("a warning");
+        assert!(
+            warning.starts_with("max_connections (1025) is above the file descriptor limit (1024)"),
+            "{warning}"
+        );
+
+        assert_eq!(fd_limit_warning(cap, Some(1025)), None);
+        assert_eq!(fd_limit_warning(cap, None), None, "unlimited descriptors");
+        assert_eq!(fd_limit_warning(None, Some(1024)), None, "no cap");
     }
 
     #[test]
