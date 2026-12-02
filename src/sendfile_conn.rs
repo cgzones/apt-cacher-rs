@@ -784,9 +784,6 @@ fn handle_connect(client: ClientInfo, target: &str) -> ZeroCopyResult {
 /// Drive a policy-accepted CONNECT tunnel to completion, consuming the
 /// connection. The upstream is connected before `200 Connection Established`
 /// is sent, so an unreachable upstream gets a real `502 Bad Gateway`.
-///
-/// `TUNNEL_CONNECTS_TOTAL` is bumped up front (the CONNECT was accepted), so a
-/// connect failure's `TUNNEL_TRANSFER_FAILED` bump stays a subset of it.
 async fn run_connect_tunnel(
     stream: TcpStream,
     buf: BytesMut,
@@ -800,8 +797,6 @@ async fn run_connect_tunnel(
 
     let config = global_config();
 
-    metrics::TUNNEL_CONNECTS_TOTAL.increment();
-
     // A tunnel head carries no `Connection:` header, and any error answer
     // closes the connection.
     let conn = ClientConn::new(&stream, conn_version, ConnectionAction::Close);
@@ -810,7 +805,7 @@ async fn run_connect_tunnel(
         Ok(upstream) => upstream,
         Err(ConnectReject { status, msg }) => {
             if let Err(err) = conn.write_invalid(status, msg, None).await {
-                log_client_write_failure(client, "tunnel 502 response", &err);
+                log_client_write_failure(client, "tunnel refusal response", &err);
             } else {
                 graceful_close(&stream).await;
             }

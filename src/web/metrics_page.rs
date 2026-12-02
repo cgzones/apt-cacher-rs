@@ -1290,7 +1290,7 @@ fn build_tunnels_group(g: &mut Groups) {
         );
         t.count_tip(
             "Rejected (policy)",
-            "CONNECT requests refused because their port is outside https_tunnel_allowed_ports.",
+            "CONNECT requests refused because their port is outside https_tunnel_allowed_ports, or because the target is this proxy's own listener.",
             metrics::TUNNEL_REJECTED_POLICY.get(),
         );
         t.count_tip(

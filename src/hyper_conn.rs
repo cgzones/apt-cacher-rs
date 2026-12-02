@@ -2456,7 +2456,6 @@ async fn connect_response(
         Err(ConnectReject { status, msg }) => return quick_response_closing(status, msg),
     };
 
-    metrics::TUNNEL_CONNECTS_TOTAL.increment();
     let start = PreciseInstant::now();
     let upstream = match connect_upstream(config, &client, &target).await {
         Ok(upstream) => upstream,

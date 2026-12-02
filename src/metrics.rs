@@ -402,10 +402,12 @@ pub(crate) static PDIFF_REJECTED: Counter = Counter::new();
 /// `UNCACHEABLES_MAX`, the surplus equals the number of ring evictions.
 pub(crate) static UNCACHEABLE: Counter = Counter::new();
 
-/// HTTPS CONNECT tunnels accepted.
+/// HTTPS CONNECT tunnels accepted: past every policy check, the own-listener
+/// refusal after the dial included, whether or not the dial succeeded.
 pub(crate) static TUNNEL_CONNECTS_TOTAL: Counter = Counter::new();
-/// CONNECT tunnels rejected by the global tunnel-disabled flag or by the
-/// per-port allowlist. Mirror-allowlist denials are tracked separately as
+/// CONNECT tunnels rejected by the global tunnel-disabled flag, by the
+/// per-port allowlist or for reaching the proxy's own listener.
+/// Mirror-allowlist denials are tracked separately as
 /// `AUTHZ_REJECTED_TUNNEL_MIRROR`.
 pub(crate) static TUNNEL_REJECTED_POLICY: Counter = Counter::new();
 /// CONNECT tunnels rejected with 429 because their source IP already held

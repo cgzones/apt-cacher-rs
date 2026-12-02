@@ -15,10 +15,18 @@
 //! An established tunnel is torn down after `client_idle_timeout` without a
 //! byte in either direction: otherwise a parked CONNECT socket pins two fds
 //! and an upstream connection for as long as the peer likes.
+//!
+//! A tunnel that reaches this daemon's own listener is refused once dialled,
+//! whatever the lists permit: through it a proxy client would reach the web
+//! interface as a loopback client. Only the connected socket shows that (a
+//! listed name can resolve to any of this host's addresses), so the check
+//! cannot run before the dial; a port forwarded to the daemon through NAT
+//! escapes it.
 
 use core::num::NonZero;
 use std::{
     io::ErrorKind,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
@@ -39,7 +47,9 @@ use crate::{
     config::{Config, DomainName},
     error::{ErrorReport, is_peer_disconnect},
     humanfmt::HumanFmt,
-    limits, metrics,
+    limits,
+    main_loop::LISTEN_ADDR,
+    metrics,
     per_ip_counter::{PerIpCounter, PerIpPermit},
     upstream_dial, uri_authority, warn_once_or_debug, warn_once_or_info,
     write_stall::is_client_write_stall,
@@ -106,6 +116,11 @@ const INVALID_ADDRESS: ConnectReject = ConnectReject {
     msg: "Invalid CONNECT address",
 };
 
+const TARGET_NOT_PERMITTED: ConnectReject = ConnectReject {
+    status: StatusCode::FORBIDDEN,
+    msg: "HTTPS tunnel target not permitted",
+};
+
 /// Admission owns both the optional per-IP slot and the unconditional count.
 /// Backends retain this permit through upgrade, dialing, and the whole relay.
 pub(crate) struct TunnelPermit {
@@ -150,34 +165,57 @@ fn admit(config: &Config, client: &ClientInfo) -> Result<TunnelPermit, ConnectRe
     })
 }
 
-/// A failed dial is counted and logged here; the backend writes the 502.
+/// A failed dial, or one that reached this daemon's own listener, is counted
+/// and logged here; the backend writes the 502 or 403. The tunnel counts as
+/// accepted (`TUNNEL_CONNECTS_TOTAL`) here too, past the own-listener check,
+/// so a failed dial stays a subset of it and that refusal no part.
 pub(crate) async fn connect_upstream(
     config: &Config,
     client: &ClientInfo,
     target: &TunnelTarget,
 ) -> Result<TcpStream, ConnectReject> {
     let (host, port) = target.dial_addr();
-    let upstream = upstream_dial::connect(host, port, config.http_timeout)
-        .await
-        .map_err(|err| {
-            metrics::TUNNEL_TRANSFER_FAILED.increment();
-            if err.kind() == ErrorKind::TimedOut {
-                info!(
-                    "Tunnel connect to {target} for client {client} timed out after {}; returning 502:  {}",
-                    HumanFmt::Time(config.http_timeout),
-                    ErrorReport(&err)
-                );
-            } else {
-                warn_once_or_info!(
-                    "Failed to connect the tunnel to {target} for client {client}; returning 502:  {}",
-                    ErrorReport(&err)
-                );
-            }
-            ConnectReject {
-                status: StatusCode::BAD_GATEWAY,
-                msg: "Upstream Error",
-            }
-        })?;
+    let (upstream, peer, local) = async {
+        let upstream = upstream_dial::connect(host, port, config.http_timeout).await?;
+        let peer = upstream.peer_addr()?;
+        let local = upstream.local_addr()?;
+        Ok::<_, std::io::Error>((upstream, peer, local))
+    }
+    .await
+    .map_err(|err| {
+        metrics::TUNNEL_CONNECTS_TOTAL.increment();
+        metrics::TUNNEL_TRANSFER_FAILED.increment();
+        if err.kind() == ErrorKind::TimedOut {
+            info!(
+                "Tunnel connect to {target} for client {client} timed out after {}; returning 502:  {}",
+                HumanFmt::Time(config.http_timeout),
+                ErrorReport(&err)
+            );
+        } else {
+            warn_once_or_info!(
+                "Failed to connect the tunnel to {target} for client {client}; returning 502:  {}",
+                ErrorReport(&err)
+            );
+        }
+        ConnectReject {
+            status: StatusCode::BAD_GATEWAY,
+            msg: "Upstream Error",
+        }
+    })?;
+    // `LISTEN_ADDR` is set before the first accept; the configured address
+    // stands in only for a unit test that never bound one.
+    let listener = LISTEN_ADDR
+        .get()
+        .copied()
+        .unwrap_or_else(|| SocketAddr::from((config.bind_addr, config.bind_port.get())));
+    if reaches_own_listener(peer, local, listener, is_host_address) {
+        warn_once_or_info!(
+            "CONNECT target {target} from client {client} reaches this proxy's own listener at {peer}; rejecting the tunnel request with 403"
+        );
+        metrics::TUNNEL_REJECTED_POLICY.increment();
+        return Err(TARGET_NOT_PERMITTED);
+    }
+    metrics::TUNNEL_CONNECTS_TOTAL.increment();
     // TLS handshake records and HTTP headers are interactive; the tunnel
     // cannot coalesce them on the client's behalf.
     if config.upstream_tcp_nodelay
@@ -189,6 +227,53 @@ pub(crate) async fn connect_upstream(
         );
     }
     Ok(upstream)
+}
+
+/// Whether a socket connected from `local` to `peer` reached the daemon's
+/// `listener`. A listener bound to one address owns the port there only; a
+/// wildcard one owns it on every address of this host (an IPv4 one not for
+/// an IPv6 peer). The source address alone misses some: Linux dials a
+/// secondary IPv4 address from its subnet's primary one, so
+/// `is_host_address` is asked when the cheaper tests fail.
+fn reaches_own_listener(
+    peer: SocketAddr,
+    local: SocketAddr,
+    listener: SocketAddr,
+    is_host_address: impl FnOnce(IpAddr) -> bool,
+) -> bool {
+    let peer_ip = peer.ip().to_canonical();
+    let listen_ip = listener.ip().to_canonical();
+    peer.port() == listener.port()
+        && if listen_ip.is_unspecified() {
+            (listen_ip.is_ipv6() || peer_ip.is_ipv4())
+                && (peer_ip.is_loopback()
+                    || peer_ip == local.ip().to_canonical()
+                    || is_host_address(peer_ip))
+        } else {
+            peer_ip == listen_ip
+        }
+}
+
+/// Whether an interface of this host carries `ip`. A failed listing counts
+/// as yes: the tunnel is refused rather than possibly reaching the daemon.
+fn is_host_address(ip: IpAddr) -> bool {
+    match nix::ifaddrs::getifaddrs() {
+        Ok(addrs) => addrs
+            .filter_map(|ifa| ifa.address)
+            .filter_map(|addr| {
+                addr.as_sockaddr_in()
+                    .map(|v4| IpAddr::V4(v4.ip()))
+                    .or_else(|| addr.as_sockaddr_in6().map(|v6| IpAddr::V6(v6.ip())))
+            })
+            .any(|host| host.to_canonical() == ip),
+        Err(errno) => {
+            warn_once_or_info!(
+                "Failed to list this host's addresses to tell whether a CONNECT tunnel to {ip} reaches this proxy; treating it as one that does:  {}",
+                ErrorReport(&errno)
+            );
+            true
+        }
+    }
 }
 
 /// Validate a CONNECT request's authority against tunnel policy.
@@ -272,10 +357,7 @@ fn validate_connect_target(
         );
         metrics::AUTHZ_REJECTED_TUNNEL_MIRROR.increment();
         client_trouble::record(client, Trouble::MirrorRefused);
-        return Err(ConnectReject {
-            status: StatusCode::FORBIDDEN,
-            msg: "HTTPS tunnel target not permitted",
-        });
+        return Err(TARGET_NOT_PERMITTED);
     }
 
     Ok(TunnelTarget { host, port })
@@ -497,6 +579,95 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for IdleTracked<'_, S> {
 mod tests {
     use super::*;
     use crate::test_support::local_client;
+
+    #[test]
+    fn a_wildcard_listener_owns_its_port_on_loopback_and_the_local_address() {
+        let addr = |text: &str| text.parse::<SocketAddr>().expect("socket address");
+        let local = addr("192.0.2.7:40000");
+        for (listener, takes_ipv6) in [
+            ("[::]:3142", true),
+            ("0.0.0.0:3142", false),
+            ("[::ffff:0.0.0.0]:3142", false),
+        ] {
+            for (peer, own) in [
+                ("127.0.0.1:3142", true),
+                ("127.1.2.3:3142", true),
+                ("[::1]:3142", takes_ipv6),
+                ("[::ffff:127.0.0.1]:3142", true),
+                ("192.0.2.7:3142", true),
+                ("[::ffff:192.0.2.7]:3142", true),
+                ("127.0.0.1:443", false),
+                ("192.0.2.8:3142", false),
+            ] {
+                assert_eq!(
+                    reaches_own_listener(addr(peer), local, addr(listener), |_| false),
+                    own,
+                    "{peer} via {listener}"
+                );
+            }
+            let local = addr("[2001:db8::7]:40000");
+            assert_eq!(
+                reaches_own_listener(addr("[2001:db8::7]:3142"), local, addr(listener), |_| false),
+                takes_ipv6,
+                "own IPv6 address via {listener}"
+            );
+            // Linux dials a secondary IPv4 address from its subnet's primary
+            // one, so only the host's address list tells it is local.
+            let secondary = addr("192.0.2.9:3142");
+            let is_host = |ip: IpAddr| ip == secondary.ip();
+            assert!(
+                reaches_own_listener(secondary, addr("192.0.2.7:40000"), addr(listener), is_host),
+                "secondary address via {listener}"
+            );
+            assert!(!reaches_own_listener(
+                addr("192.0.2.10:3142"),
+                addr("192.0.2.7:40000"),
+                addr(listener),
+                is_host
+            ));
+        }
+    }
+
+    #[test]
+    fn the_host_address_list_has_loopback_but_no_documentation_address() {
+        assert!(is_host_address(IpAddr::from([127, 0, 0, 1])));
+        // TEST-NET-3: documentation only, never assigned to a host.
+        assert!(!is_host_address(IpAddr::from([203, 0, 113, 254])));
+    }
+
+    #[test]
+    fn a_bound_listener_owns_its_port_on_its_address_only() {
+        let addr = |text: &str| text.parse::<SocketAddr>().expect("socket address");
+        for (listener, local, peer, own) in [
+            ("127.0.0.1:3142", "127.0.0.1:40000", "127.0.0.1:3142", true),
+            (
+                "127.0.0.1:3142",
+                "127.0.0.1:40000",
+                "[::ffff:127.0.0.1]:3142",
+                true,
+            ),
+            (
+                "[::ffff:127.0.0.1]:3142",
+                "127.0.0.1:40000",
+                "127.0.0.1:3142",
+                true,
+            ),
+            ("127.0.0.1:3142", "127.0.0.2:40000", "127.0.0.2:3142", false),
+            ("127.0.0.1:3142", "127.0.0.1:40000", "[::1]:3142", false),
+            ("127.0.0.1:3142", "127.0.0.1:40000", "127.0.0.1:443", false),
+            ("[::1]:3142", "[::1]:40000", "[::1]:3142", true),
+            ("[::1]:3142", "127.0.0.1:40000", "127.0.0.1:3142", false),
+            ("192.0.2.7:3142", "192.0.2.7:40000", "192.0.2.7:3142", true),
+            ("192.0.2.7:3142", "192.0.2.8:40000", "192.0.2.8:3142", false),
+            ("192.0.2.7:3142", "127.0.0.1:40000", "127.0.0.1:3142", false),
+        ] {
+            assert_eq!(
+                reaches_own_listener(addr(peer), addr(local), addr(listener), |_| true),
+                own,
+                "{peer} from {local} via {listener}"
+            );
+        }
+    }
 
     #[test]
     fn admission_counts_uncapped_tunnels_and_releases_capped_slots() {

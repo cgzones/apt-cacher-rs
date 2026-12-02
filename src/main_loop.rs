@@ -677,9 +677,9 @@ pub(crate) async fn main_loop(
     }
 }
 
-/// The address the proxy listener is bound to, for the dashboard: the
-/// configured one, or `0.0.0.0` after the IPv4 fallback of
-/// [`bind_listener`]. Unset until the bind succeeded.
+/// The address the proxy listener is bound to, for the dashboard and the
+/// tunnel's own-listener check: the configured one, or `0.0.0.0` after the
+/// IPv4 fallback of [`bind_listener`]. Unset until the bind succeeded.
 pub(crate) static LISTEN_ADDR: OnceLock<SocketAddr> = OnceLock::new();
 
 /// `listen(2)` backlog of the proxy socket, the value tokio's (mio's and
