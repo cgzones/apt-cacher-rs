@@ -60,6 +60,7 @@ use crate::{
     database::{Database, OriginEntry},
     deb_mirror::{Mirror, MirrorKind, normalize_uri_path},
     guards::DownloadWriteLease,
+    http_range::HttpDate,
     humanfmt::HumanFmt,
     index_parser::{self, Digest, HashAlgo, ReleaseHeader, StanzaStream, StreamedDigest},
     log_once::{KeyedGate, Logged},
@@ -2634,7 +2635,9 @@ async fn ingest_release_file(
             date,
             valid_until: header.valid_until,
         },
-        confirmed_at: time::OffsetDateTime::from(mtime).unix_timestamp(),
+        // Truncated, not rounded up like a validator: `SuiteIndex::expired`
+        // compares it with `Valid-Until:` to the second.
+        confirmed_at: HttpDate::truncated(mtime).unix_secs(),
     })
 }
 
@@ -4619,6 +4622,45 @@ mod tests {
                 confirmed_at: 1_789_900_000,
             }
         );
+    }
+
+    /// An mtime outside the years `time` represents is clamped, not a panic
+    /// (the startup ingest reads every cached `Release`).
+    #[tokio::test]
+    async fn a_release_with_an_extreme_mtime_clamps_its_confirmation() {
+        let reg = ChecksumRegistry::new(NonZero::new(64).expect("non-zero"), Vec::new());
+        let release = temp_file_with(b"SHA256:\n");
+        for (mtime, confirmed_at) in [
+            (
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(300_000_000_001),
+                253_402_300_799,
+            ),
+            (std::time::UNIX_EPOCH - std::time::Duration::from_secs(1), 0),
+            (
+                std::time::UNIX_EPOCH + std::time::Duration::new(1_789_900_000, 1),
+                1_789_900_000,
+            ),
+        ] {
+            std::fs::set_times(
+                release.path(),
+                std::fs::FileTimes::new().set_modified(mtime),
+            )
+            .expect("set mtime");
+            // ext4 stores no mtime past the year 2446 and clamps it; the
+            // daemon's own clamp then has nothing left to do.
+            let stored = std::fs::metadata(release.path())
+                .and_then(|meta| meta.modified())
+                .expect("read mtime");
+            let confirmed_at = if stored == mtime {
+                confirmed_at
+            } else {
+                HttpDate::truncated(stored).unix_secs()
+            };
+            let seen = ingest_release_file(&reg, "h", "debian", release.path(), "debian/dists/sid")
+                .await
+                .expect("ingest");
+            assert_eq!(seen.confirmed_at, confirmed_at);
+        }
     }
 
     /// One byte over fails as `InvalidData` without an OS error (cleanup's

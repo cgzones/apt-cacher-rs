@@ -71,11 +71,28 @@ impl HttpDate {
         Self(secs.min(Self::MAX_SECS))
     }
 
+    /// Whole seconds since the epoch, any sub-second part dropped (unlike
+    /// the `From<SystemTime>` conversion, which rounds up for validators),
+    /// clamped the same way.
+    #[must_use]
+    pub(crate) fn truncated(t: SystemTime) -> Self {
+        t.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(Self::UNIX_EPOCH, |d| Self::clamped(d.as_secs()))
+    }
+
     /// Reads the coarse clock (`CLOCK_REALTIME_COARSE`), much cheaper than
     /// `SystemTime::now()`.
     #[must_use]
     fn now() -> Self {
         Self::clamped(coarsetime::Clock::now_since_epoch().as_secs())
+    }
+
+    /// Unix seconds, within what `OffsetDateTime` represents: the panic-free
+    /// form of `OffsetDateTime::from(SystemTime)`, which panics outside the
+    /// years -9999..=9999.
+    #[must_use]
+    pub(crate) fn unix_secs(self) -> i64 {
+        i64::try_from(self.0).expect("HttpDate is clamped to MAX_SECS")
     }
 
     /// `None` for future dates.
@@ -92,8 +109,7 @@ impl HttpDate {
 
     #[must_use]
     pub(crate) fn format_inline(self) -> HttpDateText {
-        let secs_i64 = i64::try_from(self.0).expect("HttpDate is clamped to MAX_SECS");
-        let odt = OffsetDateTime::from_unix_timestamp(secs_i64)
+        let odt = OffsetDateTime::from_unix_timestamp(self.unix_secs())
             .expect("MAX_SECS is the last instant OffsetDateTime represents");
         debug_assert_eq!(odt.offset(), offset!(UTC), "offset should be UTC");
         let mut buf = [0u8; IMF_FIXDATE_LEN];

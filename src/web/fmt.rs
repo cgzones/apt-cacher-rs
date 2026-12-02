@@ -8,7 +8,7 @@ use std::{
 
 use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 
-use crate::{humanfmt::HumanFmt, metrics};
+use crate::{http_range::HttpDate, humanfmt::HumanFmt, metrics};
 
 const WEBUI_DATE_FORMAT: &[FormatItem<'_>] =
     format_description!("[day] [month repr:short] [year] [hour]:[minute]:[second]");
@@ -333,7 +333,7 @@ impl Display for FmtMTimeAge {
         let Some(mtime) = self.mtime else {
             return f.write_str("N/A");
         };
-        let epoch = OffsetDateTime::from(mtime).unix_timestamp();
+        let epoch = HttpDate::truncated(mtime).unix_secs();
         Display::fmt(
             &RelTime {
                 epoch,
@@ -1200,8 +1200,9 @@ mod tests {
 
     #[test]
     fn a_file_age_is_a_relative_time() {
+        // A sub-second part is dropped, not rounded up.
         let mtime = std::time::SystemTime::UNIX_EPOCH
-            + std::time::Duration::from_secs(NOW.unsigned_abs() - 5 * DAY.unsigned_abs());
+            + std::time::Duration::new(NOW.unsigned_abs() - 5 * DAY.unsigned_abs(), 999_999_999);
         assert_eq!(
             render(FmtMTimeAge {
                 mtime: Some(mtime),
@@ -1213,6 +1214,27 @@ mod tests {
             render(FmtMTimeAge {
                 mtime: None,
                 now: NOW
+            }),
+            "N/A"
+        );
+    }
+
+    #[test]
+    fn a_file_age_clamps_an_extreme_mtime() {
+        let far_future =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(300_000_000_001);
+        assert!(
+            render(FmtMTimeAge {
+                mtime: Some(far_future),
+                now: NOW,
+            })
+            .starts_with("<time datetime=\"9999-12-31T23:59:59Z\""),
+        );
+        let before_epoch = std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(1);
+        assert_eq!(
+            render(FmtMTimeAge {
+                mtime: Some(before_epoch),
+                now: NOW,
             }),
             "N/A"
         );
