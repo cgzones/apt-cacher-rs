@@ -89,7 +89,7 @@ async fn process_stanza(
     // O_NONBLOCK` and `fstat`s the descriptor it actually hashed, so it detects
     // a concurrent type swap itself.
     match verify_cache_file(path.clone(), expected.clone()).await {
-        Verdict::Match => {}
+        Verdict::Match { identity: _ } => {}
         Verdict::NonRegular => {
             warn!(
                 "Cache file {path} changed to non-regular between cleanup-collect and verify (concurrent swap); retaining without verification"

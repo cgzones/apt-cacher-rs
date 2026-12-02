@@ -50,6 +50,14 @@ impl FileIdentity {
         self.size
     }
 
+    /// Same inode at the same size, whatever the mtime: a 304 renews a
+    /// volatile index's mtime (`touch_volatile_mtime`), while a commit
+    /// renames a new inode into place.
+    #[must_use]
+    pub(crate) const fn same_inode_and_size(&self, other: &Self) -> bool {
+        self.ino == other.ino && self.size == other.size
+    }
+
     #[cfg(test)]
     const fn new(ino: u64, size: u64, mtime_secs: i64, mtime_nanos: i64) -> Self {
         Self {

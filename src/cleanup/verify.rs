@@ -11,14 +11,13 @@ use crate::verified_marker::{FileIdentity, has_valid_marker, stamp};
 /// Outcome of verifying a cache file against an expected digest.
 #[derive(Debug)]
 pub(crate) enum Verdict {
-    Match,
+    /// `identity`: the checked descriptor's, for a caller that reopens the
+    /// path and must tell whether it still names the verified file.
+    Match { identity: FileIdentity },
     /// The digest differs and the file kept its [`FileIdentity`] during
     /// hashing. `size` is the on-disk size observed before hashing, which the
     /// caller bills to the eviction.
-    Mismatch {
-        computed: Digest,
-        size: u64,
-    },
+    Mismatch { computed: Digest, size: u64 },
     /// The file's [`FileIdentity`] (inode, size, mtime) changed between hash
     /// start and finish, so a concurrent writer raced us; the cleanup leaves
     /// the file alone.
@@ -87,7 +86,9 @@ fn open_and_check_marker(path: &Path, expected: &Digest) -> Opened {
     // (same inode/size/mtime, same expected digest).
     if has_valid_marker(&file, path, pre_identity, expected) {
         metrics::CLEANUP_CHECKSUM_SKIPS.increment();
-        return Opened::Decided(Verdict::Match);
+        return Opened::Decided(Verdict::Match {
+            identity: pre_identity,
+        });
     }
 
     Opened::NeedsHash { file, pre_identity }
@@ -128,7 +129,9 @@ fn hash_and_compare(
             }
             Ok(_) | Err(_) => {}
         }
-        return Verdict::Match;
+        return Verdict::Match {
+            identity: pre_identity,
+        };
     }
 
     // Race check: a fresh download finishing mid-hash replaces the file via
@@ -233,7 +236,7 @@ mod tests {
         let expected_sha256 = sha2::Sha256::digest(payload).to_vec();
         assert!(matches!(
             verify_file_sync(&path, &sha256(&expected_sha256)),
-            Verdict::Match
+            Verdict::Match { .. }
         ));
 
         let v = verify_file_sync(&path, &sha256(&[0u8; 32]));
@@ -254,7 +257,7 @@ mod tests {
                 &Digest::from_bytes(HashAlgo::Sha512, &expected_sha512)
                     .expect("matching digest length")
             ),
-            Verdict::Match
+            Verdict::Match { .. }
         ));
     }
 
@@ -319,7 +322,7 @@ mod tests {
 
         assert!(matches!(
             verify_file_sync(&path, &sha256(&expected)),
-            Verdict::Match
+            Verdict::Match { .. }
         ));
 
         if supports_user_xattrs(&path) {
@@ -337,7 +340,7 @@ mod tests {
             let before = metrics::CLEANUP_CHECKSUM_SKIPS.get();
             assert!(matches!(
                 verify_file_sync(&path, &sha256(&expected)),
-                Verdict::Match
+                Verdict::Match { .. }
             ));
             assert!(
                 metrics::CLEANUP_CHECKSUM_SKIPS.get() > before,
@@ -375,7 +378,7 @@ mod tests {
         let expected = sha2::Sha256::digest(payload).to_vec();
         assert!(matches!(
             verify_file_sync(&path, &sha256(&expected)),
-            Verdict::Match
+            Verdict::Match { .. }
         ));
         let stamped = std::fs::metadata(&path).expect("stat");
         {
@@ -412,5 +415,38 @@ mod tests {
             matches!(verdict, Verdict::Mismatch { .. }),
             "the stale marker must not vouch for rewritten content, got {verdict:?}"
         );
+    }
+
+    #[test]
+    fn match_reports_the_identity_on_both_paths() {
+        use crate::xattr_helpers::tests::supports_user_xattrs;
+        use sha2::Digest as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Packages");
+        let payload = b"identity payload";
+        std::fs::write(&path, payload).expect("write");
+        let expected = sha256(&sha2::Sha256::digest(payload));
+        let on_disk = FileIdentity::of(&std::fs::metadata(&path).expect("stat"));
+
+        // The first verification hashes (and stamps the marker).
+        let verdict = verify_file_sync(&path, &expected);
+        let Verdict::Match { identity } = verdict else {
+            unreachable!("expected Match on the hash path, got {verdict:?}");
+        };
+        assert_eq!(identity, on_disk);
+
+        if supports_user_xattrs(&path) {
+            let before = metrics::CLEANUP_CHECKSUM_SKIPS.get();
+            let verdict = verify_file_sync(&path, &expected);
+            let Verdict::Match { identity } = verdict else {
+                unreachable!("expected Match on the marker path, got {verdict:?}");
+            };
+            assert!(
+                metrics::CLEANUP_CHECKSUM_SKIPS.get() > before,
+                "the second verification takes the marker path"
+            );
+            assert_eq!(identity, on_disk);
+        }
     }
 }

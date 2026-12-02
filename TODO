@@ -12,10 +12,6 @@
 * cache package list files and prefetch them every 30min?
 * add option to import packages locally
 
-* make the startup pass ingest the `Packages` file it verified: `restore_suite` in *src/integrity.rs* checks a path with
-  `verify_cache_file`, then `ingest_packages_file` reopens it. In between, a replacement gets its digests registered
-  without that check, and a deletion logs a warning
-
 * let cleanup reach a valid raw `Packages` index when the compressed cache names exceed `MAX_DEBNAME_LEN`.
   The `.xz` probe currently aborts reconciliation before the raw fallback. Validate the origin against the raw URI
   and skip the formats whose cache names exceed the limit.

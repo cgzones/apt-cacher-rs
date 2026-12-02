@@ -1680,7 +1680,7 @@ async fn run_ingest_job(
 /// One claimed path's ingest, run again while commits keep replacing the
 /// file under it; the outcome of its last run.
 ///
-/// `as_of` (see [`ingest_once`]) guards the first run only: a rerun reads
+/// `vouched` (see [`ingest_once`]) guards the first run only: a rerun reads
 /// the file a commit wrote meanwhile, whose own ingest, finding the path
 /// claimed, it left to this rerun, so the rerun ingests it as that commit's
 /// ingest would have (unguarded, whatever the commit verified it against).
@@ -1690,7 +1690,7 @@ async fn ingest_claimed(
     kind: &IngestKind,
     mirror: &Mirror,
     buffer_size: usize,
-    mut as_of: Option<ReleaseStamp<'_>>,
+    mut vouched: Option<Vouched<'_>>,
 ) -> Outcome {
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     loop {
@@ -1700,7 +1700,7 @@ async fn ingest_claimed(
             mirror,
             claim.path(),
             buffer_size,
-            as_of.take(),
+            vouched.take(),
         )
         .await;
         let outcome = ingest_outcome(&result);
@@ -1966,13 +1966,23 @@ async fn restore_suite(
                 if !registry.stamp_current(authority, mirror_path, stamp) {
                     return SuitePass::Superseded;
                 }
-                // A commit replacing the file after this check brings its
-                // own verification and ingest.
+                // The ingest reopens `path` and refuses a file replaced or
+                // removed since this check. The new file is left to its
+                // commit's ingest (a rerun, if the commit invalidated our
+                // claim) or to its next request.
                 match verify_cache_file(path.clone(), digest.clone()).await {
-                    Verdict::Match => {
+                    Verdict::Match { identity } => {
                         let kind = IngestKind::Packages { compression };
-                        if ingest_awaited(registry, &kind, mirror, &path, buffer_size, Some(stamp))
-                            .await
+                        let vouched = Vouched { stamp, identity };
+                        if ingest_awaited(
+                            registry,
+                            &kind,
+                            mirror,
+                            &path,
+                            buffer_size,
+                            Some(vouched),
+                        )
+                        .await
                         {
                             *done = true;
                             continue 'scope;
@@ -2016,18 +2026,19 @@ async fn restore_suite(
 /// rather than refused, so the startup pass leaves the queue to client
 /// touches. Whether the file's digests are in the registry: ingested now or
 /// already. `false` for a file that failed (now or before), hit an I/O
-/// error or was superseded (`as_of`), for one another task is ingesting,
-/// whose outcome is unknown yet, and for one whose run an eviction from its
-/// scope overlapped, which may have dropped what it registered (the ledger
-/// leaves it unmarked too): the caller tries its next candidate, at worst
-/// decoding the same digests once more per candidate.
+/// error, was superseded or changed since its verification (`vouched`),
+/// for one another task is ingesting, whose outcome is unknown yet, and
+/// for one whose run an eviction from its scope overlapped, which may have
+/// dropped what it registered (the ledger leaves it unmarked too): the
+/// caller tries its next candidate, at worst decoding the same digests once
+/// more per candidate.
 async fn ingest_awaited(
     registry: &ChecksumRegistry,
     kind: &IngestKind,
     mirror: &Mirror,
     path: &Path,
     buffer_size: usize,
-    as_of: Option<ReleaseStamp<'_>>,
+    vouched: Option<Vouched<'_>>,
 ) -> bool {
     let epoch = registry.scope_epoch(mirror.format_authority(), mirror.path());
     let mut claim = match INGEST_LEDGER.claim(path, epoch) {
@@ -2040,13 +2051,14 @@ async fn ingest_awaited(
         .acquire()
         .await
         .expect("the ingest slots are never closed");
-    let outcome = ingest_claimed(registry, &mut claim, kind, mirror, buffer_size, as_of).await;
+    let outcome = ingest_claimed(registry, &mut claim, kind, mirror, buffer_size, vouched).await;
     outcome == Outcome::Ingested
         && registry.scope_epoch(mirror.format_authority(), mirror.path()) == epoch
 }
 
-/// `as_of`: for a `Packages` file the startup pass matched against a cached
-/// `Release`, that source; the digests register only while it is current
+/// `vouched`: for a `Packages` file the startup pass matched against a
+/// cached `Release`, that source and the file it checked; the digests
+/// register only from that file and while that source is current
 /// ([`ChecksumRegistry::insert_many_as_of`]). A `Release` ingest ignores it.
 async fn ingest_once(
     registry: &ChecksumRegistry,
@@ -2054,7 +2066,7 @@ async fn ingest_once(
     mirror: &Mirror,
     dest: &Path,
     buffer_size: usize,
-    as_of: Option<ReleaseStamp<'_>>,
+    vouched: Option<Vouched<'_>>,
 ) -> std::io::Result<()> {
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     match kind {
@@ -2068,7 +2080,7 @@ async fn ingest_once(
                     dest,
                     *compression,
                     buffer_size,
-                    as_of,
+                    vouched,
                 ),
             )
             .await
@@ -2094,6 +2106,10 @@ fn log_ingest_result(
     dest: &Path,
 ) {
     match (result, outcome) {
+        (Err(err), _) if is_changed_since_verify(err) => debug!(
+            "Not registering index {} for host {authority} mirror {mirror_path}; it changed or vanished since the startup pass verified it",
+            dest.log_path(),
+        ),
         (Err(err), _) if is_superseded(err) => debug!(
             "Not registering the rest of index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of its suite is registered, or an eviction dropped the suite's registered dates",
             dest.log_path(),
@@ -2125,6 +2141,15 @@ struct ReleaseStamp<'a> {
     dir: &'a str,
     date: Option<i64>,
     date_losses: u64,
+}
+
+/// A `Packages` file the startup pass matched against a cached `Release`:
+/// that source, and the identity of the file it checked, which the ingest
+/// reopens by path.
+#[derive(Clone, Copy, Debug)]
+struct Vouched<'a> {
+    stamp: ReleaseStamp<'a>,
+    identity: FileIdentity,
 }
 
 enum IngestKind {
@@ -2260,10 +2285,22 @@ fn is_superseded(err: &std::io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Superseded>)
 }
 
+/// The path a startup `Packages` ingest reopened no longer names the file
+/// the pass verified: replaced by a commit (whose rerun ingests it) or
+/// removed. Left unmarked, as a [`Superseded`] restore.
+#[derive(Debug, thiserror::Error)]
+#[error("cached index changed or vanished since its verification")]
+struct ChangedSinceVerify;
+
+fn is_changed_since_verify(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<ChangedSinceVerify>)
+}
+
 /// The ledger outcome of one admitted ingest run. An OS error or a
 /// nonregular cache entry may pass after the filesystem is corrected, and a
-/// [`Superseded`] restore is left to a later touch. Every
-/// other error was built by the decode pipeline itself -- a size or bomb cap,
+/// [`Superseded`] or [`ChangedSinceVerify`] restore is left to a later
+/// touch. Every other error was built by the decode pipeline itself -- a size or bomb cap,
 /// a corrupt stream, an over-cap or non-UTF-8 `Release` -- and repeats on the
 /// same bytes.
 fn ingest_outcome(result: &std::io::Result<()>) -> Outcome {
@@ -2272,6 +2309,7 @@ fn ingest_outcome(result: &std::io::Result<()>) -> Outcome {
         Err(err)
             if err.raw_os_error().is_some()
                 || is_superseded(err)
+                || is_changed_since_verify(err)
                 || err
                     .get_ref()
                     .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NonRegularIndex>) =>
@@ -2445,8 +2483,10 @@ fn sniff_packages_compression(file: &std::fs::File) -> std::io::Result<PackagesC
 /// [`crate::limits::MAX_METADATA_LINE_LEN`]. What was read before a cap (or
 /// any other error) stays registered.
 ///
-/// With `as_of`, each batch registers only while that `Release` is current,
-/// and the first refused batch ends the ingest with [`Superseded`].
+/// With `vouched`, a file other than the one verified (or none) fails with
+/// [`ChangedSinceVerify`] unread, and each batch registers only while that
+/// `Release` is current, the first refused batch ending the ingest with
+/// [`Superseded`].
 async fn ingest_packages_file(
     registry: &ChecksumRegistry,
     authority: &str,
@@ -2454,11 +2494,23 @@ async fn ingest_packages_file(
     path: &Path,
     compression: Option<PackagesCompression>,
     buffer_size: usize,
-    as_of: Option<ReleaseStamp<'_>>,
+    vouched: Option<Vouched<'_>>,
 ) -> std::io::Result<()> {
     let owned_path = path.to_owned();
+    let verified = vouched.map(|vouched| vouched.identity);
     let (file, compressed_size, compression) = tokio::task::spawn_blocking(move || {
-        let (file, metadata) = open_regular_index(&owned_path)?;
+        let changed = || std::io::Error::other(ChangedSinceVerify);
+        let (file, metadata) = match open_regular_index(&owned_path) {
+            Err(err) if verified.is_some() && err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(changed());
+            }
+            opened => opened?,
+        };
+        if verified
+            .is_some_and(|identity| !identity.same_inode_and_size(&FileIdentity::of(&metadata)))
+        {
+            return Err(changed());
+        }
         let compression = match compression {
             Some(known) => known,
             None => sniff_packages_compression(&file)?,
@@ -2482,6 +2534,7 @@ async fn ingest_packages_file(
             path.log_path(),
         )),
     );
+    let as_of = vouched.map(|vouched| vouched.stamp);
     let mut pending = PendingDigests::default();
     let superseded = || std::io::Error::other(Superseded);
     loop {
@@ -3954,11 +4007,14 @@ mod tests {
                 f.path(),
                 Some(PackagesCompression::Raw),
                 64 * 1024,
-                Some(ReleaseStamp {
-                    dir: DIR,
-                    date,
-                    date_losses: 0,
-                }),
+                Some(vouched(
+                    f.path(),
+                    ReleaseStamp {
+                        dir: DIR,
+                        date,
+                        date_losses: 0,
+                    },
+                )),
             )
         };
 
@@ -4006,11 +4062,14 @@ mod tests {
             f.path(),
             Some(PackagesCompression::Raw),
             64 * 1024,
-            Some(ReleaseStamp {
-                dir: DIR,
-                date: Some(100),
-                date_losses: 0,
-            }),
+            Some(vouched(
+                f.path(),
+                ReleaseStamp {
+                    dir: DIR,
+                    date: Some(100),
+                    date_losses: 0,
+                },
+            )),
         )
         .await
         .expect_err("superseded at the first full batch");
@@ -4107,7 +4166,7 @@ mod tests {
             stale.path(),
             Some(PackagesCompression::Raw),
             64 * 1024,
-            Some(old),
+            Some(vouched(stale.path(), old)),
         )
         .await
         .expect_err("the drained dates cannot vouch for the old source");
@@ -4342,17 +4401,204 @@ mod tests {
             },
             &structured_mirror("rerun.test", "debian"),
             64 * 1024,
-            Some(ReleaseStamp {
-                dir: DIR,
-                date: Some(100),
-                date_losses: 0,
-            }),
+            Some(vouched(
+                f.path(),
+                ReleaseStamp {
+                    dir: DIR,
+                    date: Some(100),
+                    date_losses: 0,
+                },
+            )),
         )
         .await;
         assert_eq!(outcome, Outcome::Ingested);
         assert_eq!(
             reg.lookup("rerun.test", "debian", "hello_1.0_amd64.deb"),
             Some([0x22; 32])
+        );
+    }
+
+    /// The startup pass's vouch for the file now at `path`.
+    fn vouched<'a>(path: &Path, stamp: ReleaseStamp<'a>) -> Vouched<'a> {
+        Vouched {
+            stamp,
+            identity: FileIdentity::of(&std::fs::metadata(path).expect("stat")),
+        }
+    }
+
+    /// Rename a new file over `path`, as a commit does.
+    fn replace_with(path: &Path, content: &[u8]) {
+        let temp = path.with_extension("partial");
+        std::fs::write(&temp, content).expect("write");
+        std::fs::rename(&temp, path).expect("rename");
+    }
+
+    const VOUCH_DIR: &str = "debian/dists/sid";
+    const VOUCH_STAMP: ReleaseStamp<'static> = ReleaseStamp {
+        dir: VOUCH_DIR,
+        date: Some(100),
+        date_losses: 0,
+    };
+
+    /// A registry whose `VOUCH_DIR` source is `VOUCH_STAMP`, and a cached
+    /// `Packages` listing `hello` with `deb_sha`.
+    fn vouch_fixture(
+        host: &str,
+        deb_sha: [u8; 32],
+    ) -> (ChecksumRegistry, tempfile::TempDir, PathBuf) {
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
+        assert!(reg.insert_release(host, "debian", VOUCH_DIR, Some(100), &[]));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Packages");
+        std::fs::write(&path, hello_packages(deb_sha)).expect("write");
+        (reg, dir, path)
+    }
+
+    const RAW_PACKAGES: IngestKind = IngestKind::Packages {
+        compression: Some(PackagesCompression::Raw),
+    };
+
+    #[tokio::test]
+    async fn a_vouched_ingest_of_a_replaced_index_registers_nothing() {
+        const HOST: &str = "vouch-replaced.test";
+        let (reg, _dir, path) = vouch_fixture(HOST, [0x11; 32]);
+        let verified = vouched(&path, VOUCH_STAMP);
+        replace_with(&path, hello_packages([0x22; 32]).as_bytes());
+
+        let err = ingest_packages_file(
+            &reg,
+            HOST,
+            "debian",
+            &path,
+            Some(PackagesCompression::Raw),
+            64 * 1024,
+            Some(verified),
+        )
+        .await
+        .expect_err("replaced since its verification");
+        assert!(is_changed_since_verify(&err), "{err}");
+        assert_eq!(ingest_outcome(&Err(err)), Outcome::Retry);
+        assert_eq!(reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"), None);
+    }
+
+    #[tokio::test]
+    async fn a_vouched_ingest_accepts_a_renewed_mtime() {
+        const HOST: &str = "vouch-renewed.test";
+        let (reg, _dir, path) = vouch_fixture(HOST, [0x11; 32]);
+        let verified = vouched(&path, VOUCH_STAMP);
+        // A 304 renews a volatile index's mtime (`touch_volatile_mtime`).
+        nofollow_options()
+            .write(true)
+            .open(&path)
+            .expect("open")
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .expect("set mtime");
+
+        ingest_packages_file(
+            &reg,
+            HOST,
+            "debian",
+            &path,
+            Some(PackagesCompression::Raw),
+            64 * 1024,
+            Some(verified),
+        )
+        .await
+        .expect("the verified bytes, renewed");
+        assert_eq!(
+            reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"),
+            Some([0x11; 32])
+        );
+    }
+
+    #[test]
+    fn a_vouched_ingest_of_a_removed_index_retries_quietly() {
+        use tracing::Level;
+
+        const HOST: &str = "vouch-removed.test";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        let (reg, _dir, path) = vouch_fixture(HOST, [0x11; 32]);
+        let verified = vouched(&path, VOUCH_STAMP);
+        std::fs::remove_file(&path).expect("remove");
+
+        let ledger = IngestLedger::new(16);
+        let epoch = reg.scope_epoch(HOST, "debian");
+        let mut claim = ledger.claim(&path, epoch).expect("claim");
+        let mut outcome = None;
+        let events = events_during(|| {
+            outcome = Some(runtime.block_on(ingest_claimed(
+                &reg,
+                &mut claim,
+                &RAW_PACKAGES,
+                &structured_mirror(HOST, "debian"),
+                64 * 1024,
+                Some(verified),
+            )));
+        });
+        drop(claim);
+        assert_eq!(outcome, Some(Outcome::Retry));
+        assert!(
+            events.iter().all(|&(level, _)| level > Level::WARN),
+            "{events:?}"
+        );
+        assert!(ledger.claim(&path, epoch).is_ok(), "left unmarked");
+    }
+
+    #[tokio::test]
+    async fn a_replaced_index_with_a_pending_rerun_ingests_the_new_file() {
+        const HOST: &str = "vouch-rerun.test";
+        let (reg, _dir, path) = vouch_fixture(HOST, [0x11; 32]);
+        let verified = vouched(&path, VOUCH_STAMP);
+        let ledger = IngestLedger::new(16);
+        let epoch = reg.scope_epoch(HOST, "debian");
+        let mut claim = ledger.claim(&path, epoch).expect("claim");
+        // A commit replaced the file while the restore held its claim.
+        replace_with(&path, hello_packages([0x22; 32]).as_bytes());
+        ledger.invalidate(&path);
+
+        let outcome = ingest_claimed(
+            &reg,
+            &mut claim,
+            &RAW_PACKAGES,
+            &structured_mirror(HOST, "debian"),
+            64 * 1024,
+            Some(verified),
+        )
+        .await;
+        drop(claim);
+        assert_eq!(outcome, Outcome::Ingested);
+        assert_eq!(
+            reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"),
+            Some([0x22; 32])
+        );
+        assert_eq!(ledger.claim(&path, epoch).err(), Some(Unclaimed::Ingested));
+    }
+
+    #[tokio::test]
+    async fn ingest_awaited_falls_through_a_file_replaced_since_its_verification() {
+        const HOST: &str = "vouch-awaited.test";
+        let (reg, _dir, path) = vouch_fixture(HOST, [0x11; 32]);
+        let verified = vouched(&path, VOUCH_STAMP);
+        replace_with(&path, hello_packages([0x22; 32]).as_bytes());
+
+        let restored = ingest_awaited(
+            &reg,
+            &RAW_PACKAGES,
+            &structured_mirror(HOST, "debian"),
+            &path,
+            64 * 1024,
+            Some(verified),
+        )
+        .await;
+        assert!(!restored);
+        assert_eq!(reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"), None);
+        assert!(
+            INGEST_LEDGER
+                .claim(&path, reg.scope_epoch(HOST, "debian"))
+                .is_ok(),
+            "left unmarked"
         );
     }
 
@@ -5239,6 +5485,10 @@ mod tests {
         assert_eq!(ingest_outcome(&Err(os)), Outcome::Retry);
         assert_eq!(ingest_outcome(&Err(gone)), Outcome::Retry);
         assert_eq!(ingest_outcome(&Err(cap)), Outcome::Failed);
+        assert_eq!(
+            ingest_outcome(&Err(std::io::Error::other(ChangedSinceVerify))),
+            Outcome::Retry
+        );
         assert_eq!(ingest_outcome(&Err(corrupt)), Outcome::Failed);
         assert_eq!(ingest_outcome(&Ok(())), Outcome::Ingested);
     }
