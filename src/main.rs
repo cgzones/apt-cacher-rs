@@ -496,6 +496,21 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         args.bind.take(),
     )?;
 
+    let output_log_file = args.log_file.as_ref().unwrap_or(&config.log_file);
+    let log_path = match output_log_file {
+        config::LogDestination::Console => None,
+        config::LogDestination::File(path) => Some(("log_file", path.as_path())),
+    };
+    task_setup::check_scratch_paths(
+        &config.cache_directory,
+        [
+            ("--config-file", args.config_file.as_path()),
+            ("database_path", config.database_path.as_ref()),
+        ]
+        .into_iter()
+        .chain(log_path),
+    )?;
+
     // SQLite spills statement journals and sort b-trees to a temp file in
     // the first writable of `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`,
     // `/usr/tmp`, `/tmp` and `.`, located once at `sqlite3_initialize`. A
@@ -530,7 +545,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     };
 
     let output_log_level = args.log_level.unwrap_or(config.log_level);
-    let output_log_file = args.log_file.as_ref().unwrap_or(&config.log_file);
 
     LOGSTORE
         .set(logstore::LogStore::new(config.logstore_capacity))
@@ -707,7 +721,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
 
     if global_config().allowed_mirrors.is_empty() {
         warn!(
-            "Option `allowed_mirrors` is empty; every proxy request is rejected with 403 Unauthorized host until it lists the mirrors this cache should serve"
+            "Option `allowed_mirrors` is empty; every HTTP proxy GET is rejected with 403 Unauthorized host until it lists the mirrors this cache should serve"
         );
     }
 

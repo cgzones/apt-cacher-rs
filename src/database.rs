@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::{
     net::{IpAddr, Ipv6Addr},
     num::{NonZero, TryFromIntError},
+    path::Path,
     time::Duration,
 };
 
@@ -386,6 +387,71 @@ async fn delete_mirror_rows(tx: &mut SqliteConnection, id: i64) -> Result<(), Er
         .execute(&mut *tx)
         .await?;
     Ok(())
+}
+
+/// Recognize network filesystems whose Linux statfs magic identifies them
+/// unambiguously. In particular, generic FUSE can also back local storage.
+fn network_filesystem(kind: nix::sys::statfs::FsType) -> Option<&'static str> {
+    use nix::sys::statfs::{
+        AFS_SUPER_MAGIC, CODA_SUPER_MAGIC, NCP_SUPER_MAGIC, NFS_SUPER_MAGIC, SMB_SUPER_MAGIC,
+    };
+
+    // Linux UAPI linux/magic.h. statfs can return a signed 32-bit type, so
+    // compare the low 32 bits of the magic on every supported architecture.
+    let [a, b, c, d, ..] = kind.0.to_le_bytes();
+    let magic = u32::from_le_bytes([a, b, c, d]);
+    match kind {
+        NFS_SUPER_MAGIC => Some("NFS"),
+        SMB_SUPER_MAGIC => Some("SMB"),
+        AFS_SUPER_MAGIC => Some("AFS"),
+        CODA_SUPER_MAGIC => Some("Coda"),
+        NCP_SUPER_MAGIC => Some("NCP"),
+        _ => match magic {
+            0xff53_4d42 | 0xfe53_4d42 => Some("SMB/CIFS"),
+            0x00c3_6400 => Some("CephFS"),
+            0x6b41_4653 => Some("AFS"),
+            0x0102_1997 => Some("9p"),
+            _ => None,
+        },
+    }
+}
+
+/// SQLite needs local shared-memory and locking semantics for WAL. Check
+/// before opening the database so a failed WAL initialization still leaves
+/// a diagnostic. When SQLite will create the file, check its directory.
+pub(crate) async fn warn_if_database_on_network_filesystem(path: &DatabasePath) {
+    use nix::{errno::Errno, sys::statfs::statfs};
+
+    let owned = path.as_ref().to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let path = owned.as_path();
+        match statfs(path) {
+            Err(Errno::ENOENT) => {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                statfs(parent.unwrap_or_else(|| Path::new(".")))
+            }
+            result => result,
+        }
+    })
+    .await;
+
+    match result {
+        Ok(Ok(stat)) => {
+            if let Some(name) = network_filesystem(stat.filesystem_type()) {
+                warn!(
+                    "Database {path} is on a {name} network filesystem, where SQLite WAL is unsupported. Move the database to a local filesystem"
+                );
+            }
+        }
+        Ok(Err(err)) => debug!(
+            "Could not identify the filesystem for database {path}:  {}",
+            ErrorReport(&err)
+        ),
+        Err(err) => debug!(
+            "Could not complete the filesystem probe for database {path}:  {}",
+            ErrorReport(&err)
+        ),
+    }
 }
 
 /// On-disk footprint of the `SQLite` database: the main file plus its `-wal`

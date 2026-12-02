@@ -6,7 +6,7 @@
 
 use std::fs::TryLockError;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use tracing::{debug, error, info, warn};
 use xattr::FileExt as _;
@@ -32,6 +32,14 @@ pub(crate) enum SetupError {
     },
     #[error("Cache directory {0} is not a directory")]
     NotADirectory(CachePath),
+    #[error(
+        "{option} {path} is inside cache scratch directory {scratch}, which is cleared at startup. Choose a path outside it"
+    )]
+    PersistentPathInScratch {
+        option: &'static str,
+        path: CachePath,
+        scratch: CachePath,
+    },
     #[error("{0} is not a regular file; remove it and start the daemon again")]
     NotARegularFile(CachePath),
     #[error(
@@ -150,6 +158,80 @@ fn create_scratch_dir(path: &Path) -> Result<(), SetupError> {
     } else {
         Err(SetupError::ScratchNotADirectory(path.into()))
     }
+}
+
+/// Canonicalize as much of a path as exists, keeping the remaining names for
+/// a database, log or cache directory that has yet to be created.
+fn resolve_startup_path(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut existing = path.as_path();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut resolved) => {
+                let mut remainder = path
+                    .strip_prefix(existing)
+                    .expect("ancestor of path")
+                    .components();
+                while let Some(component) = remainder.next() {
+                    // create_dir_all may create a missing component before
+                    // '..'. A later component may then resolve as a symlink.
+                    if component == Component::ParentDir {
+                        _ = resolved.pop();
+                        return resolve_startup_path(&resolved.join(remainder.as_path()));
+                    }
+                    resolved.push(component.as_os_str());
+                }
+                return Ok(resolved);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(parent) = existing.parent() else {
+                    return Err(err);
+                };
+                existing = parent;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Check the effective paths before opening the log or purging the scratch
+/// directory. A path through a symlink stored in scratch also stops working
+/// once the purge removes that link, even when the target lives elsewhere.
+pub(crate) fn check_scratch_paths<'a>(
+    cache_dir: &Path,
+    paths: impl IntoIterator<Item = (&'static str, &'a Path)>,
+) -> Result<(), SetupError> {
+    let scratch = CachePaths::new(cache_dir).scratch_dir();
+    let resolved_scratch = resolve_startup_path(scratch.as_ref()).map_err(SetupError::io(
+        "resolve scratch directory",
+        scratch.as_ref(),
+    ))?;
+
+    for (option, path) in paths {
+        let resolved = resolve_startup_path(path).map_err(SetupError::io("resolve path", path))?;
+        if resolved.starts_with(&resolved_scratch)
+            || path.ancestors().any(|entry| {
+                entry.file_name().is_some()
+                    && entry.parent().is_some_and(|parent| {
+                        parent
+                            .canonicalize()
+                            .is_ok_and(|parent| parent.starts_with(&resolved_scratch))
+                    })
+            })
+        {
+            return Err(SetupError::PersistentPathInScratch {
+                option,
+                path: path.into(),
+                scratch,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Returns the number of removed entries.
@@ -418,6 +500,42 @@ mod tests {
         let err = setup_error(move || prepare_cache_dir(&root));
         assert!(matches!(err, SetupError::NotARegularFile(_)), "{err}");
         assert!(path.exists(), "the FIFO is left for the operator");
+    }
+
+    #[test]
+    fn persistent_paths_under_scratch_are_rejected() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = root.path().join("cache");
+        let scratch = CachePaths::new(&cache).scratch_dir();
+        let db_path = scratch.as_ref().join("db");
+        let err = check_scratch_paths(&cache, [("database_path", db_path.as_path())])
+            .expect_err("a database must never be created in scratch");
+        assert!(matches!(err, SetupError::PersistentPathInScratch { .. }));
+
+        std::fs::create_dir_all(scratch.as_ref()).expect("create scratch");
+        let config_path = scratch.as_ref().join("config.toml");
+        std::fs::write(&config_path, "# valuable configuration").expect("write config");
+        let config_link = root.path().join("config.toml");
+        std::os::unix::fs::symlink(&config_path, &config_link).expect("symlink");
+        let err = check_scratch_paths(&cache, [("--config-file", config_link.as_path())])
+            .expect_err("a symlink may resolve into scratch");
+        assert!(matches!(err, SetupError::PersistentPathInScratch { .. }));
+        assert!(config_path.exists(), "the startup check preserves the file");
+        let detour = root.path().join("missing/../cache");
+        let err = check_scratch_paths(&detour, [("--config-file", config_path.as_path())])
+            .expect_err("creating a missing directory can make a parent traversal resolve");
+        assert!(matches!(err, SetupError::PersistentPathInScratch { .. }));
+
+        let log_dir_link = scratch.as_ref().join("logs");
+        std::os::unix::fs::symlink(root.path(), &log_dir_link).expect("symlink");
+        let log_path = log_dir_link.join("daemon.log");
+        let err = check_scratch_paths(&cache, [("log_file", log_path.as_path())])
+            .expect_err("the purge would remove a link on the log path");
+        assert!(matches!(err, SetupError::PersistentPathInScratch { .. }));
+
+        let outside_scratch = scratch.as_ref().join("../daemon.log");
+        check_scratch_paths(&cache, [("log_file", outside_scratch.as_path())])
+            .expect("a path stepping back out of scratch is safe");
     }
 
     #[test]

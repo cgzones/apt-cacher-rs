@@ -47,6 +47,7 @@ use crate::fd_usage;
 use crate::humanfmt::HumanFmt;
 use crate::limits::VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER;
 use crate::nonzero;
+use crate::permitted_host_cache::port_permitted;
 
 /// `Display` renders this error only; the underlying cause hangs off
 /// [`std::error::Error::source`], so log it via [`crate::error::ErrorReport`].
@@ -1847,46 +1848,63 @@ impl Config {
             }
         }
 
+        let http_default_permitted = port_permitted(&self.allowed_mirror_ports, None, false);
+        if !http_default_permitted {
+            warnings.push(
+                "allowed_mirror_ports does not list 80, so HTTP proxy requests for mirrors on the default port are refused with 403 before HTTPS upgrade. List 80 to allow those requests"
+                    .to_string(),
+            );
+        }
+
         if self.allowed_mirror_ports.is_empty() {
             warnings.push(
                 "allowed_mirror_ports is empty, which permits requests to every port on an allowed mirror (unlike allowed_mirrors, where empty permits nothing); list the ports to restrict them"
                     .to_string(),
             );
-        } else if self
-            .allowed_mirror_ports
-            .binary_search(&nonzero!(443))
-            .is_err()
-        {
+        } else if !port_permitted(&self.allowed_mirror_ports, None, true) {
             // An https upgrade of a mirror named without a port dials 443.
             match self.https_upgrade_mode {
                 HttpsUpgradeMode::Always => invalid!(
                     "Invalid allowed_mirror_ports: https_upgrade_mode is Always, which fetches a mirror named without a port over https on port 443, but 443 is not listed"
                 ),
-                HttpsUpgradeMode::Auto => warnings.push(
+                HttpsUpgradeMode::Auto if http_default_permitted => warnings.push(
                     "allowed_mirror_ports does not list 443, so mirrors named without a port are fetched over plain http although https_upgrade_mode is Auto; list 443 or set https_upgrade_mode to Never"
                         .to_string(),
                 ),
-                HttpsUpgradeMode::Never => {}
+                HttpsUpgradeMode::Auto | HttpsUpgradeMode::Never => {}
             }
         }
 
-        // Both client lists fail open when empty. The proxy one is empty as
-        // shipped, so an operator who only fills in `allowed_mirrors` serves
-        // every host that can reach the listener. Until `allowed_mirrors` is
-        // filled in the proxy serves nothing and `main` warns about that
-        // instead, so neither warning below fires for the shipped defaults.
-        let configured = !self.allowed_mirrors.is_empty();
-        if configured && self.allowed_proxy_clients.is_empty() {
-            warnings.push(
-                "allowed_proxy_clients is empty, so every host that can reach the listener may use the proxy; list the client networks it should serve"
-                    .to_string(),
-            );
+        // Both GET and CONNECT use the proxy client list. The shipped
+        // defaults allow no targets for either service.
+        let tunnel_configured =
+            self.https_tunnel_enabled && !self.https_tunnel_allowed_mirrors.is_empty();
+        let proxy_configured = !self.allowed_mirrors.is_empty() || tunnel_configured;
+        if proxy_configured && self.allowed_proxy_clients.is_empty() {
+            let service = if self.allowed_mirrors.is_empty() {
+                "open CONNECT tunnels to permitted mirrors"
+            } else {
+                "use the proxy"
+            };
+            warnings.push(format!(
+                "allowed_proxy_clients is empty, so every host that can reach the listener may {service}. List the client networks it should serve"
+            ));
         }
 
         // The web interface shows the logs, every client's address and
         // traffic, and the mirror URLs (a private repository's token
         // included); inheriting the proxy list hands that to every client.
-        if configured
+        if self
+            .allowed_webif_clients
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+            && !self.bind_addr.to_canonical().is_loopback()
+        {
+            warnings.push(
+                "allowed_webif_clients is explicitly empty, so every host that can reach the listener may view the logs, client addresses and traffic, and mirror URLs. List the administrators' addresses"
+                    .to_string(),
+            );
+        } else if proxy_configured
             && self.allowed_webif_clients.is_none()
             && (self.allowed_proxy_clients.is_empty()
                 || !self
@@ -2913,6 +2931,29 @@ mod test {
     }
 
     #[test]
+    fn explicit_open_web_acl_warns_on_a_non_loopback_listener() {
+        let open = |w: &String| w.starts_with("allowed_webif_clients is explicitly empty");
+        let base = "allowed_proxy_clients = ['127.0.0.1']\nallowed_webif_clients = []";
+        assert!(warnings_for(base).iter().any(open));
+        let local = format!("{base}\nbind_addr = '::1'");
+        assert!(!warnings_for(&local).iter().any(open));
+    }
+
+    #[test]
+    fn a_tunnel_only_proxy_warns_about_an_open_client_list() {
+        let warnings = warnings_for(
+            "https_tunnel_enabled = true\nhttps_tunnel_allowed_mirrors = ['deb.debian.org']",
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("allowed_proxy_clients is empty")
+                    && w.contains("open CONNECT tunnels")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
     fn both_empty_tunnel_acls_warn() {
         let warnings = warnings_for(
             "https_tunnel_enabled = true\nhttps_tunnel_allowed_ports = []\nhttps_tunnel_allowed_mirrors = []\n",
@@ -2982,6 +3023,27 @@ mod test {
             !warnings_for("allowed_mirror_ports = [80, 443]")
                 .iter()
                 .any(no_443)
+        );
+    }
+
+    #[test]
+    fn allowed_mirror_ports_without_80_warns_before_https_upgrade() {
+        let warnings = warnings_for("allowed_mirror_ports = [443]\nhttps_upgrade_mode = 'Always'");
+        let no_80 = |w: &String| w.starts_with("allowed_mirror_ports does not list 80");
+        assert!(warnings.iter().any(no_80), "{warnings:?}");
+
+        let warnings = warnings_for("allowed_mirror_ports = [8080]");
+        assert!(warnings.iter().any(no_80), "{warnings:?}");
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("fetched over plain http")),
+            "{warnings:?}"
+        );
+        assert!(
+            !warnings_for("allowed_mirror_ports = [80, 443]")
+                .iter()
+                .any(no_80)
         );
     }
 

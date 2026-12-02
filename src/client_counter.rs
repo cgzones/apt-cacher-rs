@@ -57,18 +57,17 @@ pub(crate) fn default_max_connections() -> NonZero<usize> {
     derive_max_connections(soft)
 }
 
-/// The configuration warning for a `max_connections` above the soft
-/// `RLIMIT_NOFILE` (`None`: unlimited or unreadable): every connection holds
-/// at least one descriptor, so the cap could never be reached.
+/// A cap at or above the soft `RLIMIT_NOFILE` is unreachable: each client
+/// needs a descriptor and the daemon already holds some for its own use.
 #[must_use]
 pub(crate) fn fd_limit_warning(
     max_connections: Option<NonZero<usize>>,
     soft_limit: Option<u64>,
 ) -> Option<String> {
     let (max, soft) = (max_connections?, soft_limit?);
-    (u64::try_from(max.get()).unwrap_or(u64::MAX) > soft).then(|| {
+    (u64::try_from(max.get()).unwrap_or(u64::MAX) >= soft).then(|| {
         format!(
-            "max_connections ({max}) is above the file descriptor limit ({soft}), so the daemon runs out of descriptors before it reaches the cap; lower max_connections or raise the limit (LimitNOFILE= in the systemd unit)"
+            "max_connections ({max}) meets or exceeds the soft file descriptor limit ({soft}), so the daemon runs out of descriptors before it reaches the cap. Lower max_connections or raise the limit (LimitNOFILE= in the systemd unit)"
         )
     })
 }
@@ -301,14 +300,14 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_above_the_fd_limit_warns() {
-        let cap = NonZero::new(1025);
-        let warning = fd_limit_warning(cap, Some(1024)).expect("a warning");
-        assert!(
-            warning.starts_with("max_connections (1025) is above the file descriptor limit (1024)"),
-            "{warning}"
-        );
-
+    fn a_cap_at_or_above_the_fd_limit_warns() {
+        let cap = NonZero::new(1024);
+        for soft in [1023, 1024] {
+            let warning = fd_limit_warning(cap, Some(soft)).expect("a warning");
+            assert!(warning.contains("meets or exceeds"), "{warning}");
+        }
+        let derived = derive_max_connections(64);
+        assert!(fd_limit_warning(Some(derived), Some(64)).is_some());
         assert_eq!(fd_limit_warning(cap, Some(1025)), None);
         assert_eq!(fd_limit_warning(cap, None), None, "unlimited descriptors");
         assert_eq!(fd_limit_warning(None, Some(1024)), None, "no cap");

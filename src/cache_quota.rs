@@ -73,12 +73,13 @@ use std::{
     },
 };
 
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::{
     client_info::ClientInfo, error::ErrorReport, healthcheck::filesystem_space, humanfmt::HumanFmt,
-    log_value::LogPathExt as _, metrics, partial_claim::PartialClaim, sticky,
-    upstream_head::ContentLength, warn_once_or_debug, warn_once_or_info,
+    info_or_warn, log_once::first_fire, log_value::LogPathExt as _, metrics,
+    partial_claim::PartialClaim, sticky, upstream_head::ContentLength, warn_once_or_debug,
+    warn_once_or_info,
 };
 
 #[derive(Debug)]
@@ -324,6 +325,9 @@ impl DiskHeadroom {
 /// [`CacheQuota::refresh_disk_headroom`] takes a new one.
 const DISK_SAMPLE_TTL: coarsetime::Duration = coarsetime::Duration::from_secs(1);
 
+// Startup and download admission can report the same low-space condition.
+static LOW_DISK_SPACE_WARNING: AtomicBool = AtomicBool::new(false);
+
 /// How long the request that started a `statvfs(3)` probe waits for it: a
 /// hung filesystem keeps the previous sample instead of stalling the
 /// request. The probe itself runs on until the syscall returns.
@@ -429,9 +433,22 @@ impl CacheQuota {
         }
     }
 
-    /// Store a free-space sample of the cache filesystem (`None`: the probe
-    /// failed).
-    pub(crate) fn record_disk_free(&self, free: Option<u64>) {
+    /// Seed admission from the startup free-space sample (`None` if the
+    /// probe failed). Warn early if client downloads needing more space will be
+    /// refused, and use the same warning gate when requests arrive.
+    pub(crate) fn record_startup_disk_free(&self, free: Option<u64>) {
+        if let (Some(free), Some(headroom)) = (free, &self.inner.headroom)
+            && free <= headroom.min_free.get()
+            && first_fire(&LOW_DISK_SPACE_WARNING)
+        {
+            warn!(
+                "Cache filesystem {} has {} free with min_disk_free set to {}. Client downloads requiring more disk space will receive 503 Disk quota reached until there is more headroom",
+                headroom.cache_dir.log_path(),
+                HumanFmt::Size(free),
+                HumanFmt::Size(headroom.min_free.get())
+            );
+        }
+
         let mut mg = self.inner.accounting.lock();
         let retired_at = mg.retired_disk;
         mg.disk = Some(DiskSample {
@@ -595,7 +612,8 @@ impl CacheQuota {
 
         if let Some((free, min_free)) = self.headroom_short_for(&mg, share) {
             drop(mg);
-            warn_once_or_info!(
+            info_or_warn!(
+                !first_fire(&LOW_DISK_SPACE_WARNING),
                 "Low disk space while reserving space for {debname} ({} free on the cache filesystem, needing {}, min_disk_free {}); rejecting the download with 503",
                 HumanFmt::Size(free),
                 HumanFmt::Size(share.disk),
@@ -1479,7 +1497,7 @@ mod tests {
                 nz(min_free),
             )),
         );
-        quota.record_disk_free(free.map(b));
+        quota.record_startup_disk_free(free.map(b));
         quota
     }
 
@@ -1495,7 +1513,7 @@ mod tests {
         assert!(quota.try_acquire(exact(200), 0, None, "second").is_err());
         drop(first);
         // A fresh sample starts over.
-        quota.record_disk_free(Some(b(1000)));
+        quota.record_startup_disk_free(Some(b(1000)));
         assert!(quota.try_acquire(exact(400), 0, None, "fresh").is_ok());
     }
 
@@ -1510,7 +1528,7 @@ mod tests {
             .try_acquire(exact(700), 0, None, "first")
             .expect("700 of the 1024 spare blocks");
         // A second later: the first download has written 10 blocks.
-        quota.record_disk_free(Some(b(1526)));
+        quota.record_startup_disk_free(Some(b(1526)));
         assert!(
             quota.try_acquire(exact(700), 0, None, "second").is_err(),
             "the first download's unwritten bytes are not in the new sample"
@@ -1534,7 +1552,7 @@ mod tests {
             "the committed 500 blocks are not in the sample yet"
         );
         // The next sample shows them.
-        quota.record_disk_free(Some(b(500)));
+        quota.record_startup_disk_free(Some(b(500)));
         assert!(quota.try_acquire(exact(450), 0, None, "second").is_err());
         assert!(quota.try_acquire(exact(400), 0, None, "third").is_ok());
 
@@ -1547,7 +1565,7 @@ mod tests {
                 .expect("fits"),
         );
         assert!(quota.try_acquire(exact(450), 0, None, "next").is_err());
-        quota.record_disk_free(Some(b(1000)));
+        quota.record_startup_disk_free(Some(b(1000)));
         assert!(quota.try_acquire(exact(450), 0, None, "next").is_ok());
     }
 

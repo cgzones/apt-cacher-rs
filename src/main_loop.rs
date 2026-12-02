@@ -46,7 +46,7 @@ use crate::{
     client_counter,
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
-    database::Database,
+    database::{Database, warn_if_database_on_network_filesystem},
     database_task::{self, db_loop},
     deb_mirror,
     error::ErrorReport,
@@ -132,6 +132,7 @@ pub(crate) async fn main_loop(
 ) -> Result<(), MainLoopError> {
     let config = global_config();
 
+    warn_if_database_on_network_filesystem(&config.database_path).await;
     let database = Database::connect(&config.database_path, config.database_slow_timeout)
         .await
         .inspect_err(|err| {
@@ -299,7 +300,7 @@ pub(crate) async fn main_loop(
                 // Seeds the `min_disk_free` admission check, so the first
                 // download needs no probe of its own.
                 rd.cache_quota
-                    .record_disk_free(space.map(|space| space.free_bytes));
+                    .record_startup_disk_free(space.map(|space| space.free_bytes));
                 let free = match space {
                     Some(space) => format!(
                         "free disk space: {}, free inodes: {}",
