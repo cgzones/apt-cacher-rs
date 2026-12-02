@@ -690,7 +690,7 @@ impl std::fmt::Display for ValidateKind {
 
 /// Linux's `NAME_MAX`: the longest file name, in bytes, a directory entry
 /// can hold.
-const NAME_MAX: usize = 255;
+pub(crate) const NAME_MAX: usize = 255;
 
 /// The longest `debname` the cache can store: [`NAME_MAX`] less the longest
 /// suffix a download's temporary file appends to it (`.partial`;

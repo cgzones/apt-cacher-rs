@@ -325,8 +325,9 @@ impl DiskHeadroom {
 /// [`CacheQuota::refresh_disk_headroom`] takes a new one.
 const DISK_SAMPLE_TTL: coarsetime::Duration = coarsetime::Duration::from_secs(1);
 
-// Startup and download admission can report the same low-space condition.
+// Startup and download admission share a warning gate for each space limit.
 static LOW_DISK_SPACE_WARNING: AtomicBool = AtomicBool::new(false);
+static DISK_QUOTA_WARNING: AtomicBool = AtomicBool::new(false);
 
 /// How long the request that started a `statvfs(3)` probe waits for it: a
 /// hung filesystem keeps the previous sample instead of stalling the
@@ -430,6 +431,49 @@ impl CacheQuota {
                 quota_config,
                 headroom,
             }),
+        }
+    }
+
+    /// Report whether there is enough quota for the smallest new cache entry.
+    /// Existing entries and resumed partials may free space on replacement.
+    pub(crate) fn log_startup_cache_size(
+        &self,
+        cache_size: u64,
+        files: u64,
+        free: &str,
+        scanned: &HumanFmt,
+    ) {
+        match self.quota_limit().map(NonZero::get) {
+            Some(quota) if cache_size > quota => {
+                info_or_warn!(
+                    !first_fire(&DISK_QUOTA_WARNING),
+                    "Startup cache size of {} in {files} files exceeds disk quota {} ({free}, scanned in {scanned}). New cache entries will receive 503 Disk quota reached until cleanup frees space",
+                    HumanFmt::Size(cache_size),
+                    HumanFmt::Size(quota)
+                );
+            }
+            Some(quota) if quota - cache_size < QUOTA_BLOCK_SIZE => {
+                info_or_warn!(
+                    !first_fire(&DISK_QUOTA_WARNING),
+                    "Startup cache size of {} in {files} files fills disk quota {}, leaving less than the {} a new entry needs ({free}, scanned in {scanned}). New cache entries will receive 503 Disk quota reached until cleanup frees space",
+                    HumanFmt::Size(cache_size),
+                    HumanFmt::Size(quota),
+                    HumanFmt::BinarySize(QUOTA_BLOCK_SIZE)
+                );
+            }
+            Some(quota) => {
+                info!(
+                    "Startup cache size: {} in {files} files (quota={}, {free}, scanned in {scanned})",
+                    HumanFmt::Size(cache_size),
+                    HumanFmt::Size(quota)
+                );
+            }
+            None => {
+                info!(
+                    "Startup cache size: {} in {files} files (quota=unlimited, {free}, scanned in {scanned})",
+                    HumanFmt::Size(cache_size)
+                );
+            }
         }
     }
 
@@ -600,7 +644,8 @@ impl CacheQuota {
             drop(mg);
             // A cache sitting at its quota rejects on *every* cacheable
             // miss until cleanup runs, so only the first is a warning.
-            warn_once_or_info!(
+            info_or_warn!(
+                !first_fire(&DISK_QUOTA_WARNING),
                 "Disk quota reached while reserving space for {debname} (cache size {}, reserving {}, quota {}); rejecting the download with 503",
                 HumanFmt::Size(curr),
                 HumanFmt::Size(reserved.get()),

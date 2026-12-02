@@ -1344,6 +1344,7 @@ mod tests {
             probes.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             ProbedSpace::Measured(Some(FsSpace {
+                name_max: None,
                 free_bytes: 42,
                 inodes: None,
             }))

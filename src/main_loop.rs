@@ -8,7 +8,6 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    num::NonZero,
     sync::OnceLock,
     time::Duration,
 };
@@ -39,6 +38,7 @@ use crate::sendfile_conn;
 use crate::{
     AppState, DB_DRAIN_TIMEOUT, OUTPUT_LOG_REOPEN,
     active_downloads::ActiveDownloads,
+    cache_layout::NAME_MAX,
     cache_paths::CachePaths,
     cleanup::{
         CLEANUP_INTERVAL_SECS, FIRST_CLEANUP_DELAY_SECS, set_next_cleanup_epoch, task_cleanup,
@@ -59,7 +59,7 @@ use crate::{
     request_dispatch::ClientAcls,
     runtime_details,
     sqlite_error::SqlxErrorReport,
-    task_cache_scan::{CacheScanError, scan_cache_for_mirrors},
+    task_cache_scan::{CacheScanError, scan_startup_cache},
     warn_once_or_debug, warn_once_or_info,
 };
 #[cfg(feature = "hyper")]
@@ -283,7 +283,7 @@ pub(crate) async fn main_loop(
     // counted twice.
     {
         let scan_start = Instant::now();
-        let scan = scan_cache_for_mirrors(&config.cache_directory, &mirrors).await;
+        let scan = scan_startup_cache(config, &mirrors).await;
         drop(mirrors);
         match scan {
             Ok(totals) => {
@@ -313,27 +313,16 @@ pub(crate) async fn main_loop(
                     None => "free disk space: unknown".to_owned(),
                 };
 
-                match rd.config.disk_quota.map(NonZero::get) {
-                    Some(quota) if cache_size > quota => {
-                        warn!(
-                            "Startup cache size of {} in {files} files exceeds quota {} ({free}, scanned in {scanned}); downloads are rejected as over quota until cleanup frees space",
-                            HumanFmt::Size(cache_size),
-                            HumanFmt::Size(quota)
-                        );
-                    }
-                    Some(quota) => {
-                        info!(
-                            "Startup cache size: {} in {files} files (quota={}, {free}, scanned in {scanned})",
-                            HumanFmt::Size(cache_size),
-                            HumanFmt::Size(quota)
-                        );
-                    }
-                    None => {
-                        info!(
-                            "Startup cache size: {} in {files} files (quota=unlimited, {free}, scanned in {scanned})",
-                            HumanFmt::Size(cache_size)
-                        );
-                    }
+                rd.cache_quota
+                    .log_startup_cache_size(cache_size, files, &free, &scanned);
+
+                if let Some(limit) = space.and_then(|space| space.name_max)
+                    && limit.get() < NAME_MAX
+                {
+                    warn!(
+                        "Cache filesystem {} limits filenames to {limit} bytes, below the {NAME_MAX}-byte cache naming limit. Downloads with longer cache filenames, including temporary suffixes, can fail with ENAMETOOLONG",
+                        rd.config.cache_directory.log_path()
+                    );
                 }
 
                 if let Some(detail) = healthcheck::low_inodes_detail(space.and_then(|s| s.inodes)) {

@@ -18,7 +18,7 @@
 use std::{net::Ipv6Addr, num::NonZero, path::Path};
 
 use hashbrown::HashMap;
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 use crate::{
     cache_paths::{CachePath, CachePaths, SUBDIR_SCRATCH},
@@ -27,18 +27,20 @@ use crate::{
     cache_walk::{
         AnomalyLevel, DirFailure, Entry, EntryKind, OnMissing, WalkContext, WalkOutcome, Walker,
     },
-    config::CacheHost,
+    config::{CacheHost, Config},
     database::{Database, MirrorEntry},
     deb_mirror::{
-        MirrorKind, NestedMirrorRelation, mirror_relative_path, nested_mirror_relation,
-        nested_paths_per_row,
+        MirrorKind, NestedMirrorRelation, is_deb_package, mirror_relative_path,
+        nested_mirror_relation, nested_paths_per_row,
     },
     error::ErrorReport,
     global_config, healthcheck,
+    humanfmt::HumanFmt,
     log_value::LogPathExt as _,
     metrics,
     partial_claim::is_claimed,
     partial_file::PARTIAL_SUFFIX,
+    permitted_host_cache::cache_permitted,
     sqlite_error::SqlxErrorReport,
     task_setup, warn_once_or_info,
 };
@@ -58,6 +60,8 @@ pub(crate) struct ScanTotals {
     /// Each file's `cache_quota::accounted_size`, the unit the quota counts in.
     pub(crate) bytes: u64,
     pub(crate) files: u64,
+    /// Quota-accounted bytes of finished packages in the structured pool or flat tree.
+    package_bytes: u64,
     /// The `.partial`s in a `tmp/` no download claimed when the scan reached
     /// them; a subset of `files`, their accounted sizes a subset of `bytes`.
     orphaned_files: u64,
@@ -91,11 +95,13 @@ impl std::ops::AddAssign for ScanTotals {
         let Self {
             bytes,
             files,
+            package_bytes,
             orphaned_files,
             orphaned_bytes,
         } = rhs;
         self.bytes = self.bytes.saturating_add(bytes);
         self.files = self.files.saturating_add(files);
+        self.package_bytes = self.package_bytes.saturating_add(package_bytes);
         self.orphaned_files = self.orphaned_files.saturating_add(orphaned_files);
         self.orphaned_bytes = self.orphaned_bytes.saturating_add(orphaned_bytes);
     }
@@ -157,13 +163,22 @@ pub(crate) async fn task_cache_scan(database: &Database) -> Result<ScanTotals, C
         }
     };
 
-    scan_cache_for_mirrors(&global_config().cache_directory, &mirrors).await
+    scan_cache_for_mirrors(&global_config().cache_directory, &mirrors, None).await
 }
 
-/// Scan against one mirror snapshot. Startup already has it from the migration checks.
-pub(crate) async fn scan_cache_for_mirrors(
+/// Use startup's mirror snapshot and report cached packages whose mirror
+/// the cleanup task will skip when reconciling against upstream indexes.
+pub(crate) async fn scan_startup_cache(
+    config: &Config,
+    mirrors: &[MirrorEntry],
+) -> Result<ScanTotals, CacheScanError> {
+    scan_cache_for_mirrors(&config.cache_directory, mirrors, Some(config)).await
+}
+
+async fn scan_cache_for_mirrors(
     cache_dir: &Path,
     mirrors: &[MirrorEntry],
+    startup_config: Option<&Config>,
 ) -> Result<ScanTotals, CacheScanError> {
     let paths = CachePaths::new(cache_dir);
     let cache_path = paths.root();
@@ -237,9 +252,10 @@ pub(crate) async fn scan_cache_for_mirrors(
             paths.host_dir(bucket.host, bucket.port),
             "the walked host directory must be the one CachePaths derives for its bucket"
         );
+        let mut host_totals = ScanTotals::default();
         for &(mirror, nested) in &bucket.mirrors {
             let mirror_dir = paths.mirror_dir(mirror.site());
-            totals += scan_mirror_dir(cache_path, &mirror_dir, mirror, nested).await;
+            host_totals += scan_mirror_dir(cache_path, &mirror_dir, mirror, nested).await;
         }
 
         // The host-level `flat/` subtree is a sibling of mirror dirs: scanned
@@ -249,7 +265,20 @@ pub(crate) async fn scan_cache_for_mirrors(
         let flat_path = paths.flat_root(bucket.host, bucket.port);
         let (_outcome, flat_totals) =
             scan_tree(cache_path, &flat_path, &FLAT_WALK, Level::Flat, "", &[]).await;
-        totals += flat_totals;
+        host_totals += flat_totals;
+        if let Some(config) = startup_config
+            && host_totals.package_bytes > 0
+            // An allowed alias of a plain group still serves this directory.
+            && !cache_permitted(config, bucket.host, bucket.port)
+        {
+            let authority = bucket.host.format_authority(bucket.port);
+            warn!(
+                "Cache holds {} of packages in {} for mirror {authority}, which is excluded by allowed_mirrors or allowed_mirror_ports. The packages count towards cache size and any disk quota, and cleanup keeps them. Stop the daemon and delete the directory to reclaim the space, or allow the mirror again",
+                HumanFmt::Size(host_totals.package_bytes),
+                paths.host_dir(bucket.host, bucket.port)
+            );
+        }
+        totals += host_totals;
     }
 
     match walker.finish() {
@@ -333,7 +362,14 @@ async fn scan_tree(
                 };
                 let size = accounted_size(mdata.len());
                 totals.add_file(size);
-                if entry.tag() == Level::Tmp
+                let level = entry.tag();
+                let unexpected = is_unexpected_file(level, entry.name());
+                if (level == Level::Mirror && !unexpected)
+                    || (level == Level::Flat && entry.name().to_str().is_some_and(is_deb_package))
+                {
+                    totals.package_bytes = totals.package_bytes.saturating_add(size);
+                }
+                if level == Level::Tmp
                     && entry
                         .name()
                         .as_encoded_bytes()
@@ -342,7 +378,7 @@ async fn scan_tree(
                 {
                     totals.add_orphan(size);
                 }
-                if is_unexpected_file(entry.tag(), entry.name()) {
+                if unexpected {
                     entry.report_unexpected(
                         "counting it towards the cache size but excluding it from cleanup",
                     );
@@ -513,6 +549,7 @@ mod layout_totals_tests {
         assert!(matches!(outcome, WalkOutcome::Complete));
         assert_eq!((totals.bytes, totals.files), (5 * QUOTA_BLOCK_SIZE, 5));
         assert_eq!(totals.orphaned_files, 1);
+        assert_eq!(totals.package_bytes, QUOTA_BLOCK_SIZE);
 
         // The host-level flat tree: every directory recursed into, `dists/`
         // included, but `by-hash/` and `tmp/` are leaves.
@@ -529,6 +566,7 @@ mod layout_totals_tests {
         assert!(matches!(outcome, WalkOutcome::Complete));
         assert_eq!((totals.bytes, totals.files), (5 * QUOTA_BLOCK_SIZE, 5));
         assert_eq!(totals.orphaned_files, 1);
+        assert_eq!(totals.package_bytes, 3 * QUOTA_BLOCK_SIZE);
     }
 
     #[tokio::test]

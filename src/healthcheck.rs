@@ -102,6 +102,8 @@ static STATVFS_PROBE: ProbeSlot = ProbeSlot::new();
 pub(crate) struct FsSpace {
     /// Bytes available to unprivileged processes.
     pub(crate) free_bytes: u64,
+    /// Maximum bytes in a filename, when reported by the filesystem.
+    pub(crate) name_max: Option<NonZero<usize>>,
     /// `None` when the filesystem reports no inode limit at all (btrfs and
     /// other dynamically-allocating filesystems report a total of 0), which
     /// is not the same as "none left".
@@ -155,6 +157,7 @@ fn fs_space_from(path: &Path, joined: Result<nix::Result<Statvfs>, JoinError>) -
     let free_bytes = stat.blocks_available().saturating_mul(stat.fragment_size());
     Some(FsSpace {
         free_bytes,
+        name_max: usize::try_from(stat.name_max()).ok().and_then(NonZero::new),
         inodes: NonZero::new(stat.files()).map(|total| InodeSpace {
             free: stat.files_available(),
             total,
