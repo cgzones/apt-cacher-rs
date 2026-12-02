@@ -244,7 +244,7 @@ pub(crate) fn install_runtime_details() {
         start_time: time::OffsetDateTime::UNIX_EPOCH,
         config: Config::default(),
         cache_quota: CacheQuota::new(0, None),
-        checksum_registry: ChecksumRegistry::new(nonzero!(1)),
+        checksum_registry: ChecksumRegistry::new(nonzero!(1), Vec::new()),
         verify_throttle: VerifyThrottle::new(std::time::Duration::ZERO, std::time::Duration::ZERO),
         webif_hosts: WebifHosts::NONE,
     });

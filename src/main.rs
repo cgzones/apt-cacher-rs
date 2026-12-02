@@ -635,7 +635,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     #[cfg(feature = "hyper")]
     let config_http_timeout = config.http_timeout;
 
-    let checksum_registry = integrity::ChecksumRegistry::new(config.verify_checksums_max_entries);
+    let checksum_registry = integrity::ChecksumRegistry::new(
+        config.verify_checksums_max_entries,
+        permitted_host_cache::configured_mirror_hosts(&config),
+    );
 
     // Zeroed base when verification is off: the throttle can never arm, so
     // no call site needs to consult `verify_checksums`.

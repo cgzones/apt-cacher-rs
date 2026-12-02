@@ -56,7 +56,7 @@ use crate::{
     },
     cache_paths::{CachePath, CachePaths},
     cleanup::{Verdict, verify_cache_file},
-    config::Config,
+    config::{Config, DomainName},
     database::{Database, OriginEntry},
     deb_mirror::{Mirror, MirrorKind, normalize_uri_path},
     guards::DownloadWriteLease,
@@ -463,6 +463,9 @@ struct ScopeState {
     /// [`KeyKind::Index`] ones. Read only to explain a miss
     /// ([`RegistryMiss`]).
     packages: usize,
+    /// Whether an exact `allowed_mirrors` entry names the scope's host
+    /// (`ChecksumRegistry::new`); decided when the scope is created.
+    configured: bool,
 }
 
 /// Free-standing (not a `ScopeState` method) so a closure over the slots
@@ -555,6 +558,8 @@ struct RegistryInner {
     /// `Release` directories with a recorded date, across all scopes; see
     /// [`RELEASE_DATE_LIMIT`].
     dated_dirs: usize,
+    /// The hosts whose scopes are [`ScopeState::configured`].
+    configured_hosts: Box<[DomainName]>,
 }
 
 /// Scopes [`EvictionEpochs`] remembers before it forgets them all at once.
@@ -637,12 +642,16 @@ impl EvictionEpochs {
 }
 
 impl ChecksumRegistry {
-    pub(crate) fn new(cap: NonZero<usize>) -> Self {
+    /// `configured_hosts` are the canonical hosts the operator named exactly
+    /// (`permitted_host_cache::configured_mirror_hosts`): their scopes are
+    /// evicted only once every other scope is gone ([`evict`]).
+    pub(crate) fn new(cap: NonZero<usize>, configured_hosts: Vec<DomainName>) -> Self {
         Self {
             inner: Mutex::new(RegistryInner {
                 map: HashMap::new(),
                 len: 0,
                 dated_dirs: 0,
+                configured_hosts: configured_hosts.into_boxed_slice(),
             }),
             epochs: Mutex::new(EvictionEpochs::new(MAX_EPOCH_SCOPES)),
             date_losses: Mutex::new(EvictionEpochs::new(MAX_EPOCH_SCOPES)),
@@ -825,6 +834,7 @@ impl ChecksumRegistry {
                     hasher: _,
                     release_dates,
                     packages: _,
+                    configured: _,
                 } = state;
                 ARC_HEADER
                     + scope_bytes(scope)
@@ -895,7 +905,7 @@ impl ChecksumRegistry {
             // registry permanently sized below its working set looks idle
             // while verification coverage quietly drops.
             info_once!(
-                "Checksum registry reached its {} entry cap; evicting the oldest entries of the largest mirror scope (verification coverage drops for evicted keys)",
+                "Checksum registry reached its {} entry cap; evicting the oldest entries of the largest mirror scope, of mirrors no exact `allowed_mirrors` entry names first (verification coverage drops for evicted keys)",
                 cap
             );
             evict(inner, cap, &self.epochs, &self.date_losses);
@@ -942,7 +952,10 @@ impl RegistryInner {
                     authority: authority.to_owned(),
                     mirror_path: mirror_path.to_owned(),
                 }),
-                ScopeState::default(),
+                ScopeState {
+                    configured: names_configured_host(&self.configured_hosts, authority),
+                    ..ScopeState::default()
+                },
             ),
         };
         for &slot in slots {
@@ -952,6 +965,18 @@ impl RegistryInner {
         }
         state
     }
+}
+
+/// Whether the host of `authority` (a canonical `Mirror`'s
+/// `format_authority()`, any port) is one of `configured_hosts`. Compared as
+/// parsed [`DomainName`]s, as `ConfigDomainName::permits` compares an exact
+/// entry.
+fn names_configured_host(configured_hosts: &[DomainName], authority: &str) -> bool {
+    !configured_hosts.is_empty()
+        && http::uri::Authority::try_from(authority)
+            .ok()
+            .and_then(|authority| DomainName::new(authority.host()).ok())
+            .is_some_and(|host| configured_hosts.contains(&host))
 }
 
 impl ScopeState {
@@ -1010,10 +1035,12 @@ fn index_hash(hasher: &DefaultHashBuilder, slots: &VecDeque<Slot>, base: u64, se
 /// Free `cap / 4` live entries, plus however far past `cap + 1` a batch
 /// took the registry, oldest first and always from the scope currently
 /// holding the most entries, so one oversized (or hostile) index cannot
-/// drain the digests of every other mirror. A scope that drains empty is
-/// removed and the next-largest scope pays the remainder. Stale slots
-/// (re-inserted keys, whose live slot is newer) are skipped and do not count
-/// against the quota.
+/// drain the digests of every other mirror. Scopes of a configured host
+/// ([`ScopeState::configured`]) pay only once every other scope is drained:
+/// many small scopes under a wildcard entry would otherwise keep draining
+/// the largest honest one. A scope that drains empty is removed and the
+/// next in line pays the remainder. Stale slots (re-inserted keys, whose
+/// live slot is newer) are skipped and do not count against the quota.
 fn evict(
     inner: &mut RegistryInner,
     cap: usize,
@@ -1027,11 +1054,14 @@ fn evict(
     let mut scopes: BinaryHeap<_> = inner
         .map
         .iter()
-        .map(|(scope, state)| (state.len(), Arc::clone(scope)))
+        // A scope without digests (a date-only one) frees nothing, and
+        // draining it would only drop the Release dates it guards.
+        .filter(|(_, state)| state.len() > 0)
+        .map(|(scope, state)| (!state.configured, state.len(), Arc::clone(scope)))
         .collect();
     let mut live = 0usize;
     while live < quota {
-        let Some((_, scope)) = scopes.pop() else {
+        let Some((_, _, scope)) = scopes.pop() else {
             break;
         };
         let Some(state) = inner.map.get_mut(&scope) else {
@@ -1089,6 +1119,7 @@ fn evict(
             break;
         }
     }
+    metrics::CHECKSUM_REGISTRY_EVICTED.increment_by(live as u64);
 }
 
 /// Stale slots a scope with `live` entries may carry before the log is
@@ -2900,7 +2931,7 @@ mod tests {
 
     #[test]
     fn registry_insert_and_lookup() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         reg.insert(
             "deb.debian.org",
             "debian",
@@ -2928,7 +2959,7 @@ mod tests {
 
     #[test]
     fn registry_discriminates_mirrors_on_same_host() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         reg.insert("host", "m1", "foo_1_amd64.deb", [1u8; 32]);
         reg.insert("host", "m2", "foo_1_amd64.deb", [2u8; 32]);
         assert_eq!(reg.lookup("host", "m1", "foo_1_amd64.deb"), Some([1u8; 32]));
@@ -2939,7 +2970,7 @@ mod tests {
     #[test]
     fn registry_explains_a_miss_by_what_the_scope_holds() {
         const INDEX: &str = "dists/sid/main/binary-arm64/Packages.xz";
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let miss = |kind, held| RegistryMiss {
             kind,
             held,
@@ -2987,7 +3018,7 @@ mod tests {
 
     #[test]
     fn registry_miss_counts_survive_eviction() {
-        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), Vec::new());
         assert!(reg.insert_release(
             "h",
             "m",
@@ -3052,7 +3083,7 @@ mod tests {
 
     #[test]
     fn registry_evicts_oldest_at_cap() {
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         for i in 0..4u8 {
             reg.insert("h", "m", &format!("p{i}"), [i; 32]);
         }
@@ -3071,7 +3102,7 @@ mod tests {
     fn registry_evicts_from_the_largest_scope_first() {
         // One hostile index (scope B) must not evict another mirror's
         // digests (scope A): at the cap, the largest scope pays.
-        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), Vec::new());
         for i in 0..4u8 {
             reg.insert("a", "m", &format!("a{i}"), [i; 32]);
         }
@@ -3089,9 +3120,97 @@ mod tests {
         assert!(reg.lookup("b", "m", "b7").is_some(), "b's newest present");
     }
 
+    /// With every scope configured, eviction is what it is without the
+    /// classes: largest scope first, oldest entries first.
+    #[test]
+    fn configured_scopes_alone_evict_from_the_largest_first() {
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), configured(&["a", "b"]));
+        for i in 0..4u8 {
+            reg.insert("a", "m", &format!("a{i}"), [i; 32]);
+        }
+        for i in 0..8u8 {
+            reg.insert("b", "m", &format!("b{i}"), [i; 32]);
+        }
+        assert!(reg.len() <= 8, "registry stayed within cap");
+        for i in 0..4u8 {
+            assert!(reg.lookup("a", "m", &format!("a{i}")).is_some(), "a{i}");
+        }
+        assert!(reg.lookup("b", "m", "b0").is_none(), "b's oldest evicted");
+        assert!(reg.lookup("b", "m", "b7").is_some(), "b's newest present");
+    }
+
+    fn configured(hosts: &[&str]) -> Vec<DomainName> {
+        hosts
+            .iter()
+            .map(|host| DomainName::new(host).expect("valid host"))
+            .collect()
+    }
+
+    /// Many small scopes of mirrors no exact `allowed_mirrors` entry names
+    /// (a wildcard mirror answering any path) must not drain a configured
+    /// mirror, however large it is.
+    #[test]
+    fn configured_scopes_are_evicted_after_every_other_scope() {
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), configured(&["a.test"]));
+        let evicted_before = metrics::CHECKSUM_REGISTRY_EVICTED.get();
+        for i in 0..6u8 {
+            reg.insert("a.test", "m", &format!("a{i}"), [i; 32]);
+        }
+        for i in 0..20u8 {
+            reg.insert(&format!("w{i}.wild.test"), "m", "x", [i; 32]);
+        }
+        assert!(reg.len() <= 9, "registry stayed within cap");
+        for i in 0..6u8 {
+            assert!(
+                reg.lookup("a.test", "m", &format!("a{i}")).is_some(),
+                "a{i} must survive eviction driven by unconfigured scopes"
+            );
+        }
+        assert_eq!(reg.scope_epoch("a.test", "m"), 0, "never evicted from");
+
+        // Once only configured scopes are left, they pay too.
+        for i in 0..4u8 {
+            reg.insert("a.test", "m", &format!("b{i}"), [i; 32]);
+        }
+        assert!(reg.lookup("a.test", "m", "a0").is_none());
+        assert!(reg.lookup("a.test", "m", "b3").is_some());
+        assert_eq!(
+            metrics::CHECKSUM_REGISTRY_EVICTED.get() - evicted_before,
+            30 - reg.len() as u64,
+            "every entry inserted and gone was counted"
+        );
+    }
+
+    /// A configured mirror is one by its canonical host on any port, also
+    /// for an IPv6 authority.
+    #[test]
+    fn a_scope_is_configured_by_its_host() {
+        let reg = ChecksumRegistry::new(
+            NonZero::new(100).unwrap(),
+            configured(&["2001:db8::1", "deb.debian.org"]),
+        );
+        for (authority, expected) in [
+            ("[2001:db8::1]:8080", true),
+            ("[2001:db8::1]", true),
+            ("deb.debian.org:8080", true),
+            ("deb.debian.org", true),
+            ("security.debian.org", false),
+            ("[2001:db8::2]", false),
+        ] {
+            reg.insert(authority, "m", "p", [0; 32]);
+            let configured = reg
+                .inner
+                .lock()
+                .scope(authority, "m")
+                .expect("scope created")
+                .configured;
+            assert_eq!(configured, expected, "{authority}");
+        }
+    }
+
     #[test]
     fn registry_evicts_once_per_batch_including_the_overshoot() {
-        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), Vec::new());
         for i in 0..4u8 {
             reg.insert("a", "m", &format!("a{i}"), [i; 32]);
         }
@@ -3119,7 +3238,7 @@ mod tests {
 
     #[test]
     fn eviction_drains_scopes_in_size_order_and_stops_at_the_quota() {
-        let reg = ChecksumRegistry::new(NonZero::new(2).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(2).unwrap(), Vec::new());
         {
             let mut inner = reg.inner.lock();
             for (host, count) in [("largest", 4), ("medium", 3), ("small", 2), ("tiny", 1)] {
@@ -3147,7 +3266,7 @@ mod tests {
     fn eviction_shrinks_the_scope_it_drains() {
         // One scope fills the cap, then another mirror's inserts make it pay
         // for the evictions.
-        let reg = ChecksumRegistry::new(NonZero::new(1000).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(1000).unwrap(), Vec::new());
         for i in 0..1000u32 {
             reg.insert("big", "m", &format!("b{i}"), [0; 32]);
         }
@@ -3205,7 +3324,7 @@ mod tests {
 
     #[test]
     fn eviction_bumps_the_epoch_of_each_drained_scope() {
-        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), Vec::new());
         for i in 0..8u32 {
             reg.insert("big", "m", &format!("b{i}"), [0; 32]);
         }
@@ -3237,7 +3356,7 @@ mod tests {
 
     #[test]
     fn registry_reinsert_refreshes_value() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         reg.insert("h", "m", "p", [1u8; 32]);
         reg.insert("h", "m", "p", [2u8; 32]);
         assert_eq!(reg.lookup("h", "m", "p"), Some([2u8; 32]));
@@ -3400,7 +3519,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_release_populates_packages_digests() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let pkg_sha = [0x77u8; 32];
         let release = format!(
             "Origin: Test\nSHA256:\n 0000000000000000000000000000000000000000000000000000000000000000 1 main/binary-amd64/Release\n {} 4242 main/binary-amd64/Packages.xz\n",
@@ -3493,7 +3612,7 @@ mod tests {
                 write(layout, leaf, packages.as_bytes());
             }
 
-            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
             let ingested = ingest_cached_suite(
                 &reg,
                 cache,
@@ -3559,7 +3678,7 @@ mod tests {
                 &entry(CacheLayout::Dists, "sid_main_binary-amd64_Packages"),
             );
 
-            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
             let mut events = events_during(|| {
                 runtime.block_on(ingest_cached_suite(
                     &reg,
@@ -3619,7 +3738,7 @@ mod tests {
             }
             write("sid_main_binary-amd64_Packages", packages.as_bytes());
 
-            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
             let ingested = ingest_cached_suite(
                 &reg,
                 cache,
@@ -3712,7 +3831,7 @@ mod tests {
             ],
         );
 
-        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         let ingested = ingest_cached_suite(
             &reg,
             cache,
@@ -3754,7 +3873,7 @@ mod tests {
         );
         let touch = INGEST_LEDGER.claim(&gz, 0).expect("the touch's claim");
 
-        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         let ingested = ingest_cached_suite(
             &reg,
             cache,
@@ -3793,7 +3912,7 @@ mod tests {
 
         // A client's update registered the newer source and its `Packages`
         // before the startup pass reached the suite.
-        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         reg.insert(host, "debian", "hello_1.0_amd64.deb", new_sha);
         assert!(reg.insert_release(host, "debian", "debian/dists/sid", newer_date, &[]));
         let ingested = ingest_cached_suite(
@@ -3817,7 +3936,7 @@ mod tests {
         const DIR: &str = "debian/dists/sid";
         let (old_sha, new_sha) = ([0x01; 32], [0x02; 32]);
         let f = temp_file_with(hello_packages(old_sha).as_bytes());
-        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         reg.insert("h", "debian", "hello_1.0_amd64.deb", new_sha);
         assert!(reg.insert_release("h", "debian", DIR, Some(200), &[]));
         let ingest = |date| {
@@ -3870,7 +3989,7 @@ mod tests {
             .expect("writing to a String");
         }
         let f = temp_file_with(packages.as_bytes());
-        let reg = ChecksumRegistry::new(NonZero::new(1000).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(1000).expect("non-zero"), Vec::new());
         reg.insert("h", "debian", "p0_1_amd64.deb", [0x02; 32]);
         assert!(reg.insert_release("h", "debian", DIR, Some(200), &[]));
         let err = ingest_packages_file(
@@ -3896,9 +4015,25 @@ mod tests {
         assert_eq!(reg.len(), 1, "nothing of the stale file registered");
     }
 
+    /// Eviction frees digests: a scope that only records a Release date
+    /// keeps it, so an older Release of that directory stays refused.
+    #[test]
+    fn eviction_leaves_date_only_scopes_alone() {
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), configured(&["named.test"]));
+        assert!(reg.insert_release("other.test", "debian", "debian/dists/sid", Some(200), &[]));
+        for i in 0..8u8 {
+            reg.insert("named.test", "debian", &format!("p{i}"), [i; 32]);
+        }
+        assert!(reg.len() <= 4, "the registry evicted");
+        assert!(
+            !reg.insert_release("other.test", "debian", "debian/dists/sid", Some(100), &[]),
+            "the recorded date still holds off an older Release"
+        );
+    }
+
     #[test]
     fn date_only_scopes_are_bounded() {
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         for n in 0..MAX_EPOCH_SCOPES + 10 {
             let mirror_path = format!("m{n}");
             let dir = format!("{mirror_path}/dists/sid");
@@ -3912,7 +4047,7 @@ mod tests {
     async fn a_restore_stops_once_an_eviction_drained_its_scope_dates() {
         const DIR: &str = "debian/dists/sid";
         const INDEX: &str = "debian/dists/sid/main/binary-amd64/Packages";
-        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(8).unwrap(), Vec::new());
         assert!(reg.insert_release(
             "z.test",
             "debian",
@@ -3980,7 +4115,7 @@ mod tests {
     fn an_undated_release_listing_nothing_creates_no_scope() {
         // A soft-404 page answering for `InRelease` parses as just that; its
         // record would hold off no source, so it must not take a scope.
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         for n in 0..10 {
             let mirror_path = format!("m{n}");
             let dir = format!("{mirror_path}/dists/sid");
@@ -3995,7 +4130,7 @@ mod tests {
     #[test]
     fn an_undated_release_records_no_date() {
         const DIR: &str = "debian/dists/sid";
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         let slot = Slot::for_key("debian/dists/sid/main/binary-amd64/Packages", [1; 32]);
         assert!(reg.insert_release("z.test", "debian", DIR, None, &[slot]));
         assert!(reg.insert_release("z.test", "debian", "debian/dists/soft404", None, &[]));
@@ -4030,7 +4165,10 @@ mod tests {
         );
         let newer =
             index_parser::parse_release_header("Date: Sun, 20 Sep 2026 08:53:33 UTC\n").date;
-        let reg = Arc::new(ChecksumRegistry::new(NonZero::new(12).expect("non-zero")));
+        let reg = Arc::new(ChecksumRegistry::new(
+            NonZero::new(12).expect("non-zero"),
+            Vec::new(),
+        ));
 
         // Every `Release` slot held: the pass stops right before ingesting
         // the older cached `InRelease` it selected.
@@ -4126,7 +4264,10 @@ mod tests {
             Some("Sat, 19 Sep 2026 08:53:33 UTC"),
             &[("Packages", packages.as_bytes())],
         );
-        let reg = Arc::new(ChecksumRegistry::new(NonZero::new(100).expect("non-zero")));
+        let reg = Arc::new(ChecksumRegistry::new(
+            NonZero::new(100).expect("non-zero"),
+            Vec::new(),
+        ));
         let slots = RELEASE_INGEST_SLOTS
             .acquire_many(u32::try_from(RELEASE_INGEST_QUEUE).expect("small queue"))
             .await
@@ -4180,7 +4321,7 @@ mod tests {
     #[tokio::test]
     async fn a_rerun_after_a_commit_ingests_the_new_file_unguarded() {
         const DIR: &str = "debian/dists/sid";
-        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         assert!(reg.insert_release("rerun.test", "debian", DIR, Some(200), &[]));
         let f = temp_file_with(hello_packages([0x22; 32]).as_bytes());
         let mut claim = INGEST_LEDGER.claim(f.path(), 0).expect("claim");
@@ -4210,7 +4351,7 @@ mod tests {
 
     #[test]
     fn release_dates_are_bounded_across_scopes() {
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         // One scope, any number of suites (`dists/<name>/`) under it; the
         // name sorts last, so eviction drains it first among equals.
         reg.insert("z.test", "debian", "a_1_amd64.deb", [1; 32]);
@@ -4317,7 +4458,7 @@ mod tests {
         // the cap of 8, its first `Packages` file's two do not, and the
         // eviction takes three of the largest scope's oldest entries -- its
         // `Release` keys and `hello` -- leaving `world` and the dates.
-        let reg = ChecksumRegistry::new(NonZero::new(8).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(8).expect("non-zero"), Vec::new());
         for n in 0..6 {
             reg.insert(
                 &format!("o{n}.test"),
@@ -4369,7 +4510,7 @@ mod tests {
         let inrelease = release_file(&dir, "InRelease", Some(newer), &new_hex);
         let release = release_file(&dir, "Release", Some(older), &old_hex);
         for newer_first in [true, false] {
-            let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+            let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
             let ingest_order = if newer_first {
                 [&inrelease, &release]
             } else {
@@ -4395,7 +4536,7 @@ mod tests {
         // With the scope present (an earlier ingest) and on a cold registry
         // (a restart), which the source then creates.
         for warm in [true, false] {
-            let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+            let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
             if warm {
                 reg.insert("h", "debian", "a_1_amd64.deb", [1; 32]);
             }
@@ -4435,7 +4576,7 @@ mod tests {
             &"11".repeat(32),
         );
         let undated = release_file(&dir, "Release", None, &"22".repeat(32));
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         ingest_release_file(&reg, "h", "debian", &dated, "debian/dists/sid")
             .await
             .expect("ingest");
@@ -4454,7 +4595,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_release_ingest_reports_its_dates_and_mtime() {
-        let reg = ChecksumRegistry::new(NonZero::new(64).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(64).expect("non-zero"), Vec::new());
         let release = temp_file_with(
             b"Date: Sun, 20 Sep 2026 08:53:33 UTC\nValid-Until: Sun, 27 Sep 2026 08:53:33 UTC\nSHA256:\n",
         );
@@ -4518,7 +4659,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let future_release = release_file(&dir, "Release", Some(&far_future), &future_hex);
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
 
         ingest_release_file(&reg, "h", "debian", &future_release, "debian/dists/sid")
             .await
@@ -4558,7 +4699,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("index");
             nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
-            let reg = ChecksumRegistry::new(crate::nonzero!(16));
+            let reg = ChecksumRegistry::new(crate::nonzero!(16), Vec::new());
             let ledger = IngestLedger::new(16);
             let slots = Semaphore::new(1);
             let mirror = structured_mirror("fifo.test", "debian");
@@ -4627,7 +4768,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_packages_populates_registry() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let sha_a = [0xaau8; 32];
         let sha_b = [0xbbu8; 32];
         let packages = format!(
@@ -4668,7 +4809,7 @@ mod tests {
             index_parser::hex_encode(&sha),
         );
         let ingest = async |packages: &[u8]| {
-            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
             let f = temp_file_with(packages);
             let result = ingest_packages_file(
                 &reg,
@@ -4707,7 +4848,7 @@ mod tests {
     #[tokio::test]
     async fn ingest_registers_every_stanza_across_batches() {
         let count = 2 * PendingDigests::BATCH + 7;
-        let reg = ChecksumRegistry::new(NonZero::new(4 * count).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(4 * count).expect("non-zero"), Vec::new());
         let digest = |i: usize| {
             let mut digest = [0u8; 32];
             digest[..8].copy_from_slice(&(i as u64).to_be_bytes());
@@ -4757,7 +4898,7 @@ mod tests {
             deb_mirror::{Mirror, MirrorKind},
         };
 
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let sha = [0xaau8; 32];
         let packages = format!(
             "Package: a\nFilename: pool/main/a/a/a_1_amd64.deb\nSHA256: {}\n",
@@ -4789,7 +4930,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_packages_skips_filenames_no_cache_file_can_have() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let digest = index_parser::hex_encode(&[0xaau8; 32]);
         // A basename up to the 8 KiB line cap.
         let long = "a".repeat(8000);
@@ -4826,7 +4967,7 @@ mod tests {
         f.as_file()
             .set_len(limits::MAX_COMPRESSED_PACKAGES_SIZE.get() + 1)
             .expect("extend sparse");
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let err = ingest_packages_file(
             &reg,
             "deb.debian.org",
@@ -4844,7 +4985,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingest_packages_rejects_decompression_bomb() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
 
         // Highly-compressible payload: ~4 MiB of zero bytes gzips to a few KiB,
         // far past the 100x ratio cap.
@@ -4874,7 +5015,7 @@ mod tests {
     /// The magic bytes read for the sniff must not be lost to the decoder.
     #[tokio::test]
     async fn ingest_packages_sniffs_the_compression_it_parses() {
-        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"));
+        let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         let sha = [0x5au8; 32];
         let packages = format!(
             "Package: a\nFilename: pool/main/a/a/a_1_amd64.deb\nSHA256: {}\n",
@@ -4901,7 +5042,7 @@ mod tests {
 
     #[test]
     fn registry_reinsert_does_not_evict_live_under_stale_pressure() {
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         let d = [0u8; 32];
         reg.insert("h", "m", "a", d);
         reg.insert("h", "m", "b", d);
@@ -4974,7 +5115,7 @@ mod tests {
 
     #[test]
     fn registry_slot_compaction_bounds_memory() {
-        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap());
+        let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
         let d = [0u8; 32];
         reg.insert("h", "m", "a", d);
         // Every re-insert of a live key appends a stale slot. The compaction

@@ -6,7 +6,7 @@ use http::StatusCode;
 use crate::{
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
-    config::{ClientHost, Config, DomainName, HostError},
+    config::{ClientHost, Config, ConfigDomainName, DomainName, HostError},
     global_config,
     mem_usage::Footprint,
     metrics,
@@ -59,6 +59,33 @@ pub(crate) fn cache_permitted(
             .filter(|group| !group.remap && **group.main == *host)
             .flat_map(|group| &group.aliases)
             .any(|alias| mirror_permitted(config, alias, port))
+}
+
+/// The canonical hosts whose data the operator vouched for by name: every
+/// exact (non-wildcard) `allowed_mirrors` entry, and the main host of each
+/// alias group one of whose aliases is such an entry, since requests naming
+/// the alias are cached under the main host. Compared with a mirror's host
+/// as [`ConfigDomainName::permits`] compares an exact entry.
+#[must_use]
+pub(crate) fn configured_mirror_hosts(config: &Config) -> Vec<DomainName> {
+    let exact = || {
+        config
+            .allowed_mirrors
+            .iter()
+            .filter_map(ConfigDomainName::host)
+    };
+    let mut hosts: Vec<DomainName> = exact().cloned().collect();
+    for group in &config.aliases {
+        if !hosts.contains(&*group.main)
+            && group
+                .aliases
+                .iter()
+                .any(|alias| exact().any(|h| h == &**alias))
+        {
+            hosts.push((*group.main).clone());
+        }
+    }
+    hosts
 }
 
 /// Soft cap on the [`PermittedHostCache`] entry count.  Realistic apt
@@ -230,8 +257,7 @@ mod tests {
     #[test]
     fn a_database_mirror_needs_both_its_host_and_its_port_permitted() {
         let mut config = Config::default();
-        config.allowed_mirrors =
-            vec![crate::config::ConfigDomainName::new("deb.debian.org").expect("valid host")];
+        config.allowed_mirrors = vec![ConfigDomainName::new("deb.debian.org").expect("valid host")];
         config.allowed_mirror_ports = vec![NonZero::new(80).unwrap(), NonZero::new(443).unwrap()];
         let host = |name: &str| DomainName::new(name).expect("valid host");
         assert!(mirror_permitted(&config, &host("deb.debian.org"), None));
@@ -289,6 +315,40 @@ mod tests {
             );
         }
         assert!(!mirror_permitted(&config, &host("common.test"), None));
+    }
+
+    #[test]
+    fn configured_hosts_are_exact_entries_and_the_groups_they_alias() {
+        use crate::config::{Alias, ClientHost};
+
+        let client = |name: &str| ClientHost::new(name).expect("valid host");
+        let group = |main: &str, alias: &str, remap: bool| Alias {
+            main: client(main).into_cache_host(),
+            aliases: vec![client(alias)],
+            remap,
+        };
+        let mut config = Config::default();
+        config.allowed_mirrors = ["*.wild.test", "Exact.test", "2001:DB8::1", "member.test"]
+            .into_iter()
+            .map(|name| ConfigDomainName::new(name).expect("valid host"))
+            .collect();
+        config.aliases = vec![
+            group("common.test", "member.test", false),
+            group("remap-main.wild.test", "member.test", true),
+            group("unlisted.wild.test", "other.wild.test", false),
+        ];
+        let configured = configured_mirror_hosts(&config);
+        let hosts: Vec<&str> = configured.iter().map(DomainName::as_str).collect();
+        assert_eq!(
+            hosts,
+            [
+                "exact.test",
+                "2001:db8::1",
+                "member.test",
+                "common.test",
+                "remap-main.wild.test"
+            ]
+        );
     }
 
     #[test]

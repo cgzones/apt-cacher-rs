@@ -941,6 +941,11 @@ fn build_integrity_group(g: &mut Groups) {
                 peak: None,
             });
         t.count_tip(
+            "Registry Evictions",
+            "Expected digests dropped because the registry reached verify_checksums_max_entries; their downloads cache unverified until the index is ingested again. Mirrors named exactly in allowed_mirrors lose theirs only once every other mirror's are gone. Climbing on every apt update means the cap is below the live working set.",
+            metrics::CHECKSUM_REGISTRY_EVICTED.get(),
+        );
+        t.count_tip(
             "Re-ingests (touch)",
             "Cached indexes re-ingested because a request answered from cache found their digests missing (restart, eviction, an earlier skip). Climbing on every apt update means verify_checksums_max_entries is below the live working set.",
             metrics::INGEST_TOUCH_TRIGGERED.get(),

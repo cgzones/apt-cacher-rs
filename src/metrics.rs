@@ -356,6 +356,9 @@ pub(crate) static CHECKSUM_MISMATCH: Signal = Signal::new();
 /// digest (best-effort coverage gap).
 pub(crate) static CHECKSUM_UNVERIFIED: Counter = Counter::new();
 
+/// Checksum-registry entries dropped at `verify_checksums_max_entries`.
+pub(crate) static CHECKSUM_REGISTRY_EVICTED: Accumulator = Accumulator::new();
+
 /// Cached indexes re-ingested because a request answered from cache found
 /// the registry without their digests (restart, eviction, an earlier skip
 /// or transient failure). Climbing with every `apt update` means the live
