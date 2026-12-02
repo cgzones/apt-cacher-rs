@@ -4,7 +4,7 @@
 //! with the status or failure that ended the attempt.
 
 use crate::cache_paths::CachePath;
-use std::{io::ErrorKind, num::NonZero, time::SystemTime};
+use std::{num::NonZero, time::SystemTime};
 
 use http::{StatusCode, Uri, uri::PathAndQuery};
 use tokio::io::AsyncReadExt as _;
@@ -15,7 +15,7 @@ use crate::cache_layout::ConnectionDetails;
 use crate::cleanup::{FetchFailure, IndexAnswer};
 use crate::deb_mirror::Mirror;
 use crate::error::{ErrorReport, UpstreamFetchError};
-use crate::fs_open::{CacheAccessFailure, CacheFile, count_cache_failure, hint_sequential_read};
+use crate::fs_open::{CacheAccessFailure, CacheFile, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
 use crate::integrity::note_cached_index_touch;
 use crate::limits::VOLATILE_CACHE_MAX_AGE;
@@ -103,7 +103,7 @@ pub(crate) async fn cleanup_index_fetch(
 ) -> Result<IndexAnswer<Vec<u8>>, FetchFailure> {
     let cache_path = conn_details.cache_file_path();
     match CacheFile::open_read(&cache_path).await {
-        Ok(file) => {
+        Ok(Some(file)) => {
             if let Some(answer) =
                 read_cached_index(file, &cache_path, max_bytes, SystemTime::now()).await
             {
@@ -111,9 +111,8 @@ pub(crate) async fn cleanup_index_fetch(
                 return Ok(answer);
             }
         }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Ok(None) => {}
         Err(err) => {
-            count_cache_failure(&err);
             error!(
                 "splice cleanup: failed to open cached file {cache_path}; returning 500:  {}",
                 ErrorReport(&err)
@@ -218,6 +217,30 @@ async fn cleanup_upstream_fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_open_cancelled_by_shutdown_is_no_disk_failure() {
+        use crate::test_support::{
+            connection_details, install_runtime_details, shut_down_runtime, structured_mirror,
+        };
+        use futures_util::FutureExt as _;
+
+        install_runtime_details();
+        let mut details = connection_details("Packages");
+        details.mirror = structured_mirror("fixture.test", "debian");
+        let uri = Uri::from_static("http://fixture.test/debian/Packages");
+        let handle = shut_down_runtime();
+        let _context = handle.enter();
+        let before = metrics::CACHE_IO_FAILURE.get();
+
+        let answer = cleanup_index_fetch(&details, &uri, crate::nonzero!(4)).now_or_never();
+
+        assert!(matches!(
+            answer.expect("cancelled"),
+            Ok(IndexAnswer::Status(StatusCode::INTERNAL_SERVER_ERROR))
+        ));
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
+    }
 
     #[test]
     fn a_copy_growing_after_stat_is_bounded_and_still_detected_as_oversized() {

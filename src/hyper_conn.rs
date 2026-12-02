@@ -37,7 +37,7 @@ use http_body::{Body, Frame};
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::OnUpgrade};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::tokio::TokioIo};
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tracing::{debug, error, info, trace, warn};
 
 use crate::limits::MAX_REQUEST_HEAD_SIZE;
@@ -79,10 +79,10 @@ use crate::{
         CacheAccessFailure, CacheFile, RegularCacheFile, count_cache_failure, hint_sequential_read,
     },
     global_cache_quota, global_config, global_webif_hosts,
-    guards::{Consequence, DownloadBarrier, InitBarrier, Settled},
+    guards::{Consequence, DownloadBarrier, DownloadWriteLease, InitBarrier, Settled},
     humanfmt::HumanFmt,
     hyper_transport::{TransportConnector, is_transport_error},
-    integrity::{note_cached_index_touch, note_release_revalidated},
+    integrity::{FinishedCacheFile, note_cached_index_touch, note_release_revalidated},
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
@@ -1280,24 +1280,73 @@ async fn serve_cache_miss(
     }
 }
 
+/// Each blocking write owns the descriptor and its lease together. If the
+/// worker is cancelled, rollback can only measure the partial after that write.
+/// The write's own error then goes unreported: the download has failed
+/// already.
 struct DownloadWriter<'a> {
-    writer: tokio::io::BufWriter<tokio::fs::File>,
+    target: Option<(std::fs::File, Arc<DownloadWriteLease>)>,
+    buffer: Vec<u8>,
     path: &'a Path,
 }
 
-impl DownloadWriter<'_> {
-    async fn write(&mut self, mut chunk: bytes::Bytes) -> Result<(), CacheError> {
-        self.writer
-            .write_all_buf(&mut chunk)
-            .await
-            .map_err(|error| CacheError::counted_io("write download cache file", self.path, error))
+impl<'a> DownloadWriter<'a> {
+    fn new(file: CacheFile, barrier: &DownloadBarrier, path: &'a Path, capacity: usize) -> Self {
+        Self {
+            target: Some((file.into_std(), barrier.write_lease())),
+            buffer: Vec::with_capacity(capacity),
+            path,
+        }
+    }
+
+    fn take_target(&mut self) -> Result<(std::fs::File, Arc<DownloadWriteLease>), CacheError> {
+        self.target.take().ok_or_else(|| {
+            CacheError::invalid("write download cache file", "previous write did not finish")
+        })
+    }
+
+    async fn write_batch<B: AsRef<[u8]> + Send + 'static>(
+        &mut self,
+        data: B,
+    ) -> Result<B, CacheError> {
+        use std::io::Write as _;
+
+        let (mut file, lease) = self.take_target()?;
+        let (target, data) = tokio::task::spawn_blocking(move || {
+            file.write_all(data.as_ref())?;
+            Ok::<_, std::io::Error>(((file, lease), data))
+        })
+        .await
+        .map_err(|err| CacheError::io("run download cache write", std::io::Error::other(err)))?
+        .map_err(|err| CacheError::counted_io("write download cache file", self.path, err))?;
+        self.target = Some(target);
+        Ok(data)
+    }
+
+    async fn write(&mut self, chunk: bytes::Bytes) -> Result<(), CacheError> {
+        if chunk.len() > self.buffer.capacity() - self.buffer.len() {
+            self.flush().await?;
+        }
+        if chunk.len() >= self.buffer.capacity() {
+            self.write_batch(chunk).await?;
+        } else {
+            self.buffer.extend_from_slice(&chunk);
+        }
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<(), CacheError> {
-        self.writer
-            .flush()
-            .await
-            .map_err(|error| CacheError::counted_io("flush download cache file", self.path, error))
+        if !self.buffer.is_empty() {
+            let buffer = std::mem::take(&mut self.buffer);
+            self.buffer = self.write_batch(buffer).await?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    async fn finish(&mut self) -> Result<FinishedCacheFile, CacheError> {
+        self.flush().await?;
+        Ok(FinishedCacheFile::from_flushed(self.take_target()?.0))
     }
 }
 
@@ -1307,7 +1356,7 @@ async fn download_file_worker(
     content_length: ContentLength,
     bytes: &mut u64,
     barrier: &mut DownloadBarrier,
-) -> Result<PreciseInstant, DownloadFailure> {
+) -> Result<(PreciseInstant, FinishedCacheFile), DownloadFailure> {
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| match error {
             RateCheckedBodyErr::RateTimeout(rate) => UpstreamError::rate(rate),
@@ -1330,9 +1379,7 @@ async fn download_file_worker(
             }
             writer.write(chunk).await?;
             if barrier.ping_due(count) {
-                // The bytes may still sit in the buffer or in tokio's
-                // queued write; a reader woken now would find none of them
-                // and wait for the next ping.
+                // Publish progress once the partial contains the buffered bytes.
                 writer.flush().await?;
                 barrier.ping();
             }
@@ -1356,8 +1403,7 @@ async fn download_file_worker(
         ContentLength::Exact(_) | ContentLength::Unknown(_) => {}
     }
     let upstream_done = PreciseInstant::now();
-    writer.flush().await?;
-    Ok(upstream_done)
+    Ok((upstream_done, writer.finish().await?))
 }
 
 /// Land the buffered tail after a failed download so a later request can
@@ -1376,7 +1422,7 @@ async fn download_file(
     conn_details: &ConnectionDetails,
     warn_on_override: bool,
     (body, content_length): (Incoming, ContentLength),
-    (outfile, outpath): (tokio::fs::File, TempPath),
+    (outfile, outpath): (CacheFile, TempPath),
     dbarrier: DownloadBarrier,
     resume_offset: u64,
     // When the answering request went out (the rate log's window), and when
@@ -1393,10 +1439,7 @@ async fn download_file(
     );
 
     let mut bytes = 0;
-    let mut writer = DownloadWriter {
-        writer: tokio::io::BufWriter::with_capacity(config.buffer_size, outfile),
-        path: &outpath,
-    };
+    let mut writer = DownloadWriter::new(outfile, &dbarrier, &outpath, config.buffer_size);
     let mut body = MaybeRated::new(body, RateChecker::from_config(config));
     let result = dbarrier
         // Detached from the connection that started it: the client either
@@ -1405,7 +1448,7 @@ async fn download_file(
             download_file_worker(&mut body, &mut writer, content_length, &mut bytes, barrier).await
         })
         .await;
-    let (dbarrier, t_upstream_done) = match result {
+    let (dbarrier, (t_upstream_done, outfile)) = match result {
         Ok(done) => done,
         Err(failed) => {
             // run concluded the primary cause; the failed download publishes
@@ -1416,10 +1459,7 @@ async fn download_file(
             return;
         }
     };
-    // Flushed by the worker as its last step, through the buffer and the
-    // file; the commit takes the idle file whole.
-    let outfile =
-        crate::integrity::FinishedCacheFile::from_flushed(writer.writer.into_inner()).await;
+    drop(writer);
 
     // Not created here: `integrity::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. The `warn_on_override` `try_exists` below
@@ -1465,8 +1505,9 @@ async fn download_file(
             .is_err()
         {
             // commit() logged the failure and dropped the barrier (abort
-            // path); its temp-file guard removed the partial. The client was
-            // already served from the live stream.
+            // path). A mismatching file is removed; any other failure keeps
+            // a permanent partial for a later resume. The client was already
+            // served from the live stream.
             return;
         }
     }
@@ -1859,15 +1900,7 @@ async fn serve_new_file_worker(
     let mut partial = if conn_details.cached_flavor() == CachedFlavor::Permanent
         && matches!(miss, CacheMiss::NotFound)
     {
-        match partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::Unprefixed)
-            .await
-        {
-            Ok(r) => r,
-            Err(partial_file::PartialOpenFailure { failure, guard }) => {
-                drop(guard);
-                return Err(failure.into());
-            }
-        }
+        partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::Unprefixed).await?
     } else {
         partial_file::PartialDownload::Scratch
     };
@@ -1966,7 +1999,7 @@ async fn serve_new_file_worker(
                     anomaly.detail(partial.offset())
                 ),
             );
-            partial.discard_resume().await;
+            partial.discard_resume().await?;
 
             if anomaly.needs_refetch() {
                 // Deliberately no validators and no Range: the partial file
@@ -2269,7 +2302,7 @@ async fn serve_new_file_worker(
                 &cd,
                 warn_on_override,
                 (body, body_content_length),
-                (outfile.into_tokio(), outpath),
+                (outfile, outpath),
                 dbarrier,
                 resume_offset,
                 (upstream_request_sent, head_timing.head_at),
@@ -3188,6 +3221,57 @@ mod tests {
     use crate::{
         cache_layout::CachedFlavor, upstream_head::FetchMode, xattr_helpers::XattrValue as _,
     };
+
+    #[test]
+    fn cancelled_write_keeps_quota_and_registry_until_it_lands() {
+        use super::{CacheFile, CachePath, DownloadWriter};
+        use crate::{
+            cache_quota::{CacheQuota, ReservedPartial},
+            partial_claim::PartialClaim,
+            test_support::{connection_details, download_barrier, pause_blocking_pool},
+        };
+        use futures_util::FutureExt as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = CachePath::from(dir.path().join("download.partial"));
+            let file = CacheFile::from(std::fs::File::create(&path).unwrap());
+            let quota = CacheQuota::new(0, None);
+            let claim = PartialClaim::acquire(path.clone()).unwrap();
+            let (active, barrier) = download_barrier(
+                &connection_details("writer.deb"),
+                &path,
+                &quota,
+                Some(ReservedPartial::new(claim, 0)),
+            )
+            .await;
+            let reserved = quota.current_size();
+            let mut writer = DownloadWriter::new(file, &barrier, &path, 8192);
+            writer
+                .write(bytes::Bytes::from(vec![42; 4096]))
+                .await
+                .unwrap();
+            let resume = pause_blocking_pool(&runtime);
+            let mut flush = Box::pin(writer.flush());
+            assert!(flush.as_mut().now_or_never().is_none());
+            drop(flush);
+            drop(writer);
+            drop(barrier);
+            assert_eq!(quota.current_size(), reserved);
+            assert_eq!(active.len(), 1);
+            resume.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), vec![42; 4096]);
+            assert_eq!(quota.current_size(), 4096);
+            assert_eq!(active.len(), 0);
+        });
+    }
 
     fn connect_server(
         config: crate::config::Config,

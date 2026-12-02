@@ -13,9 +13,6 @@
 * add option to import packages locally
 
 * return an error instead of panicking (a release build aborts) when runtime shutdown cancels an awaited job:
-  - `TempPath::renew` in *src/partial_file.rs* (its guard moves into the job, so a lost job loses it)
-  - `discard_partial` in *src/guards.rs* (the partial's guard and the write lease move into the job)
-  - `pwrite_buf_to_file` and `drain_pipe_to_file` in *src/splice/body.rs*
   - `sendfile_chunk_loop` in *src/sendfile_conn.rs*
   - `request_with_retry`'s scheme-probe task in *src/hyper_conn.rs*
   - `sweep_candidates` in *src/cleanup/sweep.rs* (`JoinError::into_panic()` panics on a cancelled job)
@@ -23,6 +20,13 @@
 * make the startup pass ingest the `Packages` file it verified: `restore_suite` in *src/integrity.rs* checks a path with
   `verify_cache_file`, then `ingest_packages_file` reopens it. In between, a replacement gets its digests registered
   without that check, and a deletion logs a warning
+
+* publish a checksum mismatch before unlinking the rejected partial: the job of `verify_and_rename` in *src/integrity.rs*
+  unlinks it while the entry still reads `Verifying`, and `RenameBarrier::commit` in *src/guards.rs* publishes
+  `Aborted(Discarded)` only afterwards. In between (one stat and one unlink, longer if the unlink stalls or fails) a
+  joiner opens the rejected file and serves it as complete. Publishing from inside the job (`blocking_write` on the
+  status, then the unlink) keeps a cancelled commit from skipping either step; publishing in the async tail and
+  unlinking in a second job does not
 
 * cleanups deferred because they require Rust 1.100 (released 2026-11-12) as minimum compiler:
   - `str::trim_prefix()` / `str::trim_suffix()` instead of `s.strip_prefix(..).unwrap_or(s)`

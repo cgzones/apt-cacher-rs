@@ -2267,13 +2267,18 @@ async fn serve_unfinished_sendfile(
         };
     };
 
+    let file = match file.into_regular(&file_path) {
+        Ok(file) => file,
+        Err(CacheAccessFailure(_)) => {
+            return ZeroCopyResult::Invalid {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                msg: "Cache Access Failure",
+            };
+        }
+    };
     // Late-joiner: use the in-flight metadata captured from the active-
     // downloads status (no xattr reads — the temp file may still be
     // having its xattrs written concurrently).
-    let Ok(file) = file.into_regular(&file_path) else {
-        let (status, msg) = JoinFailure::CacheAccess.response_parts();
-        return ZeroCopyResult::Invalid { status, msg };
-    };
     let cache_info = CacheInfo::with_meta(file.metadata(), &status_meta);
 
     // Range handling uses the total upstream size (not the current partial

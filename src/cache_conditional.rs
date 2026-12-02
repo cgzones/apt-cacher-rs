@@ -373,6 +373,7 @@ impl CacheInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_open::CacheFile;
     use crate::test_support::local_client;
     use crate::xattr_helpers::XattrValue as _;
 
@@ -739,7 +740,7 @@ mod tests {
     fn an_empty_prefetched_snapshot_bypasses_the_metadata_store() {
         // The global metadata store is deliberately uninitialized in this test.
         let temp = tempfile::NamedTempFile::new().expect("create temp file");
-        let file = crate::fs_open::CacheFile::open_read_inline(temp.path())
+        let file = CacheFile::open_read_inline(temp.path())
             .expect("reopen temp file")
             .into_regular(temp.path())
             .expect("regular file");

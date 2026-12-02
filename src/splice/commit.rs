@@ -41,8 +41,7 @@ use tracing::{error, info};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails};
 use crate::database_task::{DatabaseCommand, DbCmdTransfer, TransferKind, send_db_command};
 use crate::error::ErrorReport;
-use crate::guards::Consequence;
-use crate::guards::RenameBarrier;
+use crate::guards::{Consequence, FailedDownload, RenameBarrier};
 use crate::humanfmt::HumanFmt;
 use crate::integrity::FinishedCacheFile;
 use crate::partial_file::TempPath;
@@ -111,19 +110,18 @@ impl CacheTarget {
         bytes: CompletionBytes,
         start: PreciseInstant,
     ) -> Result<CommitTail, ReportedDownloadFailure> {
-        let (target, drained) = self
-            .run(Consequence::Abandon, async |writer, _barrier| {
-                writer.drain().await
-            })
-            .await?;
         let Self {
             writer,
             dbarrier,
             temppath,
             dest_path,
             validators: _,
-        } = target;
-        let tempfile = FinishedCacheFile::from_writer(writer.finished(drained), sync_cache_file);
+        } = self;
+        let (dbarrier, drained) = dbarrier
+            .run(Consequence::Abandon, async |_barrier| writer.finish().await)
+            .await
+            .map_err(FailedDownload::into_reported)?;
+        let tempfile = FinishedCacheFile::from_writer(drained, sync_cache_file);
         let rbarrier = dbarrier.begin_rename().await;
         Ok(CommitTail {
             tempfile,
@@ -293,8 +291,9 @@ impl CommitTail {
     /// record the `Download` transfer.
     ///
     /// `None` means the commit failed: it logged the cause and dropped the
-    /// barrier, the temp-file guard removed the partial, and nothing is
-    /// cached, so no DB row is written.
+    /// barrier, and nothing is cached, so no DB row is written. A mismatching
+    /// file is removed; any other failure keeps a permanent partial for a
+    /// later resume.
     async fn commit(self) -> Option<Committed> {
         let Self {
             tempfile,

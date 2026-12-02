@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use nix::fcntl::{SpliceFFlags, splice, tee};
 use tokio::{
     io::{AsyncReadExt as _, Interest},
@@ -262,17 +263,9 @@ pub(super) enum ClientEnd {
     Demoted(DemotedDelivery),
 }
 
-/// A blocking cache write must retain both the descriptor and the permission
-/// to write this partial. On cancellation a job can outlive the async transfer;
-/// its last owner releases the lease only after the descriptor is closed.
-struct LeasedCacheFile {
-    file: CacheFile,
-    _write_lease: Arc<DownloadWriteLease>,
-}
-
 /// The single append owner of the cache file: cursor, pending batch bytes,
-/// digest and write lease. A direct write first flushes the batched bytes
-/// that precede it.
+/// digest and write lease. A direct write flushes no batch, so it must
+/// precede the body loop's ([`Self::write_owned`]).
 pub(super) struct CacheWriter {
     core: CacheWriterCore,
     sink: CacheSink,
@@ -280,8 +273,10 @@ pub(super) struct CacheWriter {
 
 pub(super) struct CacheWriterCore {
     path: CachePath,
-    // A queued write retains this file and its lease even on cancellation.
-    leased_file: Arc<LeasedCacheFile>,
+    file: Arc<CacheFile>,
+    // Each blocking write takes the lease and hands it back on join. Cancelling
+    // the await permanently disables further writes and commit on this writer.
+    write_lease: Option<Arc<DownloadWriteLease>>,
     file_offset: i64,
     hasher: Option<StreamHasher>,
     /// Some byte of this transfer reached the file (a body prefix or a
@@ -311,29 +306,21 @@ impl<S> std::ops::Deref for CacheWriterRef<'_, S> {
     }
 }
 
-/// A writer whose pending bytes have drained. No writable access escapes
-/// this wrapper; only the commit file can be extracted.
-pub(crate) struct DrainedCacheWriter(CacheWriter);
+/// The file and digest from a writer that joined its last write and drained its batch.
+pub(crate) struct DrainedCacheWriter {
+    file: CacheFile,
+    digest: Option<StreamedDigest>,
+}
 
 impl DrainedCacheWriter {
     pub(crate) fn into_parts(self) -> (CacheFile, Option<StreamedDigest>) {
-        let CacheWriterCore {
-            leased_file,
-            hasher,
-            ..
-        } = self.0.core;
-        // A successful drain joined every blocking write. Demoted readers own
-        // a duplicate descriptor, so only this writer retains the leased file.
-        let leased =
-            Arc::into_inner(leased_file).expect("drained writer owns its file exclusively");
-        (leased.file, hasher.map(StreamHasher::finalize))
+        (self.file, self.digest)
     }
 }
 
-/// Proof that [`CacheWriter::drain`] succeeded, redeemed by
-/// [`CacheWriter::finished`].
-#[derive(Debug)]
-pub(super) struct Drained(());
+fn unfinished_write() -> CacheError {
+    CacheError::invalid("splice cache write", "previous write did not finish")
+}
 
 /// The batch a [`CacheWriter`] lands from, installed by the body loop that
 /// fills it.
@@ -362,10 +349,8 @@ impl CacheWriter {
         Self {
             core: CacheWriterCore {
                 path: path.clone(),
-                leased_file: Arc::new(LeasedCacheFile {
-                    file: tempfile,
-                    _write_lease: dbarrier.write_lease(),
-                }),
+                file: Arc::new(tempfile),
+                write_lease: Some(dbarrier.write_lease()),
                 file_offset,
                 hasher,
                 landed_once: sticky::Bool::new(),
@@ -377,19 +362,14 @@ impl CacheWriter {
     /// `pwrite` a body prefix or a fully buffered body at the current
     /// offset, before a body loop installs its batch. The caller publishes
     /// the progress, and only after this returns.
-    ///
-    /// The buffer moves into the blocking job and back instead of being
-    /// copied, so a fully buffered body is still the caller's to serve once
-    /// this returns -- on failure too.
-    pub(super) async fn write_owned(&mut self, buf: &mut Vec<u8>) -> Result<(), DownloadFailure> {
+    pub(super) async fn write_owned(&mut self, mut buf: Bytes) -> Result<(), DownloadFailure> {
         debug_assert!(
             matches!(self.sink, CacheSink::Direct),
             "a direct write precedes the body loop's batch"
         );
-        self.core
-            .append(buf, 0..buf.len())
-            .await
-            .map_err(|err| CacheError::counted_io("splice cache write", &self.path, err).into())
+        let len = buf.len();
+        self.core.append(&mut buf, 0..len).await?;
+        Ok(())
     }
 
     /// Install the zero-copy loop's pipes as the batch. Its bytes never
@@ -428,15 +408,15 @@ impl CacheWriter {
         }
     }
 
-    /// Land the pending batch. A failure leaves the writer with its owner,
-    /// to salvage like any body failure.
-    pub(super) async fn drain(&mut self) -> Result<Drained, DownloadFailure> {
+    /// Join the final write and consume the writer before handing its file to commit.
+    pub(super) async fn finish(mut self) -> Result<DrainedCacheWriter, DownloadFailure> {
         self.sink.flush(&mut self.core).await?;
-        Ok(Drained(()))
-    }
-
-    pub(super) fn finished(self, _drained: Drained) -> DrainedCacheWriter {
-        DrainedCacheWriter(self)
+        let _lease = self.core.write_lease.ok_or_else(unfinished_write)?;
+        let file = Arc::into_inner(self.core.file).ok_or_else(unfinished_write)?;
+        Ok(DrainedCacheWriter {
+            file,
+            digest: self.core.hasher.map(StreamHasher::finalize),
+        })
     }
 
     /// Preserve received bytes on failure. They were consumed from the
@@ -446,24 +426,22 @@ impl CacheWriter {
     ///
     /// Nothing lands twice: the pipe owner resolves duplicate bytes before
     /// appending the unique tail, and the read buffer lands only its
-    /// unwritten tail. The cache file keeps its write lease even when the
-    /// barrier has already published an abort. The barrier is not pinged
-    /// (the guarded runner publishes the retained failure after salvage, or
-    /// on cancellation) and nothing is counted (the bytes were counted as
-    /// downloaded when they arrived). A failed salvage is reported here and
-    /// does not replace the transfer's own error.
+    /// unwritten tail. The writer needs its own write lease for this; one
+    /// that lost it to a failed or cancelled write lands nothing more. The
+    /// barrier is not pinged (the guarded runner publishes the retained
+    /// failure after salvage, or on cancellation) and nothing is counted (the
+    /// bytes were counted as downloaded when they arrived). A failed salvage
+    /// is reported here and does not replace the transfer's own error.
     pub(super) async fn salvage(&mut self) {
         let landed = match std::mem::replace(&mut self.sink, CacheSink::Direct) {
             CacheSink::Direct => Ok(()),
-            CacheSink::Pipes(pipes) => {
-                pipes
-                    .salvage_into(&self.core.leased_file, &mut self.core.file_offset)
-                    .await
-            }
-            CacheSink::Buffer(mut batch) => land_buffer(&mut self.core, &mut batch).await,
+            CacheSink::Pipes(pipes) => pipes.salvage_into(&mut self.core).await,
+            CacheSink::Buffer(mut batch) => land_buffer(&mut self.core, &mut batch)
+                .await
+                .map_err(Into::into),
         };
         if let Err(err) = landed {
-            let _logged = Logged::cache_io_failure(format_args!(
+            let _logged = Logged::error(format_args!(
                 "splice proxy: failed to land the last received bytes of {} in the partial file; a later attempt resumes from a shorter partial:  {}",
                 self.path,
                 ErrorReport(&err)
@@ -475,7 +453,7 @@ impl CacheWriter {
 impl CacheWriterCore {
     /// Borrow the owned descriptor for explicit-offset reads of the cached prefix.
     pub(super) fn file(&self) -> &CacheFile {
-        &self.leased_file.file
+        &self.file
     }
 
     pub(super) fn position(&self) -> u64 {
@@ -484,34 +462,66 @@ impl CacheWriterCore {
             .expect("cache offsets are non-negative")
     }
 
-    /// Append the supplied range and hash it only after the whole write succeeds.
-    /// The blocking job retains the write lease on cancellation. Otherwise it
-    /// returns the buffer even on I/O failure, so the caller can serve or salvage it.
-    async fn append(&mut self, buf: &mut Vec<u8>, range: Range<usize>) -> std::io::Result<()> {
+    async fn run_write<T: Send + 'static>(
+        &mut self,
+        operation: impl FnOnce(&CacheFile) -> std::io::Result<T> + Send + 'static,
+    ) -> Result<T, CacheError> {
+        let lease = self.write_lease.take().ok_or_else(unfinished_write)?;
+        let file = Arc::clone(&self.file);
+        // A cancelled caller never sees this job's error, which then goes
+        // unreported: its download has failed already, and rollback measures
+        // whatever the write left in the file.
+        let (lease, result) = tokio::task::spawn_blocking(move || {
+            let result = operation(&file);
+            drop(file);
+            (lease, result)
+        })
+        .await
+        .map_err(|err| CacheError::io("run splice cache write", std::io::Error::other(err)))?;
+        let value =
+            result.map_err(|err| CacheError::counted_io("splice cache write", &self.path, err))?;
+        self.write_lease = Some(lease);
+        Ok(value)
+    }
+
+    /// Reuse the buffer after a successful write. A failed or cancelled write
+    /// leaves the writer without the lease needed to append or commit.
+    async fn append<B: AsRef<[u8]> + Default + Send + 'static>(
+        &mut self,
+        buf: &mut B,
+        range: Range<usize>,
+    ) -> Result<(), CacheError> {
         let count = range.len();
         if count == 0 {
             return Ok(());
         }
-        let leased = Arc::clone(&self.leased_file);
         let offset = self.file_offset;
         let owned = std::mem::take(buf);
         let mut hasher = self.hasher.take();
-        let result;
-        (*buf, self.hasher, result) = tokio::task::spawn_blocking(move || {
-            let bytes = &owned[range];
-            let result = pwrite_all(&leased.file, bytes, offset);
-            if result.is_ok()
-                && let Some(hasher) = &mut hasher
-            {
-                hasher.update(bytes);
-            }
-            (owned, hasher, result)
-        })
-        .await
-        .expect("spawn_blocking should not panic");
-        result?;
+        (*buf, self.hasher) = self
+            .run_write(move |file| {
+                let bytes = &owned.as_ref()[range];
+                pwrite_all(file, bytes, offset)?;
+                if let Some(hasher) = &mut hasher {
+                    hasher.update(bytes);
+                }
+                Ok((owned, hasher))
+            })
+            .await?;
         self.file_offset += i64::try_from(count).expect("a buffer fits in i64");
         self.landed_once.set();
+        Ok(())
+    }
+
+    async fn drain_pipe(&mut self, rx: &Arc<OwnedFd>) -> Result<(), CacheError> {
+        let src = Arc::clone(rx);
+        let start = self.file_offset;
+        self.file_offset = self
+            .run_write(move |file| drain_pipe_to_file(&src, file, start))
+            .await?;
+        if self.file_offset > start {
+            self.landed_once.set();
+        }
         Ok(())
     }
 }
@@ -550,14 +560,7 @@ impl CacheMode for SplicePipes {
             return Ok(());
         }
         self.cache.mark_flushed();
-        core.landed_once.set();
-        drain_pipe_to_file(
-            &self.cache.sink.rx,
-            &core.leased_file,
-            &mut core.file_offset,
-        )
-        .await
-        .map_err(|err| CacheError::counted_io("splice cache write", &core.path, err))?;
+        core.drain_pipe(&self.cache.sink.rx).await?;
         Ok(())
     }
 }
@@ -571,16 +574,15 @@ impl CacheMode for CacheBatch<BufferSink> {
             return Ok(());
         }
         self.mark_flushed();
-        land_buffer(core, self)
-            .await
-            .map_err(|err| CacheError::counted_io("splice cache write", &core.path, err).into())
+        land_buffer(core, self).await?;
+        Ok(())
     }
 }
 
 async fn land_buffer(
     core: &mut CacheWriterCore,
     batch: &mut CacheBatch<BufferSink>,
-) -> std::io::Result<()> {
+) -> Result<(), CacheError> {
     let BufferSink { buf, landed } = &mut batch.sink;
     core.append(buf, *landed..buf.len()).await?;
     *landed = buf.len();
@@ -611,13 +613,7 @@ impl CacheWriterRef<'_, SplicePipes> {
     }
     async fn write_through(&mut self) -> Result<(), DownloadFailure> {
         self.flush().await?;
-        drain_pipe_to_file(
-            &self.sink.upstream_fd,
-            &self.core.leased_file,
-            &mut self.core.file_offset,
-        )
-        .await
-        .map_err(|err| CacheError::counted_io("splice cache write", &self.core.path, err))?;
+        self.core.drain_pipe(&self.sink.upstream_fd).await?;
         Ok(())
     }
 }
@@ -1777,14 +1773,10 @@ impl SplicePipes {
         Ok(())
     }
 
-    async fn salvage_into(
-        mut self,
-        cache_file: &Arc<LeasedCacheFile>,
-        file_offset: &mut i64,
-    ) -> std::io::Result<()> {
-        drain_pipe_to_file(&self.cache.sink.rx, cache_file, file_offset).await?;
-        self.discard_duplicate().await?;
-        drain_pipe_to_file(&self.upstream_fd, cache_file, file_offset).await?;
+    async fn salvage_into(mut self, core: &mut CacheWriterCore) -> Result<(), DownloadFailure> {
+        core.drain_pipe(&self.cache.sink.rx).await?;
+        self.discard_duplicate().await.map_err(internal_io)?;
+        core.drain_pipe(&self.upstream_fd).await?;
         Ok(())
     }
 }
@@ -2206,8 +2198,8 @@ fn range_overlap(
     local_start..local_end
 }
 
-/// Splice everything a pipe holds into the cache file at `file_offset`,
-/// advancing the offset by what landed.
+/// Splice everything a pipe holds into the cache file at `offset`, and
+/// return the offset behind what landed.
 ///
 /// Count-free by design. Every caller wants the pipe emptied -- `pipe_B`'s
 /// batch, `pipe_A` when it cannot join it, either pipe on the exit salvage --
@@ -2220,65 +2212,43 @@ fn range_overlap(
 /// and ends the drain; `Ok(0)` (write end closed and pipe empty) cannot happen
 /// while the caller holds the write end, and ends it too.
 ///
-/// One blocking-pool hop per call: splicing into a file is a disk write, and
-/// the whole loop runs inside the closure rather than one splice per hop.
-/// Both descriptors stay owned by that closure if its awaiting future is
-/// cancelled.
+/// Blocking: splicing into a file is a disk write. The whole loop runs in one
+/// [`CacheWriterCore::run_write`] job, which keeps both descriptors open if
+/// its awaiting future is cancelled.
 ///
-/// On an error the offset has still advanced by what landed before it, so
-/// the caller's `.partial` accounting stays exact.
-async fn drain_pipe_to_file(
-    rx: &Arc<OwnedFd>,
-    file: &Arc<LeasedCacheFile>,
-    file_offset: &mut i64,
-) -> std::io::Result<()> {
-    let src = Arc::clone(rx);
-    let dst = Arc::clone(file);
-    let start = *file_offset;
-
-    let (landed, off, outcome) = tokio::task::spawn_blocking(move || {
-        let mut off = start;
-        let mut landed: usize = 0;
-        let outcome = loop {
-            static_assert!(PIPE_BUFFER_SIZE > 0);
-            let res = splice(
-                src.as_fd(),
-                None,
-                dst.file.as_fd(),
-                Some(&mut off),
-                PIPE_BUFFER_SIZE as usize,
-                SpliceFFlags::SPLICE_F_MOVE,
-            );
-            match res {
-                Ok(0) | Err(nix::errno::Errno::EAGAIN) => break Ok(()),
-                Ok(n) => landed += n,
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(err) => break Err(errno_to_io_error(err, "splice to cache file failed")),
-            }
-        };
-        (landed, off, outcome)
-    })
-    .await
-    .expect("spawn_blocking should not panic");
-
-    debug_assert_eq!(
-        off - start,
-        i64::try_from(landed).expect("a pipe holds far less than i64::MAX bytes"),
-        "the offset advances by exactly what landed"
-    );
-    *file_offset = off;
-    outcome
+/// A partial write followed by an error ends the writer. Quota rollback
+/// measures the file after the job has released its lease.
+fn drain_pipe_to_file(src: &OwnedFd, file: &CacheFile, mut offset: i64) -> std::io::Result<i64> {
+    loop {
+        static_assert!(PIPE_BUFFER_SIZE > 0);
+        match splice(
+            src.as_fd(),
+            None,
+            file.as_fd(),
+            Some(&mut offset),
+            PIPE_BUFFER_SIZE as usize,
+            SpliceFFlags::SPLICE_F_MOVE,
+        ) {
+            Ok(0) | Err(nix::errno::Errno::EAGAIN) => return Ok(offset),
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(err) => return Err(errno_to_io_error(err, "splice to cache file failed")),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::test_support::{connection_details, local_client};
+    use crate::test_support::{
+        connected_tcp_pair, connection_details, download_barrier, install_runtime_details,
+        local_client,
+    };
     use std::task::{Context, Waker};
 
     use super::*;
     use crate::{
         active_downloads::{AbortReason, ActiveDownloadStatus},
         guards::Consequence,
+        partial_file::create_scratch_file,
     };
 
     #[tokio::test]
@@ -2306,7 +2276,7 @@ mod tests {
 
     #[test]
     fn demotion_serves_the_renamed_inode_after_the_writer_releases_its_lease() {
-        install_sendfile_config();
+        install_runtime_details();
         // Keep sendfile queued until the producer has released its lease.
         let (runtime, resume) = paused_blocking_runtime();
         runtime.block_on(async {
@@ -2315,14 +2285,13 @@ mod tests {
             nix::unistd::lseek(&scratch.file, 3, nix::unistd::Whence::SeekSet).unwrap();
             let barrier = cache_barrier(&scratch.path).await;
             let lease = Arc::downgrade(&barrier.write_lease());
-            let mut writer = CacheWriter::new(scratch.file, 13, None, &barrier, &scratch.path);
+            let writer = CacheWriter::new(scratch.file, 13, None, &barrier, &scratch.path);
             std::fs::rename(&scratch.path, scratch.path.with_extension("complete")).unwrap();
             std::fs::write(&scratch.path, b"wrong contents").unwrap();
-            let (peer, client) = crate::test_support::connected_tcp_pair().await;
+            let (peer, client) = connected_tcp_pair().await;
             let delivery = spawn_file_serve(&client, &writer, 7, 6, &barrier, None).unwrap();
             drop(client);
-            let drained = writer.drain().await.unwrap();
-            let (file, _) = writer.finished(drained).into_parts();
+            let (file, _) = writer.finish().await.unwrap().into_parts();
             drop(barrier);
             assert!(
                 lease.upgrade().is_none(),
@@ -2340,21 +2309,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn demotion_reads_bytes_appended_after_the_volatile_file_is_unlinked() {
-        install_sendfile_config();
+        install_runtime_details();
         let dir = tempfile::tempdir().unwrap();
-        let (file, path) =
-            crate::partial_file::create_scratch_file(dir.path().join("volatile").into(), None)
-                .await
-                .unwrap();
+        let (file, path) = create_scratch_file(dir.path().join("volatile").into(), None)
+            .await
+            .unwrap();
         let mut barrier = cache_barrier(&path).await;
         let mut writer = CacheWriter::new(file, 0, None, &barrier, &path);
         writer
-            .write_owned(&mut b"prefix-suf".to_vec())
+            .write_owned(Bytes::from_static(b"prefix-suf"))
             .await
             .unwrap();
         std::fs::remove_file(&*path).unwrap();
         path.defuse();
-        let (peer, client) = crate::test_support::connected_tcp_pair().await;
+        let (peer, client) = connected_tcp_pair().await;
         let delivery = spawn_file_serve(&client, &writer, 7, 6, &barrier, None).unwrap();
         drop(client);
         // The reader has started sending from the unlinked inode and still
@@ -2365,7 +2333,10 @@ mod tests {
             .expect("the available suffix starts arriving")
             .unwrap();
         assert_eq!(&first[..n], b"s");
-        writer.write_owned(&mut b"fix".to_vec()).await.unwrap();
+        writer
+            .write_owned(Bytes::from_static(b"fix"))
+            .await
+            .unwrap();
         barrier.ping();
         drop(writer);
         let _rename = barrier.begin_rename().await;
@@ -2376,12 +2347,15 @@ mod tests {
         Arc::new(fd.as_fd().try_clone_to_owned().unwrap())
     }
 
-    async fn owned_cache_file(scratch: &ScratchFile) -> Arc<LeasedCacheFile> {
+    async fn scratch_writer(scratch: &ScratchFile) -> CacheWriter {
         let barrier = cache_barrier(&scratch.path).await;
-        Arc::new(LeasedCacheFile {
-            file: scratch.file.as_fd().try_clone_to_owned().unwrap().into(),
-            _write_lease: barrier.write_lease(),
-        })
+        CacheWriter::new(
+            scratch.file.as_fd().try_clone_to_owned().unwrap().into(),
+            0,
+            None,
+            &barrier,
+            &scratch.path,
+        )
     }
 
     /// Keep queued I/O from finishing until the test releases the sender.
@@ -2405,8 +2379,7 @@ mod tests {
             let barrier = cache_barrier(&scratch.path).await;
             let lifetime = Arc::downgrade(&barrier.write_lease());
             let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
-            let mut prefix = b"prefix".to_vec();
-            let mut write = Box::pin(writer.write_owned(&mut prefix));
+            let mut write = Box::pin(writer.write_owned(Bytes::from_static(b"prefix")));
             assert!(
                 write
                     .as_mut()
@@ -2414,7 +2387,12 @@ mod tests {
                     .is_pending()
             );
             drop(write);
-            drop(writer);
+            assert!(
+                writer
+                    .write_owned(Bytes::from_static(b"retry"))
+                    .await
+                    .is_err()
+            );
             drop(barrier);
             assert!(
                 lifetime.upgrade().is_some(),
@@ -2426,6 +2404,10 @@ mod tests {
             resume.send(()).unwrap();
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert!(lifetime.upgrade().is_none());
+            assert!(
+                writer.finish().await.is_err(),
+                "the detached write finished without handing its state back"
+            );
             assert_eq!(std::fs::read(original_path).unwrap(), b"prefix");
             assert_eq!(std::fs::read(&scratch.path).unwrap(), b"replacement");
         });
@@ -2438,12 +2420,11 @@ mod tests {
             let scratch = ScratchFile::new();
             let (tx, rx) = create_pipe().unwrap();
             nix::unistd::write(&tx, b"body").unwrap();
-            let file = owned_cache_file(&scratch).await;
+            let mut writer = scratch_writer(&scratch).await;
             let source = owned_fd(&rx);
-            let file_lifetime = Arc::downgrade(&file);
+            let file_lifetime = Arc::downgrade(&writer.core.file);
             let pipe_lifetime = Arc::downgrade(&source);
-            let mut offset = 0;
-            let mut drain = Box::pin(drain_pipe_to_file(&source, &file, &mut offset));
+            let mut drain = Box::pin(writer.core.drain_pipe(&source));
             assert!(
                 drain
                     .as_mut()
@@ -2451,7 +2432,10 @@ mod tests {
                     .is_pending()
             );
             drop(drain);
-            drop(file);
+            assert!(
+                writer.finish().await.is_err(),
+                "a cancelled pipe write cannot commit"
+            );
             drop(source);
             drop(scratch.file);
             drop(rx);
@@ -2480,6 +2464,88 @@ mod tests {
             );
             assert_eq!(std::fs::read(original_path).unwrap(), b"body");
             assert_eq!(std::fs::read(&scratch.path).unwrap(), b"replacement");
+        });
+    }
+
+    #[test]
+    fn shutdown_fails_cache_writes_without_counting_a_disk_error() {
+        use futures_util::FutureExt as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let scratch = ScratchFile::new();
+        let (mut writer, mut pipe_writer, pipe) = runtime.block_on(async {
+            let (_, rx) = create_pipe().unwrap();
+            (
+                scratch_writer(&scratch).await,
+                scratch_writer(&scratch).await,
+                owned_fd(&rx),
+            )
+        });
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+        let _context = handle.enter();
+        let before = metrics::CACHE_IO_FAILURE.get();
+        let body = Bytes::from_static(b"buffered volatile body");
+        let failure = writer.write_owned(body.clone()).now_or_never().unwrap();
+        assert!(matches!(failure, Err(DownloadFailure::Cache(_))));
+        assert_eq!(body.as_ref(), b"buffered volatile body");
+        assert!(
+            pipe_writer
+                .core
+                .drain_pipe(&pipe)
+                .now_or_never()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
+    }
+
+    #[test]
+    fn cancelled_download_accounts_for_a_write_that_finishes_after_abort() {
+        use crate::{
+            cache_quota::{CacheQuota, ReservedPartial},
+            partial_claim::PartialClaim,
+        };
+
+        let (runtime, resume) = paused_blocking_runtime();
+        runtime.block_on(async {
+            let scratch = ScratchFile::new();
+            let quota = CacheQuota::new(0, None);
+            let claim = PartialClaim::acquire(scratch.path.clone()).unwrap();
+            let (_, barrier) = download_barrier(
+                &connection_details("writer.deb"),
+                &scratch.path,
+                &quota,
+                Some(ReservedPartial::new(claim, 0)),
+            )
+            .await;
+            let reserved = quota.current_size();
+            let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
+            let (submitted, ready) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let mut write = Box::pin(writer.write_owned(Bytes::from(vec![42; 8192])));
+                assert!(
+                    write
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                submitted.send(()).unwrap();
+                write.await.unwrap();
+                drop(barrier);
+            });
+            ready.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert_eq!(quota.current_size(), reserved);
+            resume.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert_eq!(std::fs::metadata(&scratch.path).unwrap().len(), 8192);
+            assert_eq!(quota.current_size(), 8192);
         });
     }
 
@@ -2517,27 +2583,16 @@ mod tests {
     const HASHED: Option<HashAlgo> = Some(HashAlgo::Sha256);
 
     async fn cache_barrier(path: &CachePath) -> DownloadBarrier {
-        use crate::{
-            active_downloads::ActiveDownloads, cache_metadata::UpstreamMetadata,
-            cache_quota::CacheQuota, guards::InitBarrier, upstream_head::ContentLength,
-        };
-        let active = ActiveDownloads::new();
-        let details = connection_details("writer.deb");
-        let origination = active.originate_uncapped(details.key());
-        let length = ContentLength::Exact(NonZero::new(1024 * 1024).unwrap());
-        let quota = CacheQuota::new(0, None)
-            .acquire(&details.client, length, 0, None, "writer.deb")
-            .await
-            .expect("unlimited quota");
-        InitBarrier::new(origination, active.clone(), &details, "/debian/writer.deb")
-            .download(
-                path.clone(),
-                length,
-                quota,
-                Arc::new(UpstreamMetadata::default()),
-            )
-            .await
-            .1
+        use crate::cache_quota::CacheQuota;
+
+        download_barrier(
+            &connection_details("writer.deb"),
+            path,
+            &CacheQuota::new(0, None),
+            None,
+        )
+        .await
+        .1
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -2554,30 +2609,17 @@ mod tests {
                 .unwrap(),
         );
         let mut writer = CacheWriter::new(readonly, 0, None, &barrier, &scratch.path);
+        let before_write = metrics::CACHE_IO_FAILURE.get();
         let failure = barrier
             .run(Consequence::CloseConnection, async |_barrier| {
-                writer.write_owned(&mut b"prefix".to_vec()).await
+                writer.write_owned(Bytes::from_static(b"prefix")).await
             })
             .await
             .expect_err("read-only cache descriptor rejects writes");
         assert!(matches!(failure.failure(), DownloadFailure::Cache(_)));
         let primary = ErrorReport(failure.failure()).to_string();
-        let before_cleanup = metrics::CACHE_IO_FAILURE.get();
-        let mut batch = CacheBatch::with_sink(BufferSink::new(12));
-        batch.sink.buf.extend_from_slice(b"salvage-tail");
-        batch.queue(batch.sink.buf.len());
-        writer.sink = CacheSink::Buffer(batch);
-        writer.salvage().await;
-        assert!(
-            metrics::CACHE_IO_FAILURE.get() > before_cleanup,
-            "failed cleanup emits its separate cache diagnostic"
-        );
-        assert_eq!(
-            ErrorReport(failure.failure()).to_string(),
-            primary,
-            "a secondary cleanup failure cannot replace the primary cause"
-        );
-        drop(failure);
+        let _reported = failure.salvage(async || writer.salvage().await).await;
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_write + 1);
         assert!(
             receiver.changed().await.is_err(),
             "terminal publication closes progress"
@@ -2607,12 +2649,12 @@ mod tests {
             matches!(observed.as_ref(), DownloadFailure::Cache(_)),
             "the published abort carries the retained cause: {observed:?}"
         );
+        assert_eq!(ErrorReport(observed.as_ref()).to_string(), primary);
         assert!(
-            lease.upgrade().is_some(),
-            "the writer retains its lease through cleanup"
+            lease.upgrade().is_none(),
+            "the failed write has released its lease"
         );
-        drop(writer);
-        assert!(lease.upgrade().is_none());
+        assert!(writer.finish().await.is_err());
         assert_eq!(scratch.contents(), [] as [u8; 0]);
     }
 
@@ -2626,7 +2668,7 @@ mod tests {
         let scratch = ScratchFile::new();
         let mut barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 7, None, &barrier, &scratch.path);
-        let (_peer, client) = crate::test_support::connected_tcp_pair().await;
+        let (_peer, client) = connected_tcp_pair().await;
 
         // A one-second window that one noted byte fills, far below the rate
         // floor: the upstream checker trips on the first check.
@@ -2687,28 +2729,11 @@ mod tests {
         assert_eq!(outcome.client_bytes, 0);
     }
 
-    fn install_sendfile_config() {
-        use crate::nonzero;
-
-        // The spawned sendfile task reads the process-wide configuration.
-        crate::RUNTIMEDETAILS.get_or_init(|| crate::RuntimeDetails {
-            start_time: time::OffsetDateTime::UNIX_EPOCH,
-            config: crate::config::Config::default(),
-            cache_quota: crate::cache_quota::CacheQuota::new(0, None),
-            checksum_registry: crate::integrity::ChecksumRegistry::new(nonzero!(1)),
-            verify_throttle: crate::verify_throttle::VerifyThrottle::new(
-                Duration::ZERO,
-                Duration::ZERO,
-            ),
-            webif_hosts: crate::web::host_gate::WebifHosts::NONE,
-        });
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn resumed_prefix_uses_original_descriptor_and_preserves_cursor() {
         use crate::cache_conditional::ServeParams;
 
-        install_sendfile_config();
+        install_runtime_details();
         let details = connection_details("writer.deb");
         for replace in [false, true] {
             let scratch = ScratchFile::new();
@@ -2721,7 +2746,7 @@ mod tests {
                 std::fs::write(&scratch.path, b"replacement").unwrap();
             }
             for (start, length, expected) in [(2, 5, b"2345".as_slice()), (7, 2, b"".as_slice())] {
-                let (mut peer, client) = crate::test_support::connected_tcp_pair().await;
+                let (mut peer, client) = connected_tcp_pair().await;
                 let range = ServeParams::Partial(
                     crate::http_range::ContentRange::new(start, start + length - 1, 10).unwrap(),
                 );
@@ -2755,12 +2780,12 @@ mod tests {
         use crate::nonzero;
         use tokio::io::AsyncWriteExt as _;
 
-        install_sendfile_config();
+        install_runtime_details();
         let scratch = ScratchFile::new();
         std::fs::write(&scratch.path, b"resume-").unwrap();
         let mut barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 7, None, &barrier, &scratch.path);
-        let (mut peer, mut client) = crate::test_support::connected_tcp_pair().await;
+        let (mut peer, mut client) = connected_tcp_pair().await;
         client.write_all(b"sent").await.unwrap();
         let mut delivered = [0; 4];
         peer.read_exact(&mut delivered).await.unwrap();
@@ -2832,7 +2857,7 @@ mod tests {
         let scratch = ScratchFile::new();
         let mut barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
-        let (_peer, client) = crate::test_support::connected_tcp_pair().await;
+        let (_peer, client) = connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
         config.min_download_rate = Some(nonzero!(1_000));
@@ -2990,8 +3015,32 @@ mod tests {
         view.flush_if_due().await.unwrap();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"first");
         assert_eq!(view.batch().pending, 6);
-        let drained = writer.drain().await.expect("drained pending pipe batch");
-        let (_file, _digest) = writer.finished(drained).into_parts();
+        let (_file, _digest) = writer
+            .finish()
+            .await
+            .expect("drained pending pipe batch")
+            .into_parts();
+        assert_eq!(std::fs::read(&scratch.path).unwrap(), b"firstsecond");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn cache_writer_keeps_small_batches_after_a_write_through() {
+        let scratch = ScratchFile::new();
+        let barrier = cache_barrier(&scratch.path).await;
+        let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
+        let mut view = writer.install_pipes().unwrap();
+        accumulate(view.pipes_mut(), b"first");
+        view.write_through().await.unwrap();
+        assert_eq!(std::fs::read(&scratch.path).unwrap(), b"first");
+        queue_cache(view.pipes_mut(), b"second").await;
+        view.flush_if_due().await.unwrap();
+        assert_eq!(std::fs::read(&scratch.path).unwrap(), b"first");
+        assert_eq!(view.batch().pending, 6);
+        let (_file, _digest) = writer
+            .finish()
+            .await
+            .expect("drained pending pipe batch")
+            .into_parts();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"firstsecond");
     }
 
@@ -3001,10 +3050,15 @@ mod tests {
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 0, HASHED, &barrier, &scratch.path);
-        writer.write_owned(&mut b"prefix-".to_vec()).await.unwrap();
-        writer.write_owned(&mut b"body".to_vec()).await.unwrap();
-        let drained = writer.drain().await.expect("drained writer");
-        let (_file, digest) = writer.finished(drained).into_parts();
+        writer
+            .write_owned(Bytes::from_static(b"prefix-"))
+            .await
+            .unwrap();
+        writer
+            .write_owned(Bytes::from_static(b"body"))
+            .await
+            .unwrap();
+        let (_file, digest) = writer.finish().await.expect("drained writer").into_parts();
         let digest = digest.unwrap();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"prefix-body");
         assert_eq!(digest.bytes, 11);
@@ -3024,8 +3078,11 @@ mod tests {
         view.buffer_mut().sink.buf.extend_from_slice(b"pending");
         view.buffer_mut().queue(7);
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"");
-        let drained = writer.drain().await.expect("drained pending buffer");
-        let (_file, digest) = writer.finished(drained).into_parts();
+        let (_file, digest) = writer
+            .finish()
+            .await
+            .expect("drained pending buffer")
+            .into_parts();
         let digest = digest.expect("userspace digest");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"pending");
         assert_eq!(digest.bytes, 7);
@@ -3055,7 +3112,10 @@ mod tests {
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 0, HASHED, &barrier, &scratch.path);
-        writer.write_owned(&mut prefix.to_vec()).await.unwrap();
+        writer
+            .write_owned(Bytes::copy_from_slice(prefix))
+            .await
+            .unwrap();
         let mut view = writer
             .install_buffer(u64::try_from(body.len()).unwrap())
             .unwrap();
@@ -3107,8 +3167,7 @@ mod tests {
             "batches landed from a non-zero cursor: {landed_mid_buffer}"
         );
 
-        let drained = writer.drain().await.expect("drained writer");
-        let (_file, digest) = writer.finished(drained).into_parts();
+        let (_file, digest) = writer.finish().await.expect("drained writer").into_parts();
         let digest = digest.expect("a fresh userspace transfer streams a digest");
         let mut expected = prefix.to_vec();
         expected.extend_from_slice(&body);
@@ -3131,10 +3190,15 @@ mod tests {
         // explicit resume offset may determine where the prefix lands.
         let barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 7, HASHED, &barrier, &scratch.path);
-        writer.write_owned(&mut b"prefix-".to_vec()).await.unwrap();
-        writer.write_owned(&mut b"body".to_vec()).await.unwrap();
-        let drained = writer.drain().await.expect("drained writer");
-        let (_file, digest) = writer.finished(drained).into_parts();
+        writer
+            .write_owned(Bytes::from_static(b"prefix-"))
+            .await
+            .unwrap();
+        writer
+            .write_owned(Bytes::from_static(b"body"))
+            .await
+            .unwrap();
+        let (_file, digest) = writer.finish().await.expect("drained writer").into_parts();
         assert!(digest.is_none(), "a suffix is not a whole-file digest");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"resume-prefix-body");
     }
@@ -3147,12 +3211,11 @@ mod tests {
         let barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 0, HASHED, &barrier, &scratch.path);
         writer
-            .write_owned(&mut b"whole body".to_vec())
+            .write_owned(Bytes::from_static(b"whole body"))
             .await
             .unwrap();
-        writer.write_owned(&mut b"".to_vec()).await.unwrap();
-        let drained = writer.drain().await.expect("drained writer");
-        let (_file, digest) = writer.finished(drained).into_parts();
+        writer.write_owned(Bytes::from_static(b"")).await.unwrap();
+        let (_file, digest) = writer.finish().await.expect("drained writer").into_parts();
         let digest = digest.unwrap();
         assert_eq!(digest.bytes, 10);
         assert_eq!(
@@ -3203,7 +3266,7 @@ mod tests {
         let scratch = ScratchFile::new();
         let mut barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
-        let (mut peer, client) = crate::test_support::connected_tcp_pair().await;
+        let (mut peer, client) = connected_tcp_pair().await;
         let config = crate::config::Config::default();
         let filter = SpliceRangeFilter { skip: 2, send: 10 };
         let mut xfer = BodyTransfer::new(
@@ -3266,14 +3329,34 @@ mod tests {
                 pipes.send_to_client(dev_null().unwrap(), sent).unwrap(),
                 sent
             );
-            let mut offset = 0;
-            pipes
-                .salvage_into(&owned_cache_file(&scratch).await, &mut offset)
-                .await
-                .unwrap();
+            let mut writer = scratch_writer(&scratch).await;
+            pipes.salvage_into(&mut writer.core).await.unwrap();
             assert_eq!(scratch.contents(), b"abcdefgh", "teed={teed}, sent={sent}");
-            assert_eq!(offset, 8);
+            assert_eq!(writer.position(), 8);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn salvage_discard_failure_does_not_count_against_the_partial() {
+        let scratch = ScratchFile::new();
+        let mut writer = scratch_writer(&scratch).await;
+        let mut pipes = SplicePipes::new().unwrap();
+        accumulate(&mut pipes, b"abc");
+        assert_eq!(pipes.duplicate(2).unwrap(), 2);
+
+        // Give the discard an EOF while the cache pipe still holds good bytes.
+        let (tx, closed) = create_pipe().unwrap();
+        drop(tx);
+        pipes.upstream_rx = closed;
+        let before_io = metrics::CACHE_IO_FAILURE.get();
+        let before_type = metrics::CACHE_NON_REGULAR.get();
+        assert!(matches!(
+            pipes.salvage_into(&mut writer.core).await,
+            Err(DownloadFailure::Internal(_))
+        ));
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_io);
+        assert_eq!(metrics::CACHE_NON_REGULAR.get(), before_type);
+        assert_eq!(scratch.contents(), b"ab");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -3285,13 +3368,10 @@ mod tests {
         let (tx, rx) = create_pipe().unwrap();
         drop(tx);
         assert_eq!(pipes.receive(&rx, 10).unwrap(), 0);
-        let mut offset = 0;
-        pipes
-            .salvage_into(&owned_cache_file(&scratch).await, &mut offset)
-            .await
-            .unwrap();
+        let mut writer = scratch_writer(&scratch).await;
+        pipes.salvage_into(&mut writer.core).await.unwrap();
         assert_eq!(scratch.contents(), b"abcdefgh");
-        assert_eq!(offset, 8);
+        assert_eq!(writer.position(), 8);
     }
 
     #[test]

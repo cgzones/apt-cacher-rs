@@ -3,10 +3,14 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use crate::{
+    active_downloads::ActiveDownloads,
     cache_layout::{CacheEntryKeyRef, CacheLayout, ConnectionDetails, ResourceKind},
+    cache_paths::CachePath,
+    cache_quota::{CacheQuota, ReservedPartial},
     client_info::ClientInfo,
     config::ClientHost,
     deb_mirror::{Mirror, MirrorKind},
+    guards::DownloadBarrier,
     precise_instant::PreciseInstant,
 };
 
@@ -65,50 +69,119 @@ pub(crate) fn levels_during(f: impl FnOnce()) -> Vec<tracing::Level> {
         .collect()
 }
 
+struct Message(String);
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+/// Records the level and message of every event.
+struct Events(parking_lot::Mutex<Vec<(tracing::Level, String)>>);
+
+impl Events {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(parking_lot::Mutex::new(Vec::new())))
+    }
+}
+
+impl tracing::Subscriber for Events {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().push((*event.metadata().level(), message.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// Collect the level and message of every event emitted while `f` runs.
 pub(crate) fn events_during(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
-    use std::sync::Arc;
-
-    use parking_lot::Mutex;
-    use tracing::{
-        Event, Metadata, Subscriber,
-        field::{Field, Visit},
-        span::{Attributes, Id, Record},
-    };
-
-    struct Message(String);
-    impl Visit for Message {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
-            }
-        }
-    }
-
-    struct Events(Mutex<Vec<(tracing::Level, String)>>);
-    impl Subscriber for Events {
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut message = Message(String::new());
-            event.record(&mut message);
-            self.0.lock().push((*event.metadata().level(), message.0));
-        }
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-    }
-
-    let events = Arc::new(Events(Mutex::new(Vec::new())));
-    let guard = tracing::subscriber::set_default(Arc::clone(&events));
+    let events = Events::new();
+    let guard = tracing::subscriber::set_default(std::sync::Arc::clone(&events));
     f();
     drop(guard);
     events.0.lock().clone()
+}
+
+/// Collects the events of threads [`events_during`] cannot reach, such as a
+/// runtime's blocking workers: [`Self::install`] it once on each
+/// (`Builder::on_thread_start`).
+#[derive(Clone)]
+pub(crate) struct ThreadEvents(std::sync::Arc<Events>);
+
+impl ThreadEvents {
+    pub(crate) fn new() -> Self {
+        Self(Events::new())
+    }
+
+    /// Collect the calling thread's events until it exits.
+    pub(crate) fn install(&self) {
+        thread_local! {
+            static INSTALLED: std::cell::RefCell<Option<tracing::subscriber::DefaultGuard>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let guard = tracing::subscriber::set_default(std::sync::Arc::clone(&self.0));
+        INSTALLED.with(|slot| *slot.borrow_mut() = Some(guard));
+    }
+
+    pub(crate) fn seen(&self) -> Vec<(tracing::Level, String)> {
+        self.0.0.lock().clone()
+    }
+}
+
+/// Register a cache writer with a 1 MiB reservation for cancellation tests.
+pub(crate) async fn download_barrier(
+    details: &ConnectionDetails,
+    path: &CachePath,
+    quota: &CacheQuota,
+    partial: Option<ReservedPartial>,
+) -> (ActiveDownloads, DownloadBarrier) {
+    use crate::{
+        cache_metadata::UpstreamMetadata, guards::InitBarrier, upstream_head::ContentLength,
+    };
+    let active = ActiveDownloads::new();
+    let length = ContentLength::Exact(crate::nonzero!(1024 * 1024));
+    let reservation = quota
+        .acquire(&details.client, length, 0, partial, &details.debname)
+        .await
+        .unwrap();
+    let origination = active.originate_uncapped(details.key());
+    let (_, barrier) = InitBarrier::new(origination, active.clone(), details, "/debian/download")
+        .download(
+            path.clone(),
+            length,
+            reservation,
+            std::sync::Arc::new(UpstreamMetadata::default()),
+        )
+        .await;
+    (active, barrier)
+}
+
+pub(crate) fn install_runtime_details() {
+    use crate::{
+        config::Config, integrity::ChecksumRegistry, nonzero, verify_throttle::VerifyThrottle,
+        web::host_gate::WebifHosts,
+    };
+
+    crate::RUNTIMEDETAILS.get_or_init(|| crate::RuntimeDetails {
+        start_time: time::OffsetDateTime::UNIX_EPOCH,
+        config: Config::default(),
+        cache_quota: CacheQuota::new(0, None),
+        checksum_registry: ChecksumRegistry::new(nonzero!(1)),
+        verify_throttle: VerifyThrottle::new(std::time::Duration::ZERO, std::time::Duration::ZERO),
+        webif_hosts: WebifHosts::NONE,
+    });
 }
 
 /// Occupy the sole blocking worker until the returned sender is sent or dropped.
@@ -125,6 +198,17 @@ pub(crate) fn pause_blocking_pool(
     }));
     ready.recv().unwrap();
     resume
+}
+
+/// The handle of a runtime that has shut down: it cancels every blocking job
+/// spawned while the handle is entered.
+pub(crate) fn shut_down_runtime() -> tokio::runtime::Handle {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime");
+    let handle = runtime.handle().clone();
+    runtime.shutdown_background();
+    handle
 }
 
 pub(crate) fn gzip(raw: &[u8]) -> Vec<u8> {

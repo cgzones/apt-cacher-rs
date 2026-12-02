@@ -51,7 +51,7 @@ use crate::{
     deb_mirror::Mirror,
     global_verify_throttle,
     humanfmt::HumanFmt,
-    integrity::{self, CommitError, CommitFailure, RenamePlan},
+    integrity::{self, CommitError, RenamePlan},
     metrics,
     mirror_health::{self, MirrorFault},
     partial_file::TempPath,
@@ -136,12 +136,14 @@ fn conclude(
 #[must_use = "the init barrier's sink is only proven by handing this on"]
 pub(crate) struct Settled(());
 
-/// Exclusive ownership of a download's registry entry. Splice's cache file
-/// and blocking writes share this lease with the barrier, so a failed
-/// download stays registered until its last writer has stopped touching the
-/// partial: notifying readers of an abort cannot admit a replacement writer
-/// during salvage or while a blocking write is outstanding.
+/// Exclusive ownership of a download's registry entry. Cache writers share
+/// the lease with the barrier so a failed download stays registered until
+/// its last writer has stopped touching the partial. Notifying readers of an
+/// abort cannot admit a replacement writer during salvage or a blocking write.
 pub(crate) struct DownloadWriteLease {
+    // The last writer measures the kept partial before admitting another writer.
+    // Commit hands the reservation to the job that performs the rename.
+    quota_reservation: parking_lot::Mutex<Option<QuotaReservation>>,
     active_downloads: ActiveDownloads,
     key: Arc<CacheEntryKey>,
 }
@@ -167,6 +169,7 @@ impl DownloadWriteLease {
 
 impl Drop for DownloadWriteLease {
     fn drop(&mut self) {
+        drop(self.quota_reservation.get_mut().take());
         self.active_downloads.remove(self.key.as_ref().as_ref());
     }
 }
@@ -321,6 +324,7 @@ impl InitBarrier {
             data: Some(DownloadBarrierData {
                 status: Arc::clone(&data.status),
                 lease: Arc::new(DownloadWriteLease {
+                    quota_reservation: parking_lot::Mutex::new(Some(quota_reservation)),
                     active_downloads: data.active_downloads,
                     key: Arc::clone(&self.key),
                 }),
@@ -328,7 +332,6 @@ impl InitBarrier {
                 resource_kind: data.resource_kind,
                 raw_uri_path: data.raw_uri_path,
                 tx,
-                quota_reservation,
                 bytes_since_ping: 0,
                 pinged_once: sticky::Bool::new(),
             }),
@@ -396,13 +399,6 @@ impl Drop for InitBarrier {
 }
 
 struct DownloadBarrierData {
-    /// Minted through `CacheQuota::acquire`, so holding a barrier proves
-    /// admission succeeded; `commit` finalises it, `Drop` reverts it.
-    /// Declared (so dropped) before `lease`: an unfinalised reservation keeps
-    /// what the partial holds, which it reads while the lease still keeps
-    /// every other writer off the path (and its own share of the partial's
-    /// claim keeps cleanup's reap off it, `partial_claim`).
-    quota_reservation: QuotaReservation,
     status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     lease: Arc<DownloadWriteLease>,
     /// Held until [`DownloadBarrier::begin_rename`], where every backend has
@@ -529,14 +525,10 @@ impl DownloadBarrier {
                 lease: data.lease,
                 resource_kind: data.resource_kind,
                 raw_uri_path: data.raw_uri_path,
-                quota_reservation: Some(data.quota_reservation),
             }),
         }
     }
-}
 
-#[cfg(feature = "splice")]
-impl DownloadBarrier {
     fn data(&self) -> &DownloadBarrierData {
         self.data
             .as_ref()
@@ -549,10 +541,12 @@ impl DownloadBarrier {
         Arc::clone(&self.data().lease)
     }
 
+    #[cfg(feature = "splice")]
     pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.data().tx.subscribe()
     }
 
+    #[cfg(feature = "splice")]
     pub(crate) fn status(&self) -> &Arc<tokio::sync::RwLock<ActiveDownloadStatus>> {
         &self.data().status
     }
@@ -625,11 +619,6 @@ impl Drop for FailedDownload {
 }
 
 struct RenameBarrierData {
-    /// `Some` until `commit` hands it to `integrity::verify_and_rename`,
-    /// which finalises it in the rename step; `None` only for the rest of
-    /// that one `commit` call. Reverted by drop on every other path, before
-    /// `lease` (see `DownloadBarrierData::quota_reservation`).
-    quota_reservation: Option<QuotaReservation>,
     status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     lease: Arc<DownloadWriteLease>,
     resource_kind: ResourceKind,
@@ -662,15 +651,16 @@ impl RenameBarrier {
     ///
     /// All disk work -- `prepare` (splice's `fsync`; hyper passes none), the
     /// `fstat` that sizes the quota finalisation, verification and the
-    /// `rename(2)` -- is one blocking job (`verify_and_rename`) that runs
-    /// before the status write lock is taken, so late joiners are not
-    /// stalled while the file is hashed.
+    /// `rename(2)`, or the unlink of a mismatching file -- is one blocking
+    /// job (`verify_and_rename`) that runs before the status write lock is
+    /// taken, so late joiners are not stalled while the file is hashed.
     ///
     /// Cancellation: once spawned, that job runs to completion and holds its
     /// own registry lease, so a dropped `commit` future still ends with a
-    /// verified file renamed into the cache (or a rejected one left behind)
-    /// and the quota finalised. Only the `Verifying -> Finished` flip is
-    /// lost; `Drop` publishes `Aborted` instead.
+    /// verified file renamed into the cache (or a mismatching one unlinked)
+    /// and the quota settled. Only the steps after the job are lost, such as
+    /// the `Verifying -> Finished` flip or arming the throttle; `Drop`
+    /// publishes `Aborted` instead.
     ///
     /// On a re-download the metadata store still holds the previous
     /// version's validators, and `resolve` answers from it without stat'ing
@@ -682,8 +672,8 @@ impl RenameBarrier {
     /// `finished` must be idle (every write flushed). On success the
     /// `temp_path` guard is defused, on a checksum mismatch the file is
     /// unlinked, and on a transient verify/rename failure the guard's
-    /// `OnDrop::Keep` keeps it for resumption. Every failure is counted and
-    /// logged by `verify_and_rename`.
+    /// `OnDrop::Keep` keeps it for resumption. Every failure is logged by
+    /// `verify_and_rename`, which also counts the disk failures.
     pub(crate) async fn commit(
         mut self,
         finished: integrity::FinishedCacheFile,
@@ -698,18 +688,17 @@ impl RenameBarrier {
             raw_uri_path: std::mem::take(&mut data.raw_uri_path),
         };
         let reservation = data
+            .lease
             .quota_reservation
+            .lock()
             .take()
             .expect("commit runs once per barrier");
         let lease = Arc::clone(&data.lease);
-        if let Err(CommitFailure { error: err, guard }) =
+        if let Err(err) =
             integrity::verify_and_rename(&plan, finished, temp_path, reservation, lease).await
         {
-            // Retire the entry here, not in `Drop`, which runs only after
-            // the `TempPath` guard is dropped: a request joining an entry
-            // still in `Verifying` would be served the mismatching partial
-            // as a finished file. Under the status write lock, so no joiner
-            // sees an intermediate state: arm the throttle (content
+            // Under the status write lock, so no joiner sees an
+            // intermediate state: arm the throttle (content
             // mismatch only; VerifyIo and Rename are transient local
             // problems), then publish `Aborted(Discarded)`. `Discarded`,
             // not a failure: every byte is on disk, so readers that already
@@ -733,17 +722,12 @@ impl RenameBarrier {
                 count_abort(&metrics::DOWNLOADS_ABORTED_CHECKSUM);
                 mirror_health::record(&data.lease.key.mirror, MirrorFault::Checksum);
             } else {
+                // Also a job lost to runtime shutdown, where no file
+                // operation failed: the counter ends with the process.
                 count_abort(&metrics::DOWNLOADS_ABORTED_CACHE);
             }
-            // Publication is complete, so Drop must not replace Discarded
-            // with a generic abort. Keep the lease until the last mutation
-            // of the partial has finished, including a detached unlink.
+            // Publication is complete, so Drop must not replace Discarded.
             let data = self.data.take().expect("every sink consumes the instance");
-            // A mismatch always hands the guard back; only a job that died
-            // (never a mismatch) loses it.
-            if checksum_mismatch && let Some(guard) = guard {
-                discard_partial(guard, Arc::clone(&data.lease)).await;
-            }
             let key = Arc::clone(&data.lease.key);
             drop(data.lease);
             if let Some((window, failures)) = throttle {
@@ -798,19 +782,6 @@ impl RenameBarrier {
 
         Ok(())
     }
-}
-
-/// Known-bad bytes cannot be resumed. The blocking unlink owns the registry
-/// lease so cancellation cannot admit a new writer at the same partial path
-/// while that unlink is still queued. The reservation already kept the
-/// partial's bytes when it dropped, and the unlink releases them again.
-async fn discard_partial(temp_path: TempPath, lease: Arc<DownloadWriteLease>) {
-    lease
-        .spawn_blocking(move |_lease| {
-            temp_path.remove_blocking();
-        })
-        .await
-        .expect("partial removal should not panic");
 }
 
 impl Drop for RenameBarrier {
@@ -1152,59 +1123,6 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "splice")]
-    #[test]
-    fn cancelled_discard_keeps_the_partial_registered_until_unlink_finishes() {
-        use std::{
-            future::Future as _,
-            task::{Context, Waker},
-        };
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let directory = tempfile::tempdir().unwrap();
-            let (file, path) = crate::partial_file::create_scratch_file(
-                directory.path().join("bad.partial").into(),
-                None,
-            )
-            .await
-            .unwrap();
-            drop(file);
-            let original_path = path.to_path_buf();
-            let active = ActiveDownloads::new();
-            let key = key("queued-unlink.deb");
-            let barrier = downloading(&active, &key).await.begin_rename().await;
-            let status = Arc::clone(&barrier.data.as_ref().unwrap().status);
-            let lease = Arc::clone(&barrier.data.as_ref().unwrap().lease);
-            let resume = pause_blocking_pool(&runtime);
-            let mut discard = Box::pin(discard_partial(path, lease));
-            assert!(
-                discard
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-
-            drop(discard);
-            drop(barrier);
-            assert!(original_path.exists(), "unlink is still queued");
-            assert!(
-                Arc::ptr_eq(&active.insert_uncapped(key.as_ref()), &status,),
-                "cancellation cannot admit a writer before the queued unlink"
-            );
-
-            resume.send(()).unwrap();
-            tokio::task::spawn_blocking(|| ()).await.unwrap();
-            assert!(!original_path.exists(), "the detached unlink ran");
-            assert_eq!(active.len(), 0, "unlink completion permits a retry");
-        });
-    }
-
     fn details_for(key: &CacheEntryKey) -> ConnectionDetails {
         ConnectionDetails {
             client: crate::test_support::local_client(),
@@ -1326,13 +1244,12 @@ mod tests {
             data: Some(RenameBarrierData {
                 status,
                 lease: Arc::new(DownloadWriteLease {
+                    quota_reservation: parking_lot::Mutex::new(None),
                     active_downloads,
                     key: Arc::new(key.clone()),
                 }),
                 resource_kind: ResourceKind::Pool,
                 raw_uri_path: String::from("/debian/pool/main/t/test/test.deb"),
-                // No reservation: the drop path under test never consults it.
-                quota_reservation: None,
             }),
         }
     }

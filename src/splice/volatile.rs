@@ -16,6 +16,7 @@
 
 use std::num::NonZero;
 
+use bytes::Bytes;
 use tracing::debug;
 
 use crate::active_downloads::Declined;
@@ -67,7 +68,7 @@ pub(super) async fn handle_volatile_buffered_download(
     // Boxed for size, not for the runner: `read_to_vec` carries the whole
     // buffered body state, and inlining it into the connection future pushes
     // `sendfile_conn::try_sendfile_request` past `clippy::large_futures`.
-    let (mut ibarrier, mut body) = ibarrier
+    let (mut ibarrier, body) = ibarrier
         .run(async |_barrier| {
             Box::pin(
                 upstream_resp
@@ -129,8 +130,10 @@ pub(super) async fn handle_volatile_buffered_download(
     // The head is written after the commit consumed the target: keep the
     // validator it settled on.
     let validators = target.validators.clone();
-    let cache_write =
-        super::write_buffered_body_to_cache(target, &mut body, Consequence::Abandon).await;
+    // A cancelled blocking job can take its buffer with it. Keep a shared
+    // copy for the response, which still goes out if caching fails.
+    let body = Bytes::from(body);
+    let cache_write = super::cache_body_bytes(target, body.clone(), Consequence::Abandon).await;
 
     // When the cache write failed, the target went with the failure: its
     // barrier published the terminal aborted state (nothing is on disk for

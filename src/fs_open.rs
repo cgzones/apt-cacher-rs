@@ -88,8 +88,8 @@ impl NoFollowOptions {
 ///
 /// Deliberately implements none of `Read`/`Write`/`Seek` and offers no
 /// borrow of the inner file, so no body I/O can run on a runtime worker by
-/// accident. Use [`Self::into_tokio`] for async I/O. Splice can also consume
-/// the file inside a blocking job.
+/// accident. Use [`Self::into_tokio`] for async I/O, or [`Self::into_std`] to
+/// hand the file to blocking jobs.
 ///
 /// Holding one permits no inline syscall by itself. Each operation on the
 /// descriptor states its own requirement: xattr access and
@@ -113,10 +113,21 @@ impl CacheFile {
     }
 
     /// [`Self::open_read_inline`] on a blocking thread, for a path that is
-    /// not known to be hot.
-    pub(crate) async fn open_read(path: &Path) -> std::io::Result<Self> {
+    /// not known to be hot; `None` if the file is missing.
+    ///
+    /// Counts any other failed open and leaves reporting to the caller. A
+    /// job cancelled by runtime shutdown is an error that counts nothing: no
+    /// file operation failed.
+    pub(crate) async fn open_read(path: &Path) -> std::io::Result<Option<Self>> {
         let path = path.to_owned();
-        tokio::task::spawn_blocking(move || Self::open_read_inline(&path)).await?
+        match tokio::task::spawn_blocking(move || Self::open_read_inline(&path)).await? {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => {
+                count_cache_failure(&err);
+                Err(err)
+            }
+        }
     }
 
     #[must_use]
@@ -124,8 +135,8 @@ impl CacheFile {
         tokio::fs::File::from_std(self.0)
     }
 
-    /// For a blocking job only.
-    #[cfg(feature = "splice")]
+    /// Only for handing the file to blocking jobs: the conversion itself does
+    /// no I/O, but nothing stops the result from blocking a runtime worker.
     #[must_use]
     pub(crate) fn into_std(self) -> std::fs::File {
         self.0
@@ -400,9 +411,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_read_refuses_a_symlink_with_eloop() {
+    async fn open_read_refuses_and_counts_a_symlink() {
         let dir = tempfile::tempdir().expect("tempdir");
         let link = planted_symlink(dir.path());
+        let before = metrics::CACHE_NON_REGULAR.get();
 
         let err = CacheFile::open_read(&link)
             .await
@@ -412,6 +424,18 @@ mod tests {
             Some(nix::libc::ELOOP),
             "a refused symlink is recognized by ELOOP"
         );
+        assert_eq!(metrics::CACHE_NON_REGULAR.get(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn open_read_of_a_missing_file_counts_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let before = metrics::CACHE_IO_FAILURE.get();
+
+        let file = CacheFile::open_read(&dir.path().join("missing")).await;
+
+        assert!(file.expect("a missing file is no error").is_none());
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
     }
 
     #[test]
@@ -514,6 +538,7 @@ mod tests {
             CacheFile::open_read(&path)
                 .await
                 .expect("open fifo without a writer")
+                .expect("fifo exists")
         });
         let before = metrics::CACHE_NON_REGULAR.get();
         let err = regular_file_metadata_typed(&file, &path, "cache file metadata")
@@ -560,5 +585,31 @@ mod tests {
         assert_eq!(report.matches("(os error").count(), 1, "{report}");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before + 1);
         assert!(!DeliveryFailure::from(error).is_peer_disconnect());
+    }
+
+    #[test]
+    fn touch_volatile_mtime_reports_the_write_outcome() {
+        use nix::{
+            fcntl::{OFlag, open},
+            sys::stat::Mode,
+        };
+
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let path = temp.path();
+        let before = metrics::CACHE_IO_FAILURE.get();
+
+        let file = CacheFile::open_read_inline(path).expect("open");
+        assert_eq!(touch_volatile_mtime(&file, path), Renewal::Renewed);
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
+
+        // futimens(3) refuses an `O_PATH` descriptor with `EBADF`, whatever
+        // the filesystem or the user.
+        let path_only = open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty())
+            .expect("open a path-only descriptor");
+        assert_eq!(
+            touch_volatile_mtime(&path_only.into(), path),
+            Renewal::Failed
+        );
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before + 1);
     }
 }

@@ -34,7 +34,7 @@ use super::upstream::{
     ConnLabel, PoolCheckout, ResponseBody, Transience, UpstreamConn, UpstreamEndpoint,
     connect_upstream, endpoint_port, pool_checkout,
 };
-use crate::transfer_error::UpstreamError;
+use crate::transfer_error::{DownloadFailure, UpstreamError};
 
 /// One upstream request/response in flight: the pool-guarded connection the
 /// response arrived on, its parsed head, and the bytes read alongside it
@@ -571,7 +571,7 @@ pub(super) async fn discard_partial_and_retry(
     upstream_path: &str,
     exchange: UpstreamExchange,
     conn_details: &ConnectionDetails,
-) -> Result<UpstreamExchange, UpstreamError> {
+) -> Result<UpstreamExchange, DownloadFailure> {
     // Try a bounded drain before refetching. Preserve the scheme used by
     // the discarded connection -- after a redirect to an `https://` target
     // it was fixed by the `Location` URL and never cached for the target
@@ -579,7 +579,7 @@ pub(super) async fn discard_partial_and_retry(
     // target) would look the pooled connection up under the wrong key.
     let scheme = exchange.conn.scheme();
     exchange.dispose("splice proxy:").await;
-    partial.discard_resume().await;
+    partial.discard_resume().await?;
     let mut exchange = standard_upstream_connect(
         endpoint,
         UpstreamRequest::plain(host_authority, upstream_path),

@@ -24,7 +24,7 @@ use crate::cache_layout::{CacheEntryKey, CacheEntryKeyRef, ConnectionDetails};
 use crate::cache_metadata::UpstreamMetadata;
 use crate::client_info::ClientInfo;
 use crate::error::ErrorReport;
-use crate::fs_open::{CacheAccessFailure, CacheFile, RegularCacheFile, count_cache_failure};
+use crate::fs_open::{CacheAccessFailure, CacheFile, RegularCacheFile};
 use crate::guards::CANCELLED_DOWNLOAD;
 use crate::humanfmt::HumanFmt;
 use crate::mem_usage::{ARC_HEADER, Footprint};
@@ -275,9 +275,10 @@ pub(crate) enum JoinFailure {
     Declined(Declined),
     /// Still `Init` after the writer signalled - a logic error.
     StateCorrupted,
-    /// Opening the file failed (`CACHE_IO_FAILURE` or `CACHE_NON_REGULAR`
-    /// bumped), or the file vanished before it could be opened (counted
-    /// nowhere: a concurrent removal).
+    /// Opening the file or its regular-file check failed (`CACHE_IO_FAILURE`
+    /// or `CACHE_NON_REGULAR` bumped). Or, counted nowhere, the file vanished
+    /// before it could be opened (a concurrent removal) or runtime shutdown
+    /// cancelled the open.
     CacheAccess,
 }
 
@@ -328,33 +329,29 @@ impl JoinFailure {
 /// only move the file after flipping to `Verifying`, which needs the write
 /// lock, so the path cannot go stale mid-open. `Verifying` and `Finished`
 /// open after releasing the lock; a `Verifying` open that loses the race
-/// with the rename (`ENOENT`) re-reads the status and picks up `Finished`
-/// with the new path.
+/// with the commit (`ENOENT`) re-reads the status until it is `Finished`
+/// with the new path after a rename, or `Aborted` after a mismatching file
+/// was unlinked.
 pub(crate) async fn await_serveable(
     status: &Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     conn_details: &ConnectionDetails,
 ) -> Result<Serveable, JoinFailure> {
     /// Open the file a joiner serves from; `Ok(None)` if it is gone
     /// (`ENOENT`), which each state treats differently, so that is left to
-    /// the caller. Any other failure is counted and logged here.
+    /// the caller. Any other failure is logged here.
     async fn open(
         what: &str,
         path: &CachePath,
         conn_details: &ConnectionDetails,
     ) -> Result<Option<CacheFile>, JoinFailure> {
-        match CacheFile::open_read(path).await {
-            Ok(file) => Ok(Some(file)),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => {
-                count_cache_failure(&err);
-                error!(
-                    "Failed to open {what} file {path} for joining client {}; returning 500:  {}",
-                    conn_details.client,
-                    ErrorReport(&err)
-                );
-                Err(JoinFailure::CacheAccess)
-            }
-        }
+        CacheFile::open_read(path).await.map_err(|err| {
+            error!(
+                "Failed to open {what} file {path} for joining client {}; returning 500:  {}",
+                conn_details.client,
+                ErrorReport(&err)
+            );
+            JoinFailure::CacheAccess
+        })
     }
 
     /// Removed since it was published (cleanup evicting a finished file): a
@@ -435,7 +432,8 @@ pub(crate) async fn await_serveable(
                 let meta = Some(Arc::clone(meta));
                 drop(st);
                 let Some(file) = open("verifying", &path, conn_details).await? else {
-                    // Lost the rename race; re-read status.
+                    // Lost the race with the commit's rename or unlink;
+                    // re-read status.
                     continue;
                 };
                 let file = regular(file, &path)?;
@@ -909,6 +907,33 @@ mod tests {
     }
 
     #[test]
+    fn a_join_open_cancelled_by_shutdown_is_no_disk_failure() {
+        use crate::test_support::{connection_details, levels_during, shut_down_runtime};
+        use futures_util::FutureExt as _;
+
+        let file = tempfile::NamedTempFile::new().expect("create temp file");
+        let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Finished {
+            path: file.path().into(),
+            meta: None,
+        }));
+        let conn = connection_details("test.deb");
+        let handle = shut_down_runtime();
+        let _context = handle.enter();
+        let before = metrics::CACHE_IO_FAILURE.get();
+
+        let levels = levels_during(|| {
+            let joined = await_serveable(&status, &conn).now_or_never();
+            assert!(matches!(
+                joined.expect("cancelled").err(),
+                Some(JoinFailure::CacheAccess)
+            ));
+        });
+
+        assert_eq!(levels, [tracing::Level::ERROR]);
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
+    }
+
+    #[test]
     fn fifo_joiner_releases_the_status_lock_for_the_writer() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("partial");
@@ -932,7 +957,13 @@ mod tests {
                 let joined = await_serveable(&status, &conn).await.unwrap();
                 assert_eq!(metrics::CACHE_NON_REGULAR.get(), before);
                 assert!(match joined {
-                    Serveable::InProgress { file, path, .. } => file.into_regular(&path).is_err(),
+                    Serveable::InProgress {
+                        file,
+                        path,
+                        content_length: _,
+                        rx: _,
+                        meta: _,
+                    } => file.into_regular(&path).is_err(),
                     Serveable::Complete { .. } => false,
                 });
             };

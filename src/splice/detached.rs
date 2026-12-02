@@ -12,7 +12,7 @@
 //! completion line are the same `super::commit::CommitTail`, awaited in
 //! place since this task is already off the connection.
 
-use bytes::BytesMut;
+use bytes::Bytes;
 
 use crate::cache_layout::ConnectionDetails;
 use crate::guards::Consequence;
@@ -22,8 +22,8 @@ use super::body::{BodyClient, ClientEnd};
 use super::commit::{CompletionBytes, CompletionClient};
 use super::upstream::{ConnLabel, ResponseBody};
 use super::{
-    BodyTransferred, CacheTarget, RateTimestamps, log_download_start, transfer_body,
-    write_body_prefix_to_cache,
+    BodyTransferred, CacheTarget, RateTimestamps, cache_body_bytes, log_download_start,
+    transfer_body,
 };
 use crate::cache_conditional::ServeParams;
 
@@ -32,9 +32,7 @@ use crate::cache_conditional::ServeParams;
 /// so it can outlive the connection task.
 pub(super) struct DetachedDownload {
     pub(super) upstream: ResponseBody,
-    /// The head-read buffer; the body prefix is `header_buf[header_end..]`.
-    pub(super) header_buf: BytesMut,
-    pub(super) header_end: usize,
+    pub(super) body_prefix: Bytes,
     pub(super) target: CacheTarget,
     pub(super) conn_details: ConnectionDetails,
     pub(super) conn_label: ConnLabel,
@@ -61,8 +59,7 @@ impl DetachedDownload {
     async fn run(self) {
         let Self {
             mut upstream,
-            header_buf,
-            header_end,
+            body_prefix,
             target,
             conn_details,
             conn_label,
@@ -83,20 +80,12 @@ impl DetachedDownload {
             true,
         );
 
-        let target = match write_body_prefix_to_cache(
-            target,
-            &header_buf[header_end..],
-            Consequence::Abandon,
-        )
-        .await
-        {
+        let target = match cache_body_bytes(target, body_prefix, Consequence::Abandon).await {
             Ok(target) => target,
             // The runner concluded the failure and published it to readers;
             // a permanent partial stays on disk for a later resume.
             Err(_reported) => return,
         };
-
-        drop(header_buf);
 
         let target = match transfer_body(
             &mut upstream,

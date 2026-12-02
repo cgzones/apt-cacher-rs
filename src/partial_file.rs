@@ -94,15 +94,16 @@ pub(crate) struct ResumablePartial {
 impl PartialDownload {
     /// Downgrade a `Resumable` state to `Fresh` by removing the stale partial file and
     /// re-creating the guard for the same path.  No-op for `Fresh` and `Scratch`.
-    pub(crate) async fn discard_resume(&mut self) {
+    pub(crate) async fn discard_resume(&mut self) -> Result<(), CacheError> {
         *self = match std::mem::replace(self, Self::Scratch) {
             Self::Scratch => Self::Scratch,
             Self::Fresh(guard) => Self::Fresh(guard),
             Self::Resumable(ResumablePartial { file, guard, .. }) => {
                 drop(file);
-                Self::Fresh(guard.renew().await)
+                Self::Fresh(guard.renew().await?)
             }
         };
+        Ok(())
     }
 
     /// The validators the partial's first attempt stored, while the download
@@ -231,7 +232,7 @@ impl PartialDownload {
 pub(crate) async fn prepare_partial_resume(
     ibarrier: &InitBarrier,
     speaker: ResumeLog,
-) -> Result<PartialDownload, PartialOpenFailure> {
+) -> Result<PartialDownload, CacheError> {
     let path = partial_path_for_barrier(CachePaths::global(), ibarrier);
     let quota = global_cache_quota().clone();
     prepare_partial_resume_at(path, quota, ibarrier.debname(), ibarrier.mirror(), speaker).await
@@ -279,7 +280,7 @@ async fn prepare_partial_resume_at(
     debname: &str,
     mirror: &deb_mirror::Mirror,
     speaker: ResumeLog,
-) -> Result<PartialDownload, PartialOpenFailure> {
+) -> Result<PartialDownload, CacheError> {
     let claim = match PartialClaim::acquire(path) {
         Ok(claim) => claim,
         Err(path) => {
@@ -297,15 +298,15 @@ async fn prepare_partial_resume_at(
     let path = CachePath::clone(&guard);
     let inspection = tokio::task::spawn_blocking(move || inspect_partial_file(&path))
         .await
-        .unwrap_or_else(|err| Err(job_failed("open partial file", err)));
+        .map_err(|err| job_failed("open partial file", err))??;
     match inspection {
-        Ok(PartialInspection::Resumable {
+        PartialInspection::Resumable {
             file,
             offset,
             validator,
             last_modified,
             expected_total,
-        }) => {
+        } => {
             if let Some(total) = expected_total {
                 info!(
                     "{} partial download ({} out of {}) for {debname} from mirror {mirror}, will attempt resume",
@@ -332,36 +333,27 @@ async fn prepare_partial_resume_at(
                 validator,
             }))
         }
-        Ok(PartialInspection::Missing) => {
+        PartialInspection::Missing => {
             guard.set_on_disk(false);
             Ok(PartialDownload::Fresh(guard))
         }
-        Ok(PartialInspection::Empty) => Ok(PartialDownload::Fresh(guard)),
-        Ok(PartialInspection::NoStrongETag) => {
+        PartialInspection::Empty => Ok(PartialDownload::Fresh(guard)),
+        PartialInspection::NoStrongETag => {
             warn!(
                 "{} download for {debname} from mirror {mirror} lacks a strong upstream ETag, discarding instead of resuming",
                 speaker.lead("partial"),
             );
-            Ok(PartialDownload::Fresh(guard.renew().await))
+            guard.renew().await.map(PartialDownload::Fresh)
         }
-        Ok(PartialInspection::HardLinked(nlink)) => {
+        PartialInspection::HardLinked(nlink) => {
             metrics::PARTIAL_HARDLINKED.increment();
             warn!(
                 "{} download {guard} for {debname} from mirror {mirror} has {nlink} hard links instead of one, discarding instead of resuming to leave the other links untouched",
                 speaker.lead("partial")
             );
-            Ok(PartialDownload::Fresh(guard.renew().await))
+            guard.renew().await.map(PartialDownload::Fresh)
         }
-        Err(failure) => Err(PartialOpenFailure { failure, guard }),
     }
-}
-
-/// [`prepare_partial_resume`] could not open the deterministic partial path.
-/// The guard is `OnDrop::Keep`, so dropping it touches nothing on disk.
-#[derive(Debug)]
-pub(crate) struct PartialOpenFailure {
-    pub(crate) failure: CacheError,
-    pub(crate) guard: TempPath,
 }
 
 /// What [`TempPath`]'s `Drop` does with the file it guards.
@@ -455,22 +447,32 @@ impl TempPath {
     /// Blocking, for a caller already running in a blocking job; the claim
     /// on the path is released only after the unlink.
     pub(crate) fn remove_blocking(self) {
+        if let Err(err) = remove_and_release(&self, self.quota()) {
+            count_cache_failure(&err);
+            error!(
+                "Failed to remove partial file {self}; it stays on disk:  {}",
+                ErrorReport(&err)
+            );
+        }
         // Defused either way: an explicit removal never reports a kept file.
-        let _freed = remove_and_release(&self, self.quota());
         self.defuse();
     }
 
     /// Remove the underlying file and hand back the same guard, still
     /// `OnDrop::Keep` so a retried download can be resumed on failure. The
     /// claim is held throughout.
-    async fn renew(mut self) -> Self {
+    ///
+    /// A failed unlink fails the download: a reservation for a fresh one
+    /// adopts nothing, so its rollback would charge the surviving file again.
+    async fn renew(mut self) -> Result<Self, CacheError> {
         tokio::task::spawn_blocking(move || {
-            let freed = remove_and_release(&self, self.quota());
-            self.set_on_disk(!freed);
-            self
+            remove_and_release(&self, self.quota())
+                .map_err(|err| CacheError::counted_io("remove stale partial file", &self, err))?;
+            self.set_on_disk(false);
+            Ok(self)
         })
         .await
-        .expect("partial removal should not panic")
+        .unwrap_or_else(|err| Err(job_failed("discard stale partial file", err)))
     }
 }
 
@@ -489,29 +491,21 @@ fn unlink_and_release(path: &Path, quota: Option<&CacheQuota>) -> std::io::Resul
     Ok(())
 }
 
-/// [`unlink_and_release`] that logs a failure; whether the path is free.
-#[must_use]
-fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) -> bool {
-    if let Err(err) = unlink_and_release(path, quota) {
-        // NotFound is still a WARN here: the path is supposed to exist for the
-        // lifetime of the TempPath guard, so a missing file means something
-        // outside us deleted it (operator, FS issue): cleanup leaves a
-        // claimed partial alone.
-        if err.kind() == std::io::ErrorKind::NotFound {
+/// [`unlink_and_release`] for a path its guard expects to hold a file: one
+/// already gone is no failure.
+fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) -> std::io::Result<()> {
+    match unlink_and_release(path, quota) {
+        // Still a WARN: something outside us deleted it (operator, FS
+        // issue), since cleanup leaves a claimed partial alone.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             warn!(
                 "Failed to remove partial file {path}; continuing without it:  {}",
                 ErrorReport(&err)
             );
-        } else {
-            count_cache_failure(&err);
-            error!(
-                "Failed to remove partial file {path}; it stays on disk:  {}",
-                ErrorReport(&err)
-            );
-            return false;
+            Ok(())
         }
+        result @ (Ok(()) | Err(_)) => result,
     }
-    true
 }
 
 impl fmt::Debug for TempPath {
@@ -814,7 +808,7 @@ mod tests {
     use crate::cache_quota::{QUOTA_BLOCK_SIZE, accounted_size};
     use crate::partial_claim::is_claimed;
     use crate::{
-        test_support::{events_during, pause_blocking_pool, structured_mirror},
+        test_support::{events_during, pause_blocking_pool, shut_down_runtime, structured_mirror},
         xattr_helpers::tests::plant_raw,
     };
 
@@ -837,14 +831,14 @@ mod tests {
             .any(|(_, message)| message.starts_with("Keeping partial download file "))
     }
 
-    async fn prepare(path: &Path) -> Result<PartialDownload, PartialOpenFailure> {
+    async fn prepare(path: &Path) -> Result<PartialDownload, CacheError> {
         prepare_with_quota(path, quota_for(path)).await
     }
 
     async fn prepare_with_quota(
         path: &Path,
         quota: CacheQuota,
-    ) -> Result<PartialDownload, PartialOpenFailure> {
+    ) -> Result<PartialDownload, CacheError> {
         let mirror = structured_mirror("deb.example.org", "debian");
         prepare_partial_resume_at(
             path.into(),
@@ -1158,11 +1152,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("x.partial");
         seed(&path, b"12345");
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("test runtime");
-        let handle = runtime.handle().clone();
-        runtime.shutdown_background();
+        let handle = shut_down_runtime();
         let _context = handle.enter();
         let io_failure = metrics::CACHE_IO_FAILURE.get();
 
@@ -1181,8 +1171,79 @@ mod tests {
         })
         .into_target(Path::new("x.deb"), None);
         assert!(resume.now_or_never().expect("cancelled").is_err());
+        let renew = TempPath::keeping(claim(&path), quota_for(&path)).renew();
+        assert!(renew.now_or_never().expect("cancelled").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"12345");
         assert!(!is_claimed(&path), "every failure released the claim");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
+    }
+
+    #[test]
+    fn cancelled_commit_still_reports_and_removes_a_checksum_mismatch() {
+        use crate::{
+            cache_layout::{ByHashContent, ResourceKind},
+            index_parser::HashAlgo,
+            integrity::FinishedCacheFile,
+            test_support::{
+                ThreadEvents, connection_details, download_barrier, install_runtime_details,
+            },
+        };
+        use futures_util::FutureExt as _;
+        use std::io::Write as _;
+        install_runtime_details();
+        // The commit job logs on the blocking worker.
+        let events = ThreadEvents::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .on_thread_start({
+                let events = events.clone();
+                move || events.install()
+            })
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = CachePath::from(partial_path(&dir));
+            let other_bytes = QUOTA_BLOCK_SIZE;
+            let quota = CacheQuota::new(other_bytes, None);
+            let partial = prepare_with_quota(&path, quota.clone()).await.unwrap();
+            let mut details = connection_details(&"00".repeat(32));
+            details.resource_kind = ResourceKind::ByHash(HashAlgo::Sha256, ByHashContent::Other);
+            let (active, barrier) =
+                download_barrier(&details, &path, &quota, partial.reserved_partial()).await;
+            let (file, guard) = partial
+                .into_target(Path::new(&details.debname), None)
+                .await
+                .unwrap();
+            let mut file = file.into_std();
+            file.write_all(&vec![42; 1024 * 1024]).unwrap();
+            let rename = barrier.begin_rename().await;
+            let destination = dir.path().join(&details.debname);
+            let resume = pause_blocking_pool(&runtime);
+            let mut commit = Box::pin(rename.commit(
+                FinishedCacheFile::from_flushed(file),
+                guard,
+                destination.clone().into(),
+            ));
+            assert!(commit.as_mut().now_or_never().is_none());
+            drop(commit);
+            assert!(path.exists());
+            assert_eq!(active.len(), 1);
+            resume.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!path.exists());
+            assert!(!destination.exists());
+            assert_eq!(active.len(), 0);
+            assert_eq!(quota.current_size(), other_bytes);
+        });
+        assert!(
+            events.seen().iter().any(|(level, message)| {
+                *level == tracing::Level::WARN && message.starts_with("Checksum mismatch for ")
+            }),
+            "the job reports the verdict its cancelled commit cannot"
+        );
     }
 
     #[tokio::test]
@@ -1294,6 +1355,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unremovable_stale_partial_fails_the_download() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::Uid::effective().is_root() {
+            // root ignores mode bits, so the unlink would succeed.
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = partial_path(&dir);
+        seed(&path, b"stale");
+        let parent = path.parent().expect("parent");
+        let mode = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(parent, mode(0o500)).expect("chmod");
+
+        let before = metrics::CACHE_IO_FAILURE.get();
+        let prepared = prepare(&path).await;
+        std::fs::set_permissions(parent, mode(0o700)).expect("chmod back");
+
+        // A fresh download would reserve quota adopting nothing, and its
+        // rollback would charge the surviving file a second time.
+        assert!(
+            prepared.is_err(),
+            "the surviving partial must not start a fresh download"
+        );
+        assert!(
+            metrics::CACHE_IO_FAILURE.get() > before,
+            "the failed unlink is counted"
+        );
+        assert!(path.exists(), "the partial stays on disk");
+    }
+
+    #[tokio::test]
     async fn prepare_partial_resume_discards_a_partial_with_a_weak_etag() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
@@ -1351,7 +1444,7 @@ mod tests {
 
         // A rejected resume (416 upstream) downgrades to a fresh download on
         // the same path.
-        resume.discard_resume().await;
+        resume.discard_resume().await.unwrap();
         assert_eq!(resume.offset(), 0);
         assert!(
             matches!(resume, PartialDownload::Fresh(_)),

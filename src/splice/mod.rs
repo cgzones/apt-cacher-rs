@@ -47,6 +47,7 @@ pub(crate) use upstream::pool_reaper;
 use std::{io::ErrorKind, num::NonZero, path::Path, sync::Arc, time::Duration};
 
 use ::http::StatusCode;
+use bytes::{Buf as _, Bytes};
 use tokio::net::TcpStream;
 use tracing::{debug, info};
 
@@ -604,18 +605,11 @@ impl RateTimestamps {
 async fn open_partial_resume(
     ibarrier: &InitBarrier,
     conn_details: &ConnectionDetails,
-) -> Result<partial_file::PartialDownload, DownloadFailure> {
+) -> Result<partial_file::PartialDownload, CacheError> {
     if conn_details.cached_flavor() != CachedFlavor::Permanent {
         return Ok(partial_file::PartialDownload::Scratch);
     }
-    match partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::SpliceProxy).await
-    {
-        Ok(resume) => Ok(resume),
-        Err(partial_file::PartialOpenFailure { failure, guard }) => {
-            drop(guard);
-            Err(failure.into())
-        }
-    }
+    partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::SpliceProxy).await
 }
 
 /// The stale cached copy a volatile revalidation was sent for, opened and
@@ -699,7 +693,7 @@ async fn plan_upstream_response(
     resume: &mut partial_file::PartialDownload,
     volatile_cond: Option<&VolatileCondHeaders>,
     stale: Option<StaleCopy>,
-) -> Result<(UpstreamExchange, DownloadPlan<StaleCopy>), UpstreamError> {
+) -> Result<(UpstreamExchange, DownloadPlan<StaleCopy>), DownloadFailure> {
     let (mut exchange, redirect) = if exchange.response.is_redirect() {
         // Keep the uncommon redirect future's owned TLS state off the
         // stack of every download.
@@ -760,7 +754,7 @@ async fn plan_upstream_response(
                 // first one's.
                 exchange.response.discard_invalid_validators(conn_details);
             } else {
-                resume.discard_resume().await;
+                resume.discard_resume().await?;
             }
             // A resume never revalidates: there is no cached copy to serve.
             let plan = plan_fresh_download(
@@ -986,55 +980,19 @@ async fn send_resumed_prefix<'a>(
     }
 }
 
-/// Write the body bytes upstream sent in the same read as the headers to the
-/// cache file and notify the late joiners. `consequence` is what differs
-/// between the callers: the connected drive closes its connection, while the
-/// detached download abandons the download (as does the buffered volatile
-/// path, which serves its client from memory either way).
-///
-/// The owning download runner concludes any failure before return, and the
-/// failed download publishes it; the target is gone with it.
-async fn write_body_prefix_to_cache(
+/// Land a prefix or a buffered volatile body under the download runner.
+async fn cache_body_bytes(
     target: CacheTarget,
-    body_prefix: &[u8],
-    consequence: Consequence,
-) -> Result<CacheTarget, ReportedDownloadFailure> {
-    land_in_cache(target, body_prefix.len(), consequence, async |writer| {
-        writer.write_owned(&mut body_prefix.to_vec()).await
-    })
-    .await
-}
-
-/// [`write_body_prefix_to_cache`] for the buffered volatile path's whole
-/// body, which moves into the blocking write and back
-/// ([`body::CacheWriter::write_owned`]) instead of being copied: `body` is
-/// intact for the client once this returns, whatever the outcome.
-async fn write_buffered_body_to_cache(
-    target: CacheTarget,
-    body: &mut Vec<u8>,
+    body: Bytes,
     consequence: Consequence,
 ) -> Result<CacheTarget, ReportedDownloadFailure> {
     let len = body.len();
-    land_in_cache(target, len, consequence, async |writer| {
-        writer.write_owned(body).await
-    })
-    .await
-}
-
-/// The shared half of the two writers above: run `write` (which lands `len`
-/// bytes) under the download runner, then notify the late joiners.
-async fn land_in_cache(
-    target: CacheTarget,
-    len: usize,
-    consequence: Consequence,
-    write: impl AsyncFnOnce(&mut CacheWriter) -> Result<(), DownloadFailure>,
-) -> Result<CacheTarget, ReportedDownloadFailure> {
     if len == 0 {
         return Ok(target);
     }
     let (target, ()) = target
         .run(consequence, async |writer, barrier| {
-            write(writer).await?;
+            writer.write_owned(body).await?;
             barrier.ping_batched(len as u64);
             Ok(())
         })
@@ -1048,19 +1006,19 @@ async fn write_body_prefix<'a>(
     client: BodyClient<'a>,
     conn_details: &ConnectionDetails,
     target: CacheTarget,
-    body_prefix: &[u8],
+    body_prefix: Bytes,
     range_plan: &ServeParams,
     resume_offset: u64,
     rates: &mut RateTimestamps,
 ) -> Result<(CacheTarget, BodyClient<'a>), SpliceProxyError> {
-    let target = write_body_prefix_to_cache(target, body_prefix, Consequence::CloseConnection)
+    let target = cache_body_bytes(target, body_prefix.clone(), Consequence::CloseConnection)
         .await
         .map_err(SpliceProxyError::ReportedAfterHeader)?;
     let BodyClient::Attached(client_stream, _peer) = client else {
         return Ok((target, client));
     };
     let client_slice = range_slice(
-        body_prefix,
+        &body_prefix,
         resume_offset,
         range_plan.content_start(),
         range_plan.content_length(),
@@ -1427,13 +1385,12 @@ pub(crate) async fn splice_proxy(
         }
     };
 
-    let body_prefix = &header_buf[header_end..];
     let Some(splice_count) = splice_body_count(
         &mut ibarrier,
         client,
         conn_details,
         body_content_length,
-        body_prefix,
+        &header_buf[header_end..],
     )
     .await?
     else {
@@ -1474,6 +1431,17 @@ pub(crate) async fn splice_proxy(
         return Ok(SpliceProxyOutcome::Served);
     };
 
+    let body_prefix = {
+        let mut buf = header_buf;
+        buf.advance(header_end);
+        // Freezing a header buffer with spare capacity allocates sharing metadata.
+        if buf.is_empty() {
+            Bytes::new()
+        } else {
+            buf.freeze()
+        }
+    };
+
     // The parallel-download hack, gated here: quota, the resume-size check,
     // the 416 and the framing rejections have all had their say, the total
     // size is known and the registry entry exists, so a nudged request can
@@ -1500,8 +1468,7 @@ pub(crate) async fn splice_proxy(
         // lands in the cache.
         DetachedDownload {
             upstream,
-            header_buf,
-            header_end,
+            body_prefix,
             target,
             conn_details: conn_details.clone(),
             conn_label,
@@ -1571,7 +1538,6 @@ pub(crate) async fn splice_proxy(
         &mut rates,
     )
     .await?;
-    drop(header_buf);
     rates.t_client_done = PreciseInstant::now();
 
     let BodyTransferred {

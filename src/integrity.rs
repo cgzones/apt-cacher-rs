@@ -79,9 +79,10 @@ use crate::{
 
 /// Why a download could not be committed to the cache. Every variant retires
 /// the active-downloads entry and skips the DB records;
-/// [`Self::ChecksumMismatch`] additionally arms the verify throttle and
-/// unlinks the temp file (`guards::RenameBarrier::commit`), while the two
-/// transient variants keep it for a later resume.
+/// [`Self::ChecksumMismatch`] additionally arms the verify throttle
+/// (`guards::RenameBarrier::commit`) and unlinks the temp file
+/// ([`verify_and_rename`]'s job), while the two transient variants keep it
+/// for a later resume.
 ///
 /// `Display` carries the message only; the `io::Error` hangs off `source()`,
 /// so report it through [`ErrorReport`].
@@ -91,7 +92,8 @@ pub(crate) enum CommitError {
     ChecksumMismatch,
     /// Reading the temp file back for verification, or the `fstat` that ties
     /// the rename to the verified file, failed. Fail-closed. Counted
-    /// (`CACHE_IO_FAILURE`) and logged where it arises.
+    /// (`CACHE_IO_FAILURE`) and logged where it arises. Also a job cancelled
+    /// by runtime shutdown, which is logged but not counted as an I/O failure.
     #[error("verification I/O error")]
     VerifyIo(#[source] std::io::Error),
     /// The `rename(2)` (or the `create_dir_all` it falls back to) failed, the
@@ -1256,21 +1258,18 @@ pub(crate) struct FinishedCacheFile {
     /// from every path that cannot produce one -- the zero-copy splice loop
     /// (the plaintext never reaches userspace), a resumed
     /// download whose temp file already held a prefix, `volatile.rs`, and the
-    /// hyper backend (it writes through a `BufWriter` whose bytes are not
-    /// funnelled through a single hashable site).
+    /// hyper backend, which verifies the completed file at commit.
     digest: Option<StreamedDigest>,
     /// `None` from the hyper backend, which has never `fsync`ed a download.
     prepare: Option<PrepareStep>,
 }
 
 impl FinishedCacheFile {
-    /// `file` must have been flushed after its last write: the flush is
-    /// what reports a failed write, and it joins the write, so the
-    /// conversion here waits out no in-flight operation.
-    #[cfg(feature = "hyper")]
-    pub(crate) async fn from_flushed(file: tokio::fs::File) -> Self {
+    /// Hyper has landed its buffered tail and joined every write to this file.
+    #[cfg(any(feature = "hyper", test))]
+    pub(crate) fn from_flushed(file: std::fs::File) -> Self {
         Self {
-            file: file.into_std().await,
+            file,
             digest: None,
             prepare: None,
         }
@@ -1290,15 +1289,6 @@ impl FinishedCacheFile {
     }
 }
 
-/// Why [`verify_and_rename`] did not land the file, plus the temp file's guard
-/// for the caller to act on (a checksum mismatch unlinks it). The guard is
-/// `None` only when the commit job itself failed and took it down with it.
-#[derive(Debug)]
-pub(crate) struct CommitFailure {
-    pub(crate) error: CommitError,
-    pub(crate) guard: Option<TempPath>,
-}
-
 /// Verify the finished temp file and rename it into the cache.
 ///
 /// Everything that touches the disk runs as **one** blocking job owning the
@@ -1312,8 +1302,7 @@ pub(crate) struct CommitFailure {
 /// awaiting future is dropped, so a cancelled commit can never leave the
 /// file in the cache with its reservation reverted, nor a verified download
 /// behind as a `.partial`. A cancellation skips only the async tail: the
-/// checksum-mismatch warn, the rename-failure report and the post-commit
-/// ingest scheduling.
+/// rename-failure report and the post-commit ingest scheduling.
 ///
 /// The job owns the registry lease: cancelling the commit cannot permit a
 /// retry to modify the file while it is read, or to replace the partial
@@ -1323,11 +1312,11 @@ pub(crate) async fn verify_and_rename(
     finished: FinishedCacheFile,
     // Owned by the job, not the awaiting future, so a cancelled commit cannot
     // race the job's `rename(2)` with a scratch guard's unlink. The job
-    // defuses it after the rename and hands it back on every other exit.
+    // defuses it after the rename and removes known-bad bytes on a mismatch.
     guard: TempPath,
     reservation: QuotaReservation,
     lease: Arc<DownloadWriteLease>,
-) -> Result<(), CommitFailure> {
+) -> Result<(), CommitError> {
     let verify_enabled = global_config().verify_checksums;
     let CacheEntryKey {
         mirror,
@@ -1361,8 +1350,9 @@ pub(crate) async fn verify_and_rename(
     let renaming = Arc::new(AtomicBool::new(false));
     let job = {
         let dest_path = plan.dest_path.clone();
+        let key = Arc::clone(&plan.key);
         let renaming = Arc::clone(&renaming);
-        move |lease: &DownloadWriteLease| -> Result<(), (CommitError, TempPath)> {
+        move |lease: &DownloadWriteLease| -> Result<(), CommitError> {
             if let Some(prepare) = prepare {
                 prepare(&file, &guard);
             }
@@ -1376,7 +1366,7 @@ pub(crate) async fn verify_and_rename(
                         "Failed to stat temp file {guard} before rename; discarding the download, not caching:  {}",
                         ErrorReport(&err)
                     );
-                    return Err((CommitError::VerifyIo(err), guard));
+                    return Err(CommitError::VerifyIo(err));
                 }
             };
             let bytes_received = verified_meta.len();
@@ -1387,34 +1377,39 @@ pub(crate) async fn verify_and_rename(
                 temp_path: &guard,
                 streamed,
             }) {
-                return Err((err, guard));
+                if matches!(err, CommitError::ChecksumMismatch) {
+                    // Reported here, so a cancelled commit cannot remove the
+                    // file silently.
+                    warn!(
+                        "Checksum mismatch for {} from host {} mirror {}; discarding the download, not caching",
+                        key.debname,
+                        key.mirror.host(),
+                        key.mirror.path(),
+                    );
+                    // Rollback measures the kept bytes. Release them only after
+                    // that measurement, under the same lease as verification.
+                    drop(reservation);
+                    guard.remove_blocking();
+                }
+                return Err(err);
             }
             drop(file);
             renaming.store(true, Ordering::Relaxed);
-            if let Err(err) = check_path_names_file(&guard, &verified_meta) {
-                return Err((CommitError::Rename(err), guard));
+            check_path_names_file(&guard, &verified_meta).map_err(CommitError::Rename)?;
+            rename_into_cache(&guard, &dest_path).map_err(CommitError::Rename)?;
+            // The file no longer exists under its old name.
+            guard.defuse();
+            reservation.finalize(bytes_received);
+            lease.invalidate_metadata();
+            // The old mark must be gone even if cancellation skips scheduling.
+            if verify_enabled {
+                INGEST_LEDGER.invalidate(&dest_path);
             }
-            match rename_into_cache(&guard, &dest_path) {
-                Ok(()) => {
-                    // The file no longer exists under its old name, so the
-                    // guard must not try to remove it.
-                    TempPath::defuse(guard);
-                    reservation.finalize(bytes_received);
-                    lease.invalidate_metadata();
-                    // Here, not after the await: a commit future cancelled
-                    // between the rename and the scheduling below would
-                    // otherwise leave the replaced file's mark on the new one.
-                    if verify_enabled {
-                        INGEST_LEDGER.invalidate(&dest_path);
-                    }
-                    Ok(())
-                }
-                Err(err) => Err((CommitError::Rename(err), guard)),
-            }
+            Ok(())
         }
     };
 
-    let (error, guard) = match lease.spawn_blocking(job).await {
+    let error = match lease.spawn_blocking(job).await {
         Ok(Ok(())) => {
             // Post-commit, best-effort: ingest index files into the registry
             // so future downloads are verifiable. Detached so the client
@@ -1422,28 +1417,23 @@ pub(crate) async fn verify_and_rename(
             let _queued = schedule_ingest(&IndexFile::from(plan));
             return Ok(());
         }
-        Ok(Err((error, guard))) => (error, Some(guard)),
+        Ok(Err(error)) => error,
         Err(join_err) if renaming.load(Ordering::Relaxed) => {
-            (CommitError::Rename(std::io::Error::other(join_err)), None)
+            CommitError::Rename(std::io::Error::other(join_err))
         }
+        // Runtime shutdown cancelled the job. Intentionally does not bump
+        // `CACHE_IO_FAILURE`: no file operation failed.
         Err(join_err) => {
-            metrics::CACHE_IO_FAILURE.increment();
             error!(
                 "Failed to run the verification task for {} from host {}; discarding the download, not caching:  {}",
                 debname,
                 mirror.host(),
                 ErrorReport(&join_err),
             );
-            (CommitError::VerifyIo(std::io::Error::other(join_err)), None)
+            CommitError::VerifyIo(std::io::Error::other(join_err))
         }
     };
     match &error {
-        CommitError::ChecksumMismatch => warn!(
-            "Checksum mismatch for {} from host {} mirror {}; discarding the download, not caching",
-            debname,
-            mirror.host(),
-            mirror.path(),
-        ),
         CommitError::Rename(io_err) => {
             // A directory planted at the destination fails the rename with
             // `EISDIR`: a non-regular entry, not a failed syscall. The
@@ -1456,10 +1446,10 @@ pub(crate) async fn verify_and_rename(
                 ErrorReport(io_err)
             );
         }
-        // Counted and logged where it arose.
-        CommitError::VerifyIo(_) => {}
+        // Reported where it arose.
+        CommitError::ChecksumMismatch | CommitError::VerifyIo(_) => {}
     }
-    Err(CommitFailure { error, guard })
+    Err(error)
 }
 
 /// How many `Packages` ingests decode at once. An upstream serving many
@@ -5152,6 +5142,64 @@ mod tests {
             ))
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_commit_cancelled_by_shutdown_is_no_disk_failure() {
+        use crate::{
+            cache_quota::CacheQuota,
+            partial_file::create_scratch_file,
+            test_support::{
+                connection_details, download_barrier, install_runtime_details, shut_down_runtime,
+            },
+        };
+        use futures_util::FutureExt as _;
+
+        install_runtime_details();
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let destination = dir.path().join("test.deb");
+        let (rename, file, guard) = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let (file, guard) = create_scratch_file(dir.path().join("test").into(), None)
+                    .await
+                    .expect("create scratch file");
+                let (_active, barrier) = download_barrier(
+                    &connection_details("test.deb"),
+                    &guard,
+                    &CacheQuota::new(0, None),
+                    None,
+                )
+                .await;
+                (barrier.begin_rename().await, file.into_std(), guard)
+            });
+        let finished = FinishedCacheFile {
+            file,
+            digest: None,
+            prepare: None,
+        };
+        let handle = shut_down_runtime();
+        let _context = handle.enter();
+        let before = metrics::CACHE_IO_FAILURE.get();
+
+        let events = events_during(|| {
+            let committed = rename
+                .commit(finished, guard, destination.clone().into())
+                .now_or_never();
+            assert!(matches!(
+                committed.expect("cancelled"),
+                Err(CommitError::VerifyIo(_))
+            ));
+        });
+
+        let errors = events
+            .iter()
+            .filter(|(level, _)| *level == tracing::Level::ERROR)
+            .count();
+        assert_eq!(errors, 1, "{events:?}");
+        assert!(!destination.exists());
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
     }
 
     #[test]
