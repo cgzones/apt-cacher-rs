@@ -86,9 +86,8 @@ pub(super) struct UnitStats {
     /// reconcile subtracts them, but they are not cache evictions: kept out
     /// of `removed`/`bytes_removed` and the metrics fed from those.
     pub(super) tmp_bytes_removed: u64,
-    /// Reconcile sweeps bailed for an incomplete reference set (an index that
-    /// could not be fetched, parsed or looked up); the dashboard labels it as
-    /// a failed step.
+    /// Sweeps left incomplete because a reference set was unavailable or
+    /// shutdown cancelled a batch. The dashboard counts these as failed steps.
     pub(super) bailed: u64,
     /// Entries the unit left in place, or directories it left unread, on a
     /// cache I/O failure, each already logged and counted; the dashboard

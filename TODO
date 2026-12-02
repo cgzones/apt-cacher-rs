@@ -12,11 +12,6 @@
 * cache package list files and prefetch them every 30min?
 * add option to import packages locally
 
-* return an error instead of panicking (a release build aborts) when runtime shutdown cancels an awaited job:
-  - `sendfile_chunk_loop` in *src/sendfile_conn.rs*
-  - `request_with_retry`'s scheme-probe task in *src/hyper_conn.rs*
-  - `sweep_candidates` in *src/cleanup/sweep.rs* (`JoinError::into_panic()` panics on a cancelled job)
-
 * make the startup pass ingest the `Packages` file it verified: `restore_suite` in *src/integrity.rs* checks a path with
   `verify_cache_file`, then `ingest_packages_file` reopens it. In between, a replacement gets its digests registered
   without that check, and a deletion logs a warning

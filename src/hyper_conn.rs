@@ -38,6 +38,7 @@ use http_body_util::{BodyExt as _, Empty};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::OnUpgrade};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::tokio::TokioIo};
 use tokio::io::AsyncReadExt as _;
+use tokio::task::JoinError;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::limits::MAX_REQUEST_HEAD_SIZE;
@@ -151,6 +152,9 @@ enum RequestError {
     /// same head, not a transport failure.
     #[error(transparent)]
     MalformedHead(hyper_util::client::legacy::Error),
+    /// Runtime shutdown cancelled the spawned HTTPS-upgrade probe.
+    #[error("upstream request task cancelled")]
+    Cancelled,
 }
 
 /// The fields of a [`RequestFailure`], separated only so the payload can be
@@ -240,6 +244,7 @@ impl RequestFailure {
             (RequestError::InvalidUri(error), _) => {
                 return InternalError::transport("rebuild the upstream request URI", error).into();
             }
+            (RequestError::Cancelled, _) => return DownloadFailure::Cancelled,
             (RequestError::Framing(reason), _) => UpstreamError::head_protocol(reason),
             (RequestError::MalformedHead(error), _) => {
                 UpstreamError::head_protocol(ErrorReport(&error).to_string())
@@ -607,6 +612,7 @@ pub(crate) async fn request_with_retry(
 
     if probe.is_probing() {
         let client = client.clone();
+        let uri = parts.uri.clone();
 
         // Spawn a new task such that even if the client disconnects,
         // the task will continue to run and initialize the scheme cache.
@@ -627,7 +633,15 @@ pub(crate) async fn request_with_retry(
             result
         })
         .await
-        .expect("task should not panic")
+        .unwrap_or_else(|err| match err.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(_cancelled @ JoinError { .. }) => Err(RequestFailure::new(FailedRequest {
+                error: RequestError::Cancelled,
+                uri,
+                attempts: 0,
+                limit: None,
+            })),
+        })
     } else {
         inner_loop(
             client,
@@ -656,11 +670,20 @@ fn upstream_error_response(err: RequestFailure) -> Response<ProxyCacheBody> {
         | DownloadFailure::Internal(_)
         | DownloadFailure::Cancelled) => {
             let (status, body) = failure.response_parts();
-            error!(
-                "Failed to request `{uri}` upstream; returning {}:  {}",
-                status.as_u16(),
-                ErrorReport(&failure)
-            );
+            // A cancellation (runtime shutdown) is no failure of ours.
+            if matches!(failure, DownloadFailure::Cancelled) {
+                info!(
+                    "Failed to request `{uri}` upstream; returning {}:  {}",
+                    status.as_u16(),
+                    ErrorReport(&failure)
+                );
+            } else {
+                error!(
+                    "Failed to request `{uri}` upstream; returning {}:  {}",
+                    status.as_u16(),
+                    ErrorReport(&failure)
+                );
+            }
             return quick_response(status, body);
         }
     };
@@ -3206,6 +3229,63 @@ mod tests {
     use crate::{
         cache_layout::CachedFlavor, upstream_head::FetchMode, xattr_helpers::XattrValue as _,
     };
+
+    /// Runtime shutdown cancels the spawned HTTPS-upgrade probe: that fails
+    /// the request instead of panicking (a release build aborts on a panic).
+    #[test]
+    fn an_upgrade_probe_cancelled_by_shutdown_fails_the_request() {
+        use futures_util::FutureExt as _;
+
+        use super::{
+            DownloadFailure, Empty, HttpClient, HttpConnector, Request, Traffic,
+            TransportConnector, request_with_retry,
+        };
+
+        crate::test_support::install_runtime_details();
+        let mut tcp = HttpConnector::new();
+        tcp.enforce_http(false);
+        #[cfg(feature = "tls_rustls")]
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_tls_config(
+                rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+            )
+            .https_or_http()
+            .enable_http1()
+            .wrap_connector(tcp);
+        #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
+        let https = super::HttpsConnector::from((
+            tcp,
+            tokio_native_tls::native_tls::TlsConnector::new()
+                .unwrap()
+                .into(),
+        ));
+        let client: HttpClient =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(TransportConnector::new(
+                    hyper_timeout::TimeoutConnector::new(https),
+                ));
+        let handle = crate::test_support::shut_down_runtime();
+        let _context = handle.enter();
+
+        // No cached scheme and the default `Auto` mode: an upgrade probe.
+        let request = Request::get("http://fixture.test/debian/dists/sid/InRelease")
+            .body(Empty::new())
+            .unwrap();
+        let failure = request_with_retry(&client, request, Traffic::Proxied)
+            .now_or_never()
+            .expect("the cancelled probe resolves at once")
+            .expect_err("a cancelled probe fails the request");
+        assert!(matches!(
+            failure.into_failure("request upstream"),
+            DownloadFailure::Cancelled
+        ));
+    }
 
     #[test]
     fn cancelled_write_keeps_quota_and_registry_until_it_lands() {

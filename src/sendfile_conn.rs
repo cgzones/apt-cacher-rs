@@ -36,6 +36,7 @@ use nix::sys::sendfile::sendfile;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::io::{AsyncWriteExt as _, Interest};
 use tokio::net::TcpStream;
+use tokio::task::JoinError;
 use tracing::{debug, error, info, trace};
 
 #[cfg(feature = "splice")]
@@ -1842,7 +1843,11 @@ async fn sendfile_chunk_loop(
             )
         })
         .await
-        .expect("task should not panic");
+        .map_err(|err| match err.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // Runtime shutdown cancels a job spawned meanwhile.
+            Err(_cancelled @ JoinError { .. }) => DeliveryFailure::Cancelled,
+        })?;
 
         fds = SendfileFds { socket: s, file: f };
 
@@ -2417,6 +2422,50 @@ impl AsyncWrite for MaybePrependedStream {
 mod transfer_tests {
     #[cfg(feature = "splice")]
     use super::*;
+
+    /// Runtime shutdown cancels a batch job spawned meanwhile: that ends the
+    /// delivery instead of panicking (a release build aborts on a panic).
+    #[test]
+    fn a_batch_cancelled_by_shutdown_ends_the_delivery() {
+        use std::os::fd::AsFd as _;
+
+        use futures_util::FutureExt as _;
+
+        use super::{DeliveryFailure, SendfileFds, TcpStream, sendfile_chunk_loop};
+
+        crate::test_support::install_runtime_details();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let _peer = listener.accept().await.unwrap();
+            // Cache the readiness, so the wait before the job needs no driver.
+            client.writable().await.unwrap();
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(4096).unwrap();
+            let fds = SendfileFds::dup(&client, file.as_fd()).unwrap();
+
+            let shut_down = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = shut_down.handle().clone();
+            shut_down.shutdown_background();
+            let _context = handle.enter();
+
+            let mut offset = 0;
+            let result = sendfile_chunk_loop(&client, fds, &mut offset, 4096, &mut None)
+                .now_or_never()
+                .expect("the cancelled job resolves at once");
+            assert!(matches!(result, Err(DeliveryFailure::Cancelled)));
+            assert_eq!(offset, 0);
+        });
+    }
 
     #[cfg(feature = "splice")]
     #[tokio::test]

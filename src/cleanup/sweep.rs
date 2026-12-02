@@ -3,6 +3,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use hashbrown::HashMap;
+use tokio::task::JoinError;
 use tracing::{debug, error, warn};
 
 use crate::cache_layout::{CacheEntryKeyRef, CacheLayout, is_cached_pdiff_patch};
@@ -218,7 +219,16 @@ pub(super) async fn sweep_candidates(
         };
         match tokio::task::spawn_blocking(job).await {
             Ok(batch_stats) => stats.accumulate(batch_stats),
-            Err(join_err) => std::panic::resume_unwind(join_err.into_panic()),
+            Err(join_err) => match join_err.try_into_panic() {
+                Ok(payload) => std::panic::resume_unwind(payload),
+                // Runtime shutdown cancels a job before it runs, so this
+                // batch removed nothing.
+                Err(_cancelled @ JoinError { .. }) => {
+                    stats.bailed += 1;
+                    debug!("Cleanup sweep of {root} cancelled by shutdown; retaining the rest");
+                    break;
+                }
+            },
         }
     }
 
@@ -453,6 +463,37 @@ mod tests {
         .await;
         assert_eq!(res.removed, 0);
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
+    }
+
+    /// Runtime shutdown cancels a batch job spawned meanwhile: the sweep ends
+    /// instead of panicking (a release build aborts on a panic).
+    #[test]
+    fn a_sweep_cancelled_by_shutdown_ends_without_removing() {
+        use futures_util::FutureExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let deb = dir.path().join("pkg_1.0_amd64.deb");
+        std::fs::write(&deb, b"x").expect("write");
+        let candidates: HashMap<OsString, SpanClass> =
+            [(OsString::from("pkg_1.0_amd64.deb"), SpanClass::Deb)]
+                .into_iter()
+                .collect();
+        let handle = crate::test_support::shut_down_runtime();
+        let _context = handle.enter();
+
+        let res = sweep_candidates(
+            &dir.path().into(),
+            &candidates,
+            SpanTable::uniform(Duration::ZERO),
+            SystemTime::now() + Duration::from_hours(24),
+            &test_mirror(),
+            CacheLayout::StructuredPool,
+        )
+        .now_or_never()
+        .expect("the cancelled job resolves at once");
+        assert_eq!(res.bailed, 1);
+        assert_eq!(res.removed, 0);
+        assert!(deb.exists());
     }
 
     #[tokio::test]
