@@ -2,6 +2,10 @@
 //! answers one format attempt of cleanup's fetch cascade with the complete
 //! index bytes (a fresh enough cached copy, or an uncached upstream fetch), or
 //! with the status or failure that ended the attempt.
+//!
+//! An upstream fetch is a download like any other, so `max_object_size`
+//! bounds it below the buffering cap (`packages_file_cap`); a cached copy is
+//! bounded by the buffering cap alone.
 
 use crate::cache_paths::CachePath;
 use std::{num::NonZero, time::SystemTime};
@@ -13,16 +17,15 @@ use tracing::{debug, error};
 use crate::cache_conditional::volatile_file_freshness;
 use crate::cache_layout::ConnectionDetails;
 use crate::cleanup::{FetchFailure, IndexAnswer};
-use crate::deb_mirror::Mirror;
 use crate::error::{ErrorReport, UpstreamFetchError};
 use crate::fs_open::{CacheAccessFailure, CacheFile, PositionalReader, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
 use crate::integrity::note_cached_index_touch;
-use crate::limits::VOLATILE_CACHE_MAX_AGE;
-use crate::log_once::Logged;
-use crate::metrics;
+use crate::limits::{VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
+use crate::log_once::{self, Logged};
 use crate::transfer_error::UpstreamError;
-use crate::warn_once_or_info;
+use crate::upstream_head::{BodyFraming, RejectGates, RejectReason};
+use crate::{global_config, metrics, warn_once_or_info};
 
 use super::acquire::{UpstreamExchange, standard_upstream_connect};
 use super::http::UpstreamRequest;
@@ -119,7 +122,29 @@ pub(crate) async fn cleanup_index_fetch(
             return Ok(CACHE_FAILURE);
         }
     }
-    cleanup_upstream_fetch(&conn_details.mirror, uri, max_bytes).await
+    cleanup_upstream_fetch(conn_details, uri, max_bytes).await
+}
+
+/// Refuse an upstream response like the serving path's planner does: counted,
+/// logged, and a 502 that ends cleanup's format cascade.
+fn reject_upstream_response(
+    reason: RejectReason,
+    conn_details: &ConnectionDetails,
+) -> IndexAnswer<Vec<u8>> {
+    /// One gate per reason, as in the serving paths.
+    static GATES: RejectGates = RejectGates::new();
+
+    reason.record_metrics(Some(&conn_details.mirror));
+    log_once::warn_once_or_info_gated(
+        GATES.for_reason(reason),
+        format_args!(
+            "splice cleanup: upstream response rejected for {} from mirror {}: {}; returning 502",
+            conn_details.debname,
+            conn_details.mirror,
+            reason.detail()
+        ),
+    );
+    IndexAnswer::Status(StatusCode::BAD_GATEWAY)
 }
 
 /// The failure of an upstream fetch no download runner owns: concluded by the
@@ -134,10 +159,11 @@ fn upstream_failure(reported: &UpstreamError) -> FetchFailure {
 }
 
 async fn cleanup_upstream_fetch(
-    mirror: &Mirror,
+    conn_details: &ConnectionDetails,
     upstream_uri: &Uri,
     max_bytes: NonZero<u64>,
 ) -> Result<IndexAnswer<Vec<u8>>, FetchFailure> {
+    let mirror = &conn_details.mirror;
     let upstream_path = upstream_uri
         .path_and_query()
         .map_or_else(|| upstream_uri.path(), PathAndQuery::as_str);
@@ -170,10 +196,22 @@ async fn cleanup_upstream_fetch(
         return Ok(IndexAnswer::Status(status));
     }
 
-    let max_bytes: usize = max_bytes
+    let max_object_size = global_config().max_object_size;
+    if let BodyFraming::ContentLength(declared) = exchange.response.framing
+        && !content_length_within_cap(declared, max_object_size)
+    {
+        // Dropping the unread exchange closes its connection.
+        return Ok(reject_upstream_response(
+            RejectReason::Oversize { total: declared },
+            conn_details,
+        ));
+    }
+    // A body of unknown length fails once it grows past this.
+    let max_bytes: usize = max_object_size
+        .map_or(max_bytes, |cap| cap.min(max_bytes))
         .get()
         .try_into()
-        .expect("constant fits into usize");
+        .expect("at most the buffering cap, which fits usize");
     let UpstreamExchange {
         conn: upstream,
         response: resp,
