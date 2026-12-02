@@ -81,7 +81,7 @@ use crate::upstream_head::{
 };
 use crate::{
     AppState,
-    active_downloads::{ActiveDownloadStatus, Admission, Declined},
+    active_downloads::{Admission, Declined, StatusCell},
     cache_metadata::{self, write_upstream_metadata},
     cache_paths::CachePath,
     client_counter,
@@ -134,7 +134,7 @@ impl ClientConn<'_> {
         why: Declined,
         phase: &'static str,
     ) -> Result<(), SpliceProxyError> {
-        let _settled = ibarrier.decline(why).await;
+        let _settled = ibarrier.decline(why);
         let (status, msg) = why.response_parts();
         self.write_invalid(status, msg, why.retry_after())
             .await
@@ -167,7 +167,9 @@ async fn serve_volatile_304_via_sendfile(
     let StaleCopy { file, path } = stale;
     let (updated, renewal) = cache_metadata::revalidate(conn_details.key(), &file, &path, update);
     renewal.record(conn_details);
-    let _settled = ibarrier.finished(path.clone()).await;
+    // Joiners serve this very file under these validators.
+    let (file, shared) = file.into_shared();
+    let _settled = ibarrier.finished(shared, path.clone(), Arc::clone(&updated));
 
     // The pre-touch metadata serves as well as a fresh stat: the head's
     // timestamps come from `cache_file_http_date`, which reads btime, and
@@ -441,31 +443,45 @@ async fn prepare_cache_target(
     )
     .inherit_resumed(partial.resumed_validators());
     let target_file = partial.target_file();
-    let (mut ibarrier, (tempfile, temppath, reservation, last_modified, cache_time)) = ibarrier
-        .run(async |_barrier| {
-            // Owned by this step: a failure drops it, and with it the claim
-            // on the partial, before the entry is retired.
-            let reservation = reservation;
-            let (tempfile, temppath) = partial.into_target(filename, None).await?;
-            let (last_modified, cache_time): (LastModified, HttpDate) = if let Some(value) =
-                download_meta.last_modified.as_ref()
-            {
-                (value.clone(), value.time())
-            } else {
-                // The creation date the synthesized `Last-Modified` falls back
-                // to; read now, before any byte lands, so a resumed partial
-                // keeps its first attempt's and the head matches what later
-                // cache hits report. Only this arm pays the stat (and can fail
-                // on it): a validated upstream value needs nothing from the file.
-                let mdata =
-                    regular_file_metadata_typed(&tempfile, &temppath, "stat download temp file")?;
-                let file_date = cache_file_http_date(&mdata);
-                (LastModified::from_date(file_date), file_date)
-            };
-            Ok((tempfile, temppath, reservation, last_modified, cache_time))
-        })
-        .await
-        .map_err(SpliceProxyError::ReportedBeforeHeader)?;
+    let (mut ibarrier, (tempfile, reader, temppath, reservation, last_modified, cache_time)) =
+        ibarrier
+            .run(async |_barrier| {
+                // Owned by this step: a failure drops it, and with it the claim
+                // on the partial, before the entry is retired.
+                let reservation = reservation;
+                let partial_file::DownloadTarget {
+                    writer: tempfile,
+                    reader,
+                    guard: temppath,
+                } = partial.into_target(filename, None).await?;
+                let (last_modified, cache_time): (LastModified, HttpDate) =
+                    if let Some(value) = download_meta.last_modified.as_ref() {
+                        (value.clone(), value.time())
+                    } else {
+                        // The creation date the synthesized `Last-Modified` falls back
+                        // to; read now, before any byte lands, so a resumed partial
+                        // keeps its first attempt's and the head matches what later
+                        // cache hits report. Only this arm pays the stat (and can fail
+                        // on it): a validated upstream value needs nothing from the file.
+                        let mdata = regular_file_metadata_typed(
+                            &tempfile,
+                            &temppath,
+                            "stat download temp file",
+                        )?;
+                        let file_date = cache_file_http_date(&mdata);
+                        (LastModified::from_date(file_date), file_date)
+                    };
+                Ok((
+                    tempfile,
+                    reader,
+                    temppath,
+                    reservation,
+                    last_modified,
+                    cache_time,
+                ))
+            })
+            .await
+            .map_err(SpliceProxyError::ReportedBeforeHeader)?;
     let validators = HeadValidators {
         etag: download_meta.etag.clone(),
         last_modified,
@@ -480,7 +496,7 @@ async fn prepare_cache_target(
         // The download fetches nothing. Its claim on the partial goes before
         // the entry, as in `splice_proxy`'s passthrough arm.
         drop((temppath, reservation));
-        let _settled = ibarrier.decline(Declined::RangeNotSatisfiable).await;
+        let _settled = ibarrier.decline(Declined::RangeNotSatisfiable);
         ResponseHead::range_not_satisfiable(total_content_length.get())
             .write_to(client, WireBody::None)
             .await
@@ -504,14 +520,13 @@ async fn prepare_cache_target(
         target_file,
     );
     let temp_path = CachePath::clone(&temppath);
-    let (_settled, dbarrier) = ibarrier
-        .download(
-            temppath,
-            ContentLength::Exact(total_content_length),
-            reservation,
-            Arc::new(download_meta),
-        )
-        .await;
+    let (_settled, dbarrier) = ibarrier.download(
+        temppath,
+        reader,
+        ContentLength::Exact(total_content_length),
+        reservation,
+        Arc::new(download_meta),
+    );
 
     let writer = CacheWriter::new(
         tempfile,
@@ -1309,9 +1324,7 @@ pub(crate) async fn splice_proxy(
                     .await?;
                 return Ok(SpliceProxyOutcome::Served);
             };
-            let _settled = ibarrier
-                .decline(Declined::Passthrough(upstream_resp.status_code))
-                .await;
+            let _settled = ibarrier.decline(Declined::Passthrough(upstream_resp.status_code));
             let conn_action = relay_passthrough(
                 upstream,
                 client,
@@ -1329,7 +1342,7 @@ pub(crate) async fn splice_proxy(
         DownloadPlan::Reject(reason) => {
             // As for a passthrough: the claim goes before the entry.
             drop(resume);
-            let _settled = ibarrier.decline(Declined::Rejected(reason)).await;
+            let _settled = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
         }
@@ -1377,7 +1390,7 @@ pub(crate) async fn splice_proxy(
         // Declined before any cache file exists.
         Err(reason) => {
             drop(resume);
-            let _settled = ibarrier.decline(Declined::Rejected(reason)).await;
+            let _settled = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
         }
@@ -1610,7 +1623,7 @@ pub(crate) enum SpliceProxyOutcome {
     /// without a new status and without logging again.
     ClientLost,
     Concurrent {
-        status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+        status: Arc<StatusCell>,
     },
     /// Origination refused by the `max_upstream_downloads` cap
     /// (`Admission::AtCapacity`); nothing was written to the client.

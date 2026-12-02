@@ -37,7 +37,7 @@ use http_body::{Body, Frame};
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, upgrade::OnUpgrade};
 use hyper_util::{client::legacy::connect::HttpConnector, rt::tokio::TokioIo};
-use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tokio::io::AsyncReadExt as _;
 use tracing::{debug, error, info, trace, warn};
 
 use crate::limits::MAX_REQUEST_HEAD_SIZE;
@@ -48,7 +48,7 @@ use crate::{
     AppState, Never, Scheme,
     accounted_body::{AccountedBody, Subject},
     active_downloads::{
-        ActiveDownloadStatus, Admission, Declined, JoinFailure, Origination, Progress, Serveable,
+        Admission, Declined, JoinFailure, Origination, Progress, Serveable, StatusCell,
         at_capacity_refusal, await_progress, await_serveable,
     },
     build_info::{APP_USER_AGENT, APP_VIA},
@@ -76,7 +76,8 @@ use crate::{
         is_peer_disconnect, is_tls_certificate_rejection,
     },
     fs_open::{
-        CacheAccessFailure, CacheFile, RegularCacheFile, count_cache_failure, hint_sequential_read,
+        CacheAccessFailure, CacheFile, PositionalReader, RegularCacheFile, count_cache_failure,
+        hint_sequential_read,
     },
     global_cache_quota, global_config, global_webif_hosts,
     guards::{Consequence, DownloadBarrier, DownloadWriteLease, InitBarrier, Settled},
@@ -86,7 +87,7 @@ use crate::{
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
-    partial_file::{self, TargetMetadata},
+    partial_file::{self, DownloadTarget, TargetMetadata},
     passthrough_limiter,
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
@@ -720,7 +721,7 @@ where
 /// A cached file as a body of exactly the promised length; a file that ends
 /// early is an error, not a clean end of stream.
 struct CachedFileBody {
-    reader: tokio_util::io::ReaderStream<tokio::io::Take<tokio::fs::File>>,
+    reader: tokio_util::io::ReaderStream<tokio::io::Take<PositionalReader>>,
     path: CachePath,
     remaining: u64,
     terminal: bool,
@@ -731,8 +732,8 @@ struct CachedFileBody {
 const SINGLE_FRAME_MAX: usize = 256 * 1024;
 
 impl CachedFileBody {
-    fn new(file: tokio::fs::File, length: u64, capacity: usize, path: CachePath) -> Self {
-        // Every read of a `tokio::fs::File` is a blocking-pool round trip:
+    fn new(file: PositionalReader, length: u64, capacity: usize, path: CachePath) -> Self {
+        // Every read of a `PositionalReader` is a blocking-pool round trip:
         // seven for a 200 KiB `InRelease` at the default 32 KiB. A body that
         // fits one frame has no later read for the write of the first to
         // overlap (what `client_max_buf_size` keeps for bigger ones), so read
@@ -898,9 +899,9 @@ fn passthrough_response(
 )]
 fn serve_unfinished_file(
     conn_details: ConnectionDetails,
-    file: CacheFile,
+    file: RegularCacheFile,
     file_path: CachePath,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     content_length: ContentLength,
     mut receiver: tokio::sync::watch::Receiver<()>,
     upstream_metadata: &UpstreamMetadata,
@@ -908,10 +909,6 @@ fn serve_unfinished_file(
 ) -> Response<ProxyCacheBody> {
     let config = global_config();
 
-    let file = match file.into_regular(&file_path) {
-        Ok(file) => file,
-        Err(CacheAccessFailure(_)) => return cache_access_failure(),
-    };
     let cache_info = CacheInfo::with_meta(file.metadata(), upstream_metadata);
 
     let content_type = content_type_for_cached_file(&conn_details.debname);
@@ -920,8 +917,8 @@ fn serve_unfinished_file(
     // The feeder owns no delivery counters or summaries: queued bytes have
     // not yet been consumed by Hyper. The outer body owns that progress.
     tokio::task::spawn(async move {
-        let mut file = file.into_tokio();
-        hint_sequential_read(&file, u64::MAX, &file_path);
+        hint_sequential_read(file.file(), u64::MAX, &file_path);
+        let mut file = PositionalReader::new(file, 0);
         let result = async {
             let mut draining = false;
             loop {
@@ -986,7 +983,7 @@ fn serve_unfinished_file(
 }
 
 #[must_use]
-async fn serve_cached_file(
+fn serve_cached_file(
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
     cached: RegularCacheFile,
@@ -1045,31 +1042,9 @@ async fn serve_cached_file(
 
     let config = global_config();
 
-    let mut file = cached.into_tokio();
-
-    // Every caller hands over a file freshly opened for this response, so at
-    // `start == 0` (the whole-file case, i.e. every non-Range request) the
-    // descriptor already sits where the seek would put it. tokio's `seek`
-    // is a blocking-pool round trip, so skipping it drops a `spawn_blocking`
-    // handoff from the common cache hit.
-    #[cfg(debug_assertions)]
-    {
-        let position = tokio::io::AsyncSeekExt::stream_position(&mut file).await;
-        debug_assert!(
-            matches!(position, Ok(0)),
-            "callers must hand over a freshly opened cache file positioned at 0"
-        );
-    }
-    if start != 0
-        && let Err(err) = file.seek(std::io::SeekFrom::Start(start)).await
-    {
-        metrics::CACHE_IO_FAILURE.increment();
-        error!(
-            "Failed to seek cached file {file_path} to offset {start}/{file_size}; returning 500:  {}",
-            ErrorReport(&err)
-        );
-        return cache_access_failure();
-    }
+    // Read at explicit offsets: a joined download's descriptor is shared
+    // with every other joiner, so its file position belongs to nobody.
+    let file = PositionalReader::new(cached, start);
 
     let content_type = content_type_for_cached_file(&conn_details.debname);
 
@@ -1105,33 +1080,21 @@ async fn serve_cached_file(
 async fn serve_downloading_file(
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
-    prefetched_upstream_metadata: Option<&UpstreamMetadata>,
+    status: Arc<StatusCell>,
     role: Role,
 ) -> Response<ProxyCacheBody> {
     let joined = await_serveable(&status, &conn_details).await;
-    // Boxed: inline, the join result and the serve future beside it grow
-    // `serve_new_file_worker`'s future, whose tail this is, past
-    // `clippy::large_futures` (see its definition).
-    Box::pin(serve_joined(
-        joined,
-        conn_details,
-        req,
-        status,
-        prefetched_upstream_metadata,
-        role,
-    ))
-    .await
+    serve_joined(joined, conn_details, req, status, role)
 }
 
-/// Answer a joiner from what [`await_serveable`] made of the download.
+/// Answer a joiner from what [`await_serveable`] made of the download: its
+/// file under the validators of the same status, never ones looked up by key.
 #[must_use]
-async fn serve_joined(
+fn serve_joined(
     joined: Result<Serveable, JoinFailure>,
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
-    prefetched_upstream_metadata: Option<&UpstreamMetadata>,
+    status: Arc<StatusCell>,
     role: Role,
 ) -> Response<ProxyCacheBody> {
     match joined {
@@ -1153,10 +1116,7 @@ async fn serve_joined(
         ),
         Ok(Serveable::Complete { file, path, meta }) => {
             drop(status);
-            // A caller-supplied snapshot (the stale-volatile revalidation
-            // path) wins over what the status carried.
-            let borrowed = prefetched_upstream_metadata.or(meta.as_deref());
-            serve_cached_file(conn_details, req, file, path, borrowed).await
+            serve_cached_file(conn_details, req, file, path, Some(&meta))
         }
         Err(failure) => {
             drop(status);
@@ -1197,7 +1157,7 @@ async fn serve_volatile_file(
             conn_details.count_lookup(LookupOutcome::Hit);
 
             note_cached_index_touch(&conn_details, req.uri().path(), &file_path);
-            return serve_cached_file(conn_details, &req, cached, file_path, None).await;
+            return serve_cached_file(conn_details, &req, cached, file_path, None);
         }
         Err(reason) => reason,
     };
@@ -1269,7 +1229,7 @@ async fn serve_cache_miss(
                     tokio::task::yield_now().await;
                     continue;
                 }
-                serve_joined(joined, conn_details, &req, status, None, Role::LateJoiner).await
+                serve_joined(joined, conn_details, &req, status, Role::LateJoiner)
             }
             Admission::AtCapacity { max } => {
                 conn_details.count_fetch_role(FetchRole::Refused);
@@ -1471,9 +1431,9 @@ async fn download_file(
     let total_bytes = resume_offset + bytes;
 
     {
-        // Lock to block all downloading tasks, since the file from the
-        // path of the downloading state is going to be moved.
-        let rbarrier = dbarrier.begin_rename().await;
+        // Leave `Download` first: the file at that status' path is about to
+        // be moved.
+        let rbarrier = dbarrier.begin_rename();
 
         /* Should only happen for concurrent downloads from aliased mirrors */
         // A `stat` of a hot directory entry, done inline: through
@@ -1627,13 +1587,31 @@ fn redirect_permitted(moved_uri: &Uri) -> bool {
     true
 }
 
+/// Open a stale copy again once the caller owns the resource's
+/// active-downloads entry, behind which no other download can replace it; a
+/// copy gone meanwhile is a plain miss.
+fn reopen_stale(miss: CacheMiss, path: &Path) -> Result<CacheMiss, CacheError> {
+    let CacheMiss::StaleVolatile { reason, file } = miss else {
+        return Ok(CacheMiss::NotFound);
+    };
+    drop(file);
+    match CacheFile::open_read_inline(path) {
+        Ok(file) => Ok(CacheMiss::StaleVolatile {
+            reason,
+            file: Box::new(file.into_regular_typed(path, "inspect cache file")?),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CacheMiss::NotFound),
+        Err(err) => Err(CacheError::counted_io("reopen cache file", path, err)),
+    }
+}
+
 /// Decline `ibarrier`'s download as `why` and build the response its joiners
 /// answer too ([`Declined::response_parts`], with its `Retry-After`).
-async fn decline_with_response(
+fn decline_with_response(
     ibarrier: &mut InitBarrier,
     why: Declined,
 ) -> (Settled, Response<ProxyCacheBody>) {
-    let settled = ibarrier.decline(why).await;
+    let settled = ibarrier.decline(why);
     let (status, msg) = why.response_parts();
     let head = ResponseHead::error_with_retry(status, why.retry_after().map(retry_after_secs));
     (settled, head.into_hyper(full_body(msg)))
@@ -1828,7 +1806,7 @@ async fn fetch_upstream(
 async fn serve_new_file_worker(
     conn_details: &ConnectionDetails,
     ibarrier: &mut InitBarrier,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     req: &Request<Empty<()>>,
     miss: CacheMiss,
     cache_path: CachePath,
@@ -1839,6 +1817,11 @@ async fn serve_new_file_worker(
 
     let config = global_config();
 
+    // The stale copy was opened before this request owned the entry: a
+    // download that committed in between replaced it. Everything below reads
+    // the copy at the path now -- its size for the quota, and its validators,
+    // which are looked up by key.
+    let miss = reopen_stale(miss, &cache_path)?;
     // A stale copy's size was read when it was opened, so the quota
     // reservation needs no second metadata fetch.
     let (warn_on_override, prev_file_size) = match &miss {
@@ -1879,7 +1862,7 @@ async fn serve_new_file_worker(
     let mut req_uri = upstream_uri(req.uri(), &upstream_authority);
 
     if let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
-        return Ok(decline_with_response(ibarrier, why).await);
+        return Ok(decline_with_response(ibarrier, why));
     }
 
     let prefetched_upstream_metadata = match &miss {
@@ -2079,18 +2062,19 @@ async fn serve_new_file_worker(
             );
             renewal.record(conn_details);
 
-            let settled = ibarrier.finished(cache_path.clone()).await;
+            // Joiners serve this very file under these validators.
+            let (cached, shared) = cached.into_shared();
+            let settled = ibarrier.finished(shared, cache_path.clone(), Arc::clone(&updated));
 
             return Ok((
                 settled,
                 serve_cached_file(
                     conn_details.clone(),
                     req,
-                    *cached,
+                    cached,
                     cache_path,
                     Some(&updated),
-                )
-                .await,
+                ),
             ));
         }
         DownloadPlan::Passthrough => {
@@ -2114,13 +2098,11 @@ async fn serve_new_file_worker(
                     &req_uri,
                     &conn_details.client,
                 ) else {
-                    return Ok(decline_with_response(ibarrier, Declined::RelayRefused).await);
+                    return Ok(decline_with_response(ibarrier, Declined::RelayRefused));
                 };
                 Some(slot)
             };
-            let settled = ibarrier
-                .decline(Declined::Passthrough(fwd_response.status()))
-                .await;
+            let settled = ibarrier.decline(Declined::Passthrough(fwd_response.status()));
 
             // Routine 4xx for cleanup-synthetic clients go to DEBUG:
             // `cleanup::fetch` deliberately walks `.xz -> .gz -> raw`, and
@@ -2180,7 +2162,7 @@ async fn serve_new_file_worker(
             );
             // As for a passthrough: the claim goes before the entry.
             drop(partial);
-            return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)).await);
+            return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)));
         }
         DownloadPlan::Download {
             total,
@@ -2230,7 +2212,7 @@ async fn serve_new_file_worker(
         Err(_err @ QuotaExceeded) => {
             // The claim on the partial goes before the entry.
             drop(partial);
-            return Ok(decline_with_response(ibarrier, Declined::QuotaExceeded).await);
+            return Ok(decline_with_response(ibarrier, Declined::QuotaExceeded));
         }
     };
 
@@ -2265,7 +2247,11 @@ async fn serve_new_file_worker(
         (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
         (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
     };
-    let (outfile, guard) = partial
+    let DownloadTarget {
+        writer: outfile,
+        reader,
+        guard,
+    } = partial
         .into_target(
             filename,
             Some(TargetMetadata {
@@ -2291,14 +2277,13 @@ async fn serve_new_file_worker(
     }
 
     let outpath = CachePath::clone(&guard);
-    let (settled, dbarrier) = ibarrier
-        .download(
-            guard,
-            total_content_length,
-            reservation,
-            Arc::clone(&upstream_metadata),
-        )
-        .await;
+    let (settled, dbarrier) = ibarrier.download(
+        guard,
+        reader,
+        total_content_length,
+        reservation,
+        Arc::clone(&upstream_metadata),
+    );
 
     {
         let cd = conn_details.clone();
@@ -2333,14 +2318,7 @@ async fn serve_new_file_worker(
 
     Ok((
         settled,
-        serve_downloading_file(
-            conn_details.clone(),
-            req,
-            status,
-            Some(&upstream_metadata),
-            Role::Originator,
-        )
-        .await,
+        serve_downloading_file(conn_details.clone(), req, status, Role::Originator).await,
     ))
 }
 
@@ -2382,7 +2360,7 @@ pub(crate) async fn process_cache_request(
                     note_cached_index_touch(&conn_details, req.uri().path(), &cache_path);
                     match file.into_regular(&cache_path) {
                         Ok(cached) => {
-                            serve_cached_file(conn_details, &req, cached, cache_path, None).await
+                            serve_cached_file(conn_details, &req, cached, cache_path, None)
                         }
                         Err(CacheAccessFailure(_)) => cache_access_failure(),
                     }
@@ -2534,7 +2512,7 @@ pub(crate) enum HandoffPlan {
     /// are done; hyper streams the in-flight download.
     JoinDownload {
         conn_details: ConnectionDetails,
-        status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+        status: Arc<StatusCell>,
     },
     /// Dispatch declined to cache; `record_uncacheable` already ran inside
     /// the dispatcher.  Hyper forwards the request uncached.
@@ -2637,8 +2615,7 @@ async fn pre_process_client_request(
                 "Serving file {} already in download from mirror {} for client {}...",
                 conn_details.debname, conn_details.mirror, conn_details.client
             );
-            return serve_downloading_file(conn_details, &req, status, None, Role::LateJoiner)
-                .await;
+            return serve_downloading_file(conn_details, &req, status, Role::LateJoiner).await;
         }
         #[cfg(not(feature = "splice"))]
         Some(HandoffPlan::Passthrough(passthrough)) => Some(passthrough),
@@ -3769,18 +3746,65 @@ mod tests {
         assert_eq!(client_max_buf_size(usize::MAX), usize::MAX);
     }
 
+    fn positional(file: std::fs::File) -> super::PositionalReader {
+        let file = super::CacheFile::from(file)
+            .into_regular(std::path::Path::new("cached-file"))
+            .map_err(|super::CacheAccessFailure(_)| ())
+            .expect("a regular file");
+        super::PositionalReader::new(file, 0)
+    }
+
+    /// A stale copy opened before the request owned the entry may have been
+    /// replaced by a download that committed in between.
+    #[test]
+    fn a_stale_copy_is_reopened_once_the_entry_is_owned() {
+        use super::{CacheMiss, reopen_stale};
+        use crate::cache_layout::MissReason;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("InRelease");
+        let stale = |path: &std::path::Path| CacheMiss::StaleVolatile {
+            reason: MissReason::Expired,
+            file: Box::new(
+                super::CacheFile::open_read_inline(path)
+                    .unwrap()
+                    .into_regular(path)
+                    .map_err(|super::CacheAccessFailure(_)| ())
+                    .unwrap(),
+            ),
+        };
+        std::fs::write(&path, b"old").unwrap();
+        let miss = stale(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"newer").unwrap();
+        let current = std::fs::metadata(&path).unwrap().ino();
+        let reopened = reopen_stale(miss, &path).unwrap();
+        assert!(
+            matches!(&reopened, CacheMiss::StaleVolatile { reason: _, file }
+                if file.metadata().ino() == current && file.metadata().len() == 5),
+            "the copy at the path, not the one opened earlier"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            reopen_stale(reopened, &path),
+            Ok(CacheMiss::NotFound)
+        ));
+        assert!(matches!(
+            reopen_stale(CacheMiss::NotFound, &path),
+            Ok(CacheMiss::NotFound)
+        ));
+    }
+
     #[tokio::test]
     async fn cached_file_truncation_is_a_cache_failure() {
         use super::{Body as _, CachedFileBody, metrics};
         use http_body_util::BodyExt as _;
         let before = metrics::CACHE_IO_FAILURE.get();
         let file = tempfile::tempfile().unwrap();
-        let mut body = CachedFileBody::new(
-            tokio::fs::File::from_std(file),
-            4,
-            4096,
-            "truncated-cache-file".into(),
-        );
+        let mut body =
+            CachedFileBody::new(positional(file), 4, 4096, "truncated-cache-file".into());
         let error = body.frame().await.unwrap().unwrap_err();
         assert!(error.to_string().contains("file shorter than promised"));
         assert_eq!(
@@ -3801,7 +3825,7 @@ mod tests {
             let file = tempfile::tempfile().unwrap();
             file.set_len(len as u64).unwrap();
             let mut body = CachedFileBody::new(
-                tokio::fs::File::from_std(file),
+                positional(file),
                 len as u64,
                 buffer_size,
                 "cached-file".into(),

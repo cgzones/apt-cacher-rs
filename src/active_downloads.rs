@@ -24,7 +24,7 @@ use crate::cache_layout::{CacheEntryKey, CacheEntryKeyRef, ConnectionDetails};
 use crate::cache_metadata::UpstreamMetadata;
 use crate::client_info::ClientInfo;
 use crate::error::ErrorReport;
-use crate::fs_open::{CacheAccessFailure, CacheFile, RegularCacheFile};
+use crate::fs_open::{CacheAccessFailure, RegularCacheFile, SharedCacheFile};
 use crate::guards::CANCELLED_DOWNLOAD;
 use crate::humanfmt::HumanFmt;
 use crate::mem_usage::{ARC_HEADER, Footprint};
@@ -118,7 +118,7 @@ impl std::fmt::Display for Declined {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum AbortReason {
     /// The incomplete download's terminal cause.
     Failed(Arc<DownloadFailure>),
@@ -135,34 +135,36 @@ pub(crate) enum AbortReason {
     },
 }
 
-#[derive(Debug)]
+/// Every status with bytes to serve carries the `file` they are in and the
+/// `meta` that describes them: a joiner takes both from one status value and
+/// never resolves `path`, which is kept for log lines. A path is no
+/// identity: the partial's is reused by the next download of the resource,
+/// and the destination's file can be evicted or replaced.
+#[derive(Clone, Debug)]
 pub(crate) enum ActiveDownloadStatus {
     Init(tokio::sync::watch::Receiver<()>),
-    /// `meta` carries the upstream `ETag` / `Last-Modified` for late
-    /// joiners, avoiding xattr reads on the temp file while it is still
-    /// being written.
     Download {
+        file: Arc<SharedCacheFile>,
         path: CachePath,
         content_length: ContentLength,
         rx: tokio::sync::watch::Receiver<()>,
         meta: Arc<UpstreamMetadata>,
     },
-    /// All upstream bytes are in `path` (the partial / temp file), which
-    /// `RenameBarrier::commit` is still hashing and renaming. Readers can
-    /// drain it as a complete copy: open handles stay valid across the
-    /// rename. The watch sender is already dropped, so this is what late
-    /// joiners see after `RecvError`.
+    /// All upstream bytes are in `file`, which `RenameBarrier::commit` is
+    /// still hashing and renaming. Readers can drain it as a complete copy.
+    /// The watch sender is already dropped, so this is what late joiners
+    /// see after `RecvError`.
     Verifying {
+        file: Arc<SharedCacheFile>,
         path: CachePath,
         meta: Arc<UpstreamMetadata>,
     },
-    /// Rename-completed (or revalidation-confirmed) cached file. `meta` is
-    /// `None` when the entry was produced by `InitBarrier::finished` (e.g.
-    /// a volatile-revalidation 304); readers then fall through to the
-    /// [`crate::cache_metadata`] cache, which lazy-loads from xattrs.
+    /// The download's file renamed into the cache, or the cached file an
+    /// upstream 304 confirmed (`InitBarrier::finished`).
     Finished {
+        file: Arc<SharedCacheFile>,
         path: CachePath,
-        meta: Option<Arc<UpstreamMetadata>>,
+        meta: Arc<UpstreamMetadata>,
     },
     Aborted(AbortReason),
 }
@@ -197,6 +199,46 @@ impl ActiveDownloadStatus {
     }
 }
 
+/// A download's status, shared by its barrier chain and every joiner.
+///
+/// A sync lock reached only through closures, so nothing holds it across an
+/// `.await`. The former async lock deadlocked shutdown of a one-worker
+/// runtime: that worker waited in the writer's `Drop` for a read guard a
+/// joiner held across its file open, which only dropping the joiner on the
+/// same worker would have released. A closure must not touch the cell again
+/// or drop a barrier, and hands a replaced status out instead of dropping
+/// it: that can close the download's file.
+#[derive(Debug)]
+pub(crate) struct StatusCell(parking_lot::RwLock<ActiveDownloadStatus>);
+
+impl StatusCell {
+    #[must_use]
+    pub(crate) fn new(status: ActiveDownloadStatus) -> Arc<Self> {
+        Arc::new(Self(parking_lot::RwLock::new(status)))
+    }
+
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&ActiveDownloadStatus) -> T) -> T {
+        f(&self.0.read())
+    }
+
+    /// Swap in the status `next` derives from the current one, if any, and
+    /// hand the replaced one out to be dropped by the caller, unlocked.
+    pub(crate) fn replace(
+        &self,
+        next: impl FnOnce(&ActiveDownloadStatus) -> Option<ActiveDownloadStatus>,
+    ) -> Option<ActiveDownloadStatus> {
+        let mut status = self.0.write();
+        let next = next(&status)?;
+        Some(std::mem::replace(&mut *status, next))
+    }
+
+    /// An owned copy: its paths and handles are cheap to clone.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> ActiveDownloadStatus {
+        self.read(ActiveDownloadStatus::clone)
+    }
+}
+
 /// What a reader of a growing download file learned from [`await_progress`].
 pub(crate) enum Progress {
     /// A progress ping: more bytes may be on disk.
@@ -215,15 +257,14 @@ pub(crate) enum Progress {
 /// do, and no holder of that barrier ever awaits the reader first.
 pub(crate) async fn await_progress(
     receiver: &mut tokio::sync::watch::Receiver<()>,
-    status: &tokio::sync::RwLock<ActiveDownloadStatus>,
+    status: &StatusCell,
     op: &'static str,
     detail: &'static str,
 ) -> Result<Progress, DeliveryFailure> {
     match receiver.changed().await {
         Ok(()) => Ok(Progress::More),
         Err(_err @ tokio::sync::watch::error::RecvError { .. }) => {
-            let state = status.read().await.attached_reader();
-            match state {
+            match status.read(ActiveDownloadStatus::attached_reader) {
                 AttachedReaderState::Drainable => Ok(Progress::Drained),
                 AttachedReaderState::Failed(failure) => Err(DeliveryFailure::Download(failure)),
                 AttachedReaderState::Incomplete => Err(InternalError::invalid(op, detail).into()),
@@ -232,26 +273,25 @@ pub(crate) async fn await_progress(
     }
 }
 
-/// A late joiner's view of an in-flight download once it has left `Init`,
-/// with the file already open. Produced by [`await_serveable`].
+/// A late joiner's view of an in-flight download once it has left `Init`:
+/// the download's own file and its validators. Produced by
+/// [`await_serveable`].
 pub(crate) enum Serveable {
     /// The writer is still streaming: serve from the growing partial file,
-    /// tailing `rx` for progress pings. The serving backend checks the inode
-    /// after deciding whether it can frame the response.
+    /// tailing `rx` for progress pings.
     InProgress {
-        file: CacheFile,
+        file: RegularCacheFile,
         path: CachePath,
         content_length: ContentLength,
         rx: tokio::sync::watch::Receiver<()>,
         meta: Arc<UpstreamMetadata>,
     },
     /// Every byte is on disk (`Verifying` or `Finished`): serve `file` as a
-    /// complete cached copy. `meta` is `None` only for a `Finished` entry
-    /// produced by `InitBarrier::finished` (see `ActiveDownloadStatus`).
+    /// complete cached copy.
     Complete {
         file: RegularCacheFile,
         path: CachePath,
-        meta: Option<Arc<UpstreamMetadata>>,
+        meta: Arc<UpstreamMetadata>,
     },
 }
 
@@ -275,10 +315,7 @@ pub(crate) enum JoinFailure {
     Declined(Declined),
     /// Still `Init` after the writer signalled - a logic error.
     StateCorrupted,
-    /// Opening the file or its regular-file check failed (`CACHE_IO_FAILURE`
-    /// or `CACHE_NON_REGULAR` bumped). Or, counted nowhere, the file vanished
-    /// before it could be opened (a concurrent removal) or runtime shutdown
-    /// cancelled the open.
+    /// The stat of the download's file failed (`CACHE_IO_FAILURE` bumped).
     CacheAccess,
 }
 
@@ -322,68 +359,34 @@ impl JoinFailure {
     }
 }
 
-/// Wait for an in-flight download to leave `Init`, then open the file a late
-/// joiner serves from.
+/// Wait for an in-flight download to leave `Init`, then take the file a late
+/// joiner serves from out of its status.
 ///
-/// `Download` opens the partial under the status read lock: the writer can
-/// only move the file after flipping to `Verifying`, which needs the write
-/// lock, so the path cannot go stale mid-open. `Verifying` and `Finished`
-/// open after releasing the lock; a `Verifying` open that loses the race
-/// with the commit (`ENOENT`) re-reads the status until it is `Finished`
-/// with the new path after a rename, or `Aborted` after a mismatching file
-/// was unlinked. One that wins it re-reads the status once: the commit
-/// publishes a mismatch before the unlink, and neither a file known to be
-/// bad nor one whose commit was cancelled is handed out.
+/// Nothing is opened: the status holds the download's own file beside the
+/// validators that describe it, so a joiner cannot get another download's
+/// partial or a replaced destination. Nor a file whose rejection was
+/// published before the joiner had its stat: an aborted status holds none,
+/// and a complete file is returned only if the status is not aborted once
+/// the stat is done.
 pub(crate) async fn await_serveable(
-    status: &Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: &StatusCell,
     conn_details: &ConnectionDetails,
 ) -> Result<Serveable, JoinFailure> {
-    /// Open the file a joiner serves from; `Ok(None)` if it is gone
-    /// (`ENOENT`), which each state treats differently, so that is left to
-    /// the caller. Any other failure is logged here.
-    async fn open(
-        what: &str,
+    /// The joiner's own stat of the shared file, logged and counted if it
+    /// fails. Never under the cell lock.
+    fn regular(
+        file: Arc<SharedCacheFile>,
         path: &CachePath,
-        conn_details: &ConnectionDetails,
-    ) -> Result<Option<CacheFile>, JoinFailure> {
-        CacheFile::open_read(path).await.map_err(|err| {
-            error!(
-                "Failed to open {what} file {path} for joining client {}; returning 500:  {}",
-                conn_details.client,
-                ErrorReport(&err)
-            );
-            JoinFailure::CacheAccess
-        })
-    }
-
-    /// Removed since it was published (cleanup evicting a finished file): a
-    /// concurrent removal, not an I/O failure, so it counts nothing.
-    fn vanished(what: &str, path: &CachePath, conn_details: &ConnectionDetails) -> JoinFailure {
-        info!(
-            "The {what} file {path} vanished before joining client {} could open it; returning 500",
-            conn_details.client,
-        );
-        JoinFailure::CacheAccess
-    }
-
-    /// Refuse a non-regular file, counted and logged. Never under the status
-    /// lock: the open descriptor already pins the inode, and a held read
-    /// lock keeps the download from moving on to its rename.
-    fn regular(file: CacheFile, path: &CachePath) -> Result<RegularCacheFile, JoinFailure> {
-        file.into_regular(path)
+    ) -> Result<RegularCacheFile, JoinFailure> {
+        RegularCacheFile::shared(file, path)
             .map_err(|CacheAccessFailure(_)| JoinFailure::CacheAccess)
     }
 
     let mut init_waited = false;
 
     loop {
-        let st = status.read().await;
-
-        match &*st {
-            ActiveDownloadStatus::Init(init_rx) => {
-                let mut init_rx = init_rx.clone();
-                drop(st);
-
+        match status.snapshot() {
+            ActiveDownloadStatus::Init(mut init_rx) => {
                 debug_assert!(
                     !init_waited,
                     "state should change once a ping is received or the downloading task dropped the sender"
@@ -406,76 +409,39 @@ pub(crate) async fn await_serveable(
                 init_waited = true;
             }
             ActiveDownloadStatus::Download {
+                file,
                 path,
                 content_length,
                 rx,
                 meta,
             } => {
-                // Opened under the lock, so the path still names the partial:
-                // the rename that moves it away needs the write lock.
-                let Some(file) = open("downloading", path, conn_details).await? else {
-                    return Err(vanished("downloading", path, conn_details));
-                };
-                let path = path.clone();
-                let content_length = *content_length;
-                let rx = rx.clone();
-                let meta = Arc::clone(meta);
-                drop(st);
                 return Ok(Serveable::InProgress {
-                    file,
+                    file: regular(file, &path)?,
                     path,
                     content_length,
                     rx,
                     meta,
                 });
             }
-            ActiveDownloadStatus::Verifying { path, meta } => {
-                let path = path.clone();
-                let meta = Some(Arc::clone(meta));
-                drop(st);
-                let Some(file) = open("verifying", &path, conn_details).await? else {
-                    // Lost the race with the commit's rename or unlink;
-                    // re-read status.
-                    continue;
-                };
+            ActiveDownloadStatus::Verifying { file, path, meta }
+            | ActiveDownloadStatus::Finished { file, path, meta } => {
                 let file = regular(file, &path)?;
-                // The commit publishes a mismatch before it unlinks the
-                // file, so this open can have succeeded on a rejected one. A
-                // cancelled commit keeps `Cancelled` whatever its job then
-                // finds. The `Aborted` arm answers both.
-                let withdrawn = matches!(
-                    &*status.read().await,
-                    ActiveDownloadStatus::Aborted(
-                        AbortReason::Discarded {
-                            checksum_mismatch: true,
-                        } | AbortReason::Failed(_)
-                    )
-                );
-                if withdrawn {
+                // The stat is a syscall: a rejection published during it
+                // must still turn this joiner away. One published after this
+                // read finds an attached reader, which drains the file.
+                if status.read(|status| matches!(status, ActiveDownloadStatus::Aborted(_))) {
                     continue;
                 }
                 return Ok(Serveable::Complete { file, path, meta });
             }
-            ActiveDownloadStatus::Finished { path, meta } => {
-                let path = path.clone();
-                let meta = meta.clone();
-                drop(st);
-                let Some(file) = open("finished", &path, conn_details).await? else {
-                    return Err(vanished("finished", &path, conn_details));
-                };
-                let file = regular(file, &path)?;
-                return Ok(Serveable::Complete { file, path, meta });
-            }
             ActiveDownloadStatus::Aborted(reason) => {
                 let failure = match reason {
-                    AbortReason::Failed(failure) => JoinFailure::Aborted(Arc::clone(failure)),
+                    AbortReason::Failed(failure) => JoinFailure::Aborted(failure),
                     AbortReason::Declined(why) => {
-                        let why = *why;
                         let failure = JoinFailure::Declined(why);
                         if failure.exempts(&conn_details.client) {
                             // Not rejected: the caller fetches it itself, as
                             // the pre-upstream gate would have let it.
-                            drop(st);
                             debug!(
                                 "Download of {} from mirror {}{} was declined ({why}); the exempt joining client {} fetches it itself",
                                 conn_details.debname,
@@ -493,12 +459,9 @@ pub(crate) async fn await_serveable(
                         failure
                     }
                     AbortReason::Discarded { checksum_mismatch } => {
-                        let checksum_mismatch = *checksum_mismatch;
-                        drop(st);
                         return Err(discarded_join(checksum_mismatch, conn_details));
                     }
                 };
-                drop(st);
                 let (status, _) = failure.response_parts();
                 match &failure {
                     JoinFailure::Aborted(cause) => info!(
@@ -529,7 +492,7 @@ pub(crate) async fn await_serveable(
 }
 
 /// A joiner of a download the commit discarded. The writer armed the throttle
-/// before publishing this status (same write lock), so a joiner landing here
+/// before publishing this status (same status update), so a joiner landing here
 /// gets the answer it would get from the pre-upstream gate a moment later;
 /// cleanup's synthetic client is exempt there and stays exempt here.
 fn discarded_join(checksum_mismatch: bool, conn_details: &ConnectionDetails) -> JoinFailure {
@@ -550,7 +513,7 @@ fn discarded_join(checksum_mismatch: bool, conn_details: &ConnectionDetails) -> 
 
 #[derive(Debug)]
 struct ActiveDownloadEntry {
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     /// Late joiners attached so far; only ever grows, so the peak it feeds
     /// is joiners per download, not concurrent joiners.
     late_joiners: usize,
@@ -559,7 +522,7 @@ struct ActiveDownloadEntry {
 impl ActiveDownloadEntry {
     /// Returns the cumulative count; the caller records it only after
     /// dropping the registry guard.
-    fn join(&mut self) -> (Arc<tokio::sync::RwLock<ActiveDownloadStatus>>, usize) {
+    fn join(&mut self) -> (Arc<StatusCell>, usize) {
         self.late_joiners += 1;
         (Arc::clone(&self.status), self.late_joiners)
     }
@@ -659,7 +622,7 @@ pub(crate) struct Origination {
     pub(crate) key: Arc<CacheEntryKey>,
     /// Dropped by the barrier when it leaves `Init`.
     pub(crate) init_tx: tokio::sync::watch::Sender<()>,
-    pub(crate) status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    pub(crate) status: Arc<StatusCell>,
     pub(crate) slot: UpstreamSlot,
 }
 
@@ -669,7 +632,7 @@ pub(crate) struct Origination {
 pub(crate) enum Admission {
     Originator(Origination),
     LateJoiner {
-        status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+        status: Arc<StatusCell>,
     },
     /// A new origination was refused because `max` downloads were already in
     /// flight; nothing was inserted and `UPSTREAM_DOWNLOAD_REJECTED_CAP` is
@@ -740,8 +703,7 @@ impl ActiveDownloads {
 
     /// Entries and the heap they take: the table, each shared key with its
     /// mirror and name, and each entry's shared status. A `Download` status
-    /// also owns its temp path, whose length the estimate skips (it lives
-    /// behind an async lock).
+    /// also owns its temp path, whose length the estimate skips.
     pub(crate) fn footprint(&self) -> Footprint {
         let inner = self.inner.read();
         let keys: usize = inner
@@ -754,8 +716,7 @@ impl ActiveDownloads {
                     + key.debname.capacity()
             })
             .sum();
-        let statuses = inner.entries.len()
-            * (ARC_HEADER + size_of::<tokio::sync::RwLock<ActiveDownloadStatus>>());
+        let statuses = inner.entries.len() * (ARC_HEADER + size_of::<StatusCell>());
         Footprint {
             entries: inner.entries.len(),
             bytes: inner.entries.allocation_size() + keys + statuses,
@@ -806,7 +767,7 @@ impl ActiveDownloads {
             } else {
                 let key = Arc::new(keyref.to_owned());
                 let (tx, rx) = tokio::sync::watch::channel(());
-                let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Init(rx)));
+                let status = StatusCell::new(ActiveDownloadStatus::Init(rx));
                 ventry.insert_with_key(
                     Arc::clone(&key),
                     ActiveDownloadEntry {
@@ -843,10 +804,7 @@ impl ActiveDownloads {
     /// registry entry (`remove` asserts the entry was registered). The slot
     /// is dropped on the spot.
     #[cfg(test)]
-    pub(crate) fn insert_uncapped(
-        &self,
-        key: CacheEntryKeyRef<'_>,
-    ) -> Arc<tokio::sync::RwLock<ActiveDownloadStatus>> {
+    pub(crate) fn insert_uncapped(&self, key: CacheEntryKeyRef<'_>) -> Arc<StatusCell> {
         match self.lookup_or_insert(key, None) {
             Admission::Originator(Origination {
                 key: _,
@@ -889,10 +847,7 @@ impl ActiveDownloads {
     /// `register()`.
     #[cfg(feature = "sendfile")]
     #[must_use]
-    pub(crate) fn attach(
-        &self,
-        key: CacheEntryKeyRef<'_>,
-    ) -> Option<Arc<tokio::sync::RwLock<ActiveDownloadStatus>>> {
+    pub(crate) fn attach(&self, key: CacheEntryKeyRef<'_>) -> Option<Arc<StatusCell>> {
         // Fast path under the shared lock: this runs on every cacheable
         // sendfile request and almost always misses (nothing in flight for
         // the key), so don't pay the exclusive lock for a pure lookup.
@@ -923,129 +878,100 @@ mod tests {
         structured_mirror("deb.debian.org", "")
     }
 
-    #[test]
-    fn a_joiner_whose_open_was_in_flight_learns_the_rejection() {
-        use crate::test_support::{
-            connection_details, install_runtime_details, pause_blocking_pool,
-        };
-        use futures_util::FutureExt as _;
+    /// The status hands out the download's own file under its own
+    /// validators: what the partial path or the destination names by now
+    /// does not matter.
+    #[tokio::test]
+    async fn a_joiner_gets_the_downloads_own_file_whatever_its_path_names() {
+        use std::os::unix::fs::MetadataExt as _;
 
-        install_runtime_details();
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        // The commit job's verdict, published before it unlinks the file,
-        // and a cancelled commit's status, which hides that verdict.
-        let rejected = || AbortReason::Discarded {
-            checksum_mismatch: true,
-        };
-        let cancelled = || AbortReason::Failed(Arc::clone(&CANCELLED_DOWNLOAD));
-        for published in [rejected, cancelled] {
-            runtime.block_on(async {
-                let file = tempfile::NamedTempFile::new().expect("create temp file");
-                let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Verifying {
-                    path: file.path().into(),
-                    meta: Arc::default(),
-                }));
-                let conn = connection_details("rejected.deb");
-                let resume = pause_blocking_pool(&runtime);
-                let mut joiner = Box::pin(await_serveable(&status, &conn));
-                assert!(
-                    joiner.as_mut().now_or_never().is_none(),
-                    "the open is queued"
-                );
-                *status.write().await = ActiveDownloadStatus::Aborted(published());
-                resume.send(()).unwrap();
-                let outcome = joiner.await;
-                assert!(
-                    outcome.is_err(),
-                    "the file is still there to open, but no longer vouched for: {:?}",
-                    status.read().await
-                );
-            });
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("a.deb.partial");
+        std::fs::write(&path, b"complete").unwrap();
+        let writer = std::fs::File::open(&path).unwrap();
+        let file = SharedCacheFile::open_beside(&writer, &path).unwrap();
+        let inode = writer.metadata().unwrap().ino();
+        // The next download of the resource creates its partial at the same
+        // path; a finished file can be evicted before a joiner arrives.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"the next download, still growing").unwrap();
+
+        let (_tx, rx) = tokio::sync::watch::channel(());
+        let meta = Arc::new(UpstreamMetadata::default());
+        let conn = crate::test_support::connection_details("a.deb");
+        let statuses = [
+            ActiveDownloadStatus::Download {
+                file: Arc::clone(&file),
+                path: path.clone().into(),
+                content_length: ContentLength::Unknown(crate::nonzero!(1)),
+                rx,
+                meta: Arc::clone(&meta),
+            },
+            ActiveDownloadStatus::Verifying {
+                file: Arc::clone(&file),
+                path: path.clone().into(),
+                meta: Arc::clone(&meta),
+            },
+            ActiveDownloadStatus::Finished {
+                file: Arc::clone(&file),
+                path: dir.path().join("evicted.deb").into(),
+                meta: Arc::clone(&meta),
+            },
+        ];
+        for status in statuses {
+            let status = StatusCell::new(status);
+            let (joined, validators) = match await_serveable(&status, &conn).await {
+                Ok(
+                    Serveable::InProgress {
+                        file,
+                        path: _,
+                        content_length: _,
+                        rx: _,
+                        meta,
+                    }
+                    | Serveable::Complete {
+                        file,
+                        path: _,
+                        meta,
+                    },
+                ) => Some((file, meta)),
+                Err(_) => None,
+            }
+            .expect("the download's file is served");
+            assert_eq!(joined.metadata().ino(), inode);
+            assert_eq!(joined.metadata().len(), 8);
+            assert!(Arc::ptr_eq(&validators, &meta));
         }
     }
 
-    #[test]
-    fn a_join_open_cancelled_by_shutdown_is_no_disk_failure() {
-        use crate::test_support::{connection_details, levels_during, shut_down_runtime};
-        use futures_util::FutureExt as _;
-
-        let file = tempfile::NamedTempFile::new().expect("create temp file");
-        let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Finished {
-            path: file.path().into(),
-            meta: None,
-        }));
-        let conn = connection_details("test.deb");
-        let handle = shut_down_runtime();
-        let _context = handle.enter();
-        let before = metrics::CACHE_IO_FAILURE.get();
-
-        let levels = levels_during(|| {
-            let joined = await_serveable(&status, &conn).now_or_never();
-            assert!(matches!(
-                joined.expect("cancelled").err(),
-                Some(JoinFailure::CacheAccess)
-            ));
-        });
-
-        assert_eq!(levels, [tracing::Level::ERROR]);
-        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
-    }
-
-    #[test]
-    fn fifo_joiner_releases_the_status_lock_for_the_writer() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("partial");
-        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
-        let (_tx, rx) = tokio::sync::watch::channel(());
-        let meta = Arc::new(UpstreamMetadata::default());
-        let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Download {
-            path: path.clone().into(),
-            content_length: ContentLength::Unknown(crate::nonzero!(1)),
-            rx,
-            meta: Arc::clone(&meta),
-        }));
-        let conn = crate::test_support::connection_details("test.deb");
-        let before = metrics::CACHE_NON_REGULAR.get();
-        let before_io = metrics::CACHE_IO_FAILURE.get();
-
-        crate::test_support::fifo_read_timeout(&path, async {
-            let joiner = async {
-                // Sendfile can hand this unknown-length join to Hyper before
-                // inspecting the descriptor. The backend that serves it checks once.
-                let joined = await_serveable(&status, &conn).await.unwrap();
-                assert_eq!(metrics::CACHE_NON_REGULAR.get(), before);
-                assert!(match joined {
-                    Serveable::InProgress {
-                        file,
-                        path,
-                        content_length: _,
-                        rx: _,
-                        meta: _,
-                    } => file.into_regular(&path).is_err(),
-                    Serveable::Complete { .. } => false,
-                });
-            };
-            let writer = async {
-                *status.write().await = ActiveDownloadStatus::Verifying {
-                    path: path.clone().into(),
-                    meta: Arc::clone(&meta),
-                };
-            };
-            // Poll the joiner first so its open owns the read lock before
-            // the writer attempts the transition that needs the write lock.
-            tokio::join!(biased; joiner, writer);
-            assert!(matches!(
-                &*status.read().await,
-                ActiveDownloadStatus::Verifying { .. }
-            ));
-        });
-        assert_eq!(metrics::CACHE_NON_REGULAR.get(), before + 1);
-        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_io);
+    /// An aborted status holds no file, so a rejection is exact: whoever
+    /// reads the status after it gets none.
+    #[tokio::test]
+    async fn an_abort_takes_the_file_out_of_the_status() {
+        crate::test_support::install_runtime_details();
+        let conn = crate::test_support::connection_details("rejected.deb");
+        let reasons = [
+            AbortReason::Discarded {
+                checksum_mismatch: true,
+            },
+            AbortReason::Discarded {
+                checksum_mismatch: false,
+            },
+            AbortReason::Failed(Arc::clone(&CANCELLED_DOWNLOAD)),
+        ];
+        for reason in reasons {
+            let file = crate::test_support::shared_cache_file(b"rejected");
+            let status = StatusCell::new(ActiveDownloadStatus::Verifying {
+                file: Arc::clone(&file),
+                path: "rejected.deb.partial".into(),
+                meta: Arc::default(),
+            });
+            let replaced = status.replace(|_| Some(ActiveDownloadStatus::Aborted(reason)));
+            assert_eq!(Arc::strong_count(&file), 2, "handed out, not dropped");
+            drop(replaced);
+            assert_eq!(Arc::strong_count(&file), 1);
+            assert!(await_serveable(&status, &conn).await.is_err());
+        }
     }
 
     #[test]

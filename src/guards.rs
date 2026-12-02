@@ -43,13 +43,15 @@ use tracing::{error, info};
 
 use crate::{
     active_downloads::{
-        AbortReason, ActiveDownloadStatus, ActiveDownloads, Declined, Origination, UpstreamSlot,
+        AbortReason, ActiveDownloadStatus, ActiveDownloads, Declined, Origination, StatusCell,
+        UpstreamSlot,
     },
     cache_layout::{CacheEntryKey, CacheEntryKeyRef, CacheLayout, ConnectionDetails, ResourceKind},
     cache_metadata::{self, UpstreamMetadata},
     cache_paths::{CachePath, MirrorSite},
     cache_quota::QuotaReservation,
     deb_mirror::Mirror,
+    fs_open::SharedCacheFile,
     global_verify_throttle,
     humanfmt::HumanFmt,
     integrity::{self, CommitError, RenamePlan},
@@ -91,29 +93,26 @@ pub(crate) enum Consequence {
 /// blocking job publishes a checksum verdict
 /// ([`DownloadWriteLease::reject_checksum`]) that a later cancellation of
 /// the commit must not replace.
-///
-/// Synchronous on purpose: `Drop` cannot await, and in the runners an await
-/// between concluding the failure and publishing it would let a cancellation
-/// publish `Cancelled` in its place.
-fn publish_abort(
-    status: &Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
-    failure: Arc<DownloadFailure>,
-) {
-    tokio::task::block_in_place(|| {
-        let cause = match failure.as_ref() {
-            DownloadFailure::Upstream(_) => &metrics::DOWNLOADS_ABORTED_UPSTREAM,
-            DownloadFailure::Cache(_) => &metrics::DOWNLOADS_ABORTED_CACHE,
-            DownloadFailure::Internal(_) => &metrics::DOWNLOADS_ABORTED_INTERNAL,
-            DownloadFailure::Cancelled => &metrics::DOWNLOADS_ABORTED_CANCELLED,
-        };
-        let mut status = status.blocking_write();
-        if matches!(*status, ActiveDownloadStatus::Aborted(_)) {
-            return;
-        }
-        *status = ActiveDownloadStatus::Aborted(AbortReason::Failed(failure));
-        drop(status);
+fn publish_abort(status: &StatusCell, failure: Arc<DownloadFailure>) {
+    let cause = match failure.as_ref() {
+        DownloadFailure::Upstream(_) => &metrics::DOWNLOADS_ABORTED_UPSTREAM,
+        DownloadFailure::Cache(_) => &metrics::DOWNLOADS_ABORTED_CACHE,
+        DownloadFailure::Internal(_) => &metrics::DOWNLOADS_ABORTED_INTERNAL,
+        DownloadFailure::Cancelled => &metrics::DOWNLOADS_ABORTED_CANCELLED,
+    };
+    if abort_once(status, AbortReason::Failed(failure)) {
         count_abort(cause);
-    });
+    }
+}
+
+/// Publish `reason` unless an abort already stands; whether it was published.
+fn abort_once(status: &StatusCell, reason: AbortReason) -> bool {
+    status
+        .replace(|status| {
+            (!matches!(status, ActiveDownloadStatus::Aborted(_)))
+                .then(|| ActiveDownloadStatus::Aborted(reason))
+        })
+        .is_some()
 }
 
 /// Bumps `DOWNLOADS_ABORTED` with its cause, so the causes sum to the total.
@@ -161,7 +160,7 @@ pub(crate) struct DownloadWriteLease {
     // last writer drops them before admitting another writer: the guard, then
     // the reservation, which measures the kept partial.
     partial: parking_lot::Mutex<Option<(TempPath, QuotaReservation)>>,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     /// The window [`Self::reject_checksum`] armed, reported once the entry
     /// is retired.
     throttled: parking_lot::Mutex<Option<(std::time::Duration, u32)>>,
@@ -188,36 +187,34 @@ impl DownloadWriteLease {
     }
 
     /// The commit job's verdict on a file whose digest does not match,
-    /// called before the job unlinks it: no joiner may open a file already
-    /// known to be bad, and cancelling the commit cannot skip the verdict.
+    /// called before the job unlinks it: no joiner may be handed a file
+    /// already known to be bad, and cancelling the commit cannot skip the
+    /// verdict.
     ///
-    /// Arms the re-download throttle and publishes `Aborted(Discarded)`
-    /// under one status write lock, so a joiner reading that status finds
-    /// the throttle its answer comes from. A commit cancelled before the
-    /// job reached its verdict has published `Cancelled` already, which
-    /// stands; the throttle and the mirror's fault are recorded all the same.
+    /// Arms the re-download throttle and publishes `Aborted(Discarded)` in
+    /// one status update, so a joiner reading that status finds the throttle
+    /// its answer comes from. A commit cancelled before the job reached its
+    /// verdict has published `Cancelled` already, which stands; the throttle
+    /// and the mirror's fault are recorded all the same.
     pub(crate) fn reject_checksum(&self) {
         self.reject_checksum_with(global_verify_throttle());
     }
 
     fn reject_checksum_with(&self, throttle: &VerifyThrottle) {
-        tokio::task::block_in_place(|| {
-            let mut status = self.status.blocking_write();
+        let replaced = self.status.replace(|status| {
             *self.throttled.lock() = throttle.record_failure(self.key.as_ref().as_ref());
-            let first = !matches!(*status, ActiveDownloadStatus::Aborted(_));
-            if first {
-                // `Discarded`, not a failure: every byte is on disk, so
-                // readers that already hold the file drain it instead of
-                // truncating the body.
-                *status = ActiveDownloadStatus::Aborted(AbortReason::Discarded {
+            // `Discarded`, not a failure: every byte is on disk, so readers
+            // that already hold the file drain it instead of truncating the
+            // body.
+            (!matches!(status, ActiveDownloadStatus::Aborted(_))).then_some(
+                ActiveDownloadStatus::Aborted(AbortReason::Discarded {
                     checksum_mismatch: true,
-                });
-            }
-            drop(status);
-            if first {
-                count_abort(&metrics::DOWNLOADS_ABORTED_CHECKSUM);
-            }
+                }),
+            )
         });
+        if replaced.is_some() {
+            count_abort(&metrics::DOWNLOADS_ABORTED_CHECKSUM);
+        }
         mirror_health::record(&self.key.mirror, MirrorFault::Checksum);
     }
 }
@@ -241,7 +238,7 @@ impl Drop for DownloadWriteLease {
 }
 
 struct InitBarrierData {
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     active_downloads: ActiveDownloads,
     slot: UpstreamSlot,
     resource_kind: ResourceKind,
@@ -329,63 +326,58 @@ impl InitBarrier {
         reported
     }
 
-    /// Finalise the entry without going through `Download` (e.g. a
-    /// volatile-revalidation 304 from upstream — the existing on-disk
-    /// file remains valid).  No upstream metadata is published; readers
-    /// that observe `Finished { meta: None }` fall through to the cache,
-    /// which lazy-loads it from the xattrs.
-    pub(crate) async fn finished(&mut self, path: CachePath) -> Settled {
-        self.settle(ActiveDownloadStatus::Finished { path, meta: None })
-            .await
+    /// Finalise the entry without going through `Download`: an upstream 304
+    /// confirmed the cached `file`, which joiners serve under the `meta` the
+    /// originator revalidated it with.
+    pub(crate) fn finished(
+        &mut self,
+        file: Arc<SharedCacheFile>,
+        path: CachePath,
+        meta: Arc<UpstreamMetadata>,
+    ) -> Settled {
+        self.settle(ActiveDownloadStatus::Finished { file, path, meta })
     }
 
     /// End the entry without a download: the upstream answered with nothing
     /// to cache, or this proxy refused to fetch it. Joiners answer from
-    /// `why` what the originator answered. Counted in `DOWNLOADS_DECLINED`
-    /// only once settled: a future cancelled while `settle` waits for the
-    /// status lock leaves `Drop` to count a cancellation, and the download
-    /// must not count as both.
-    pub(crate) async fn decline(&mut self, why: Declined) -> Settled {
-        let settled = self
-            .settle(ActiveDownloadStatus::Aborted(AbortReason::Declined(why)))
-            .await;
+    /// `why` what the originator answered.
+    pub(crate) fn decline(&mut self, why: Declined) -> Settled {
+        let settled = self.settle(ActiveDownloadStatus::Aborted(AbortReason::Declined(why)));
         metrics::DOWNLOADS_DECLINED.increment();
         settled
     }
 
-    /// Publish a final status and retire the entry. `data` is taken only
-    /// under the status write lock, so a future cancelled while waiting for it
-    /// leaves `Drop` armed.
-    async fn settle(&mut self, final_status: ActiveDownloadStatus) -> Settled {
-        let status = Arc::clone(&self.data().status);
-        let mut state = status.write().await;
+    /// Publish a final status and retire the entry.
+    fn settle(&mut self, final_status: ActiveDownloadStatus) -> Settled {
         let data = self.data.take().expect("every sink consumes the instance");
-        *state = final_status;
-        drop(state);
+        drop(data.status.replace(|_| Some(final_status)));
         data.active_downloads.remove(self.key.as_ref().as_ref());
         Settled(())
     }
 
     /// Takes over the partial's guard: from here on the write lease owns it.
-    pub(crate) async fn download(
+    /// `reader` is the read handle of the file `guard` names
+    /// (`partial_file::DownloadTarget`), which every joiner shares.
+    pub(crate) fn download(
         &mut self,
         guard: TempPath,
+        reader: Arc<SharedCacheFile>,
         content_length: ContentLength,
         quota_reservation: QuotaReservation,
         meta: Arc<UpstreamMetadata>,
     ) -> (Settled, DownloadBarrier) {
-        let status = Arc::clone(&self.data().status);
-        let mut state = status.write().await;
         let data = self.data.take().expect("every sink consumes the instance");
         let (tx, rx) = tokio::sync::watch::channel(());
-
-        *state = ActiveDownloadStatus::Download {
-            path: CachePath::clone(&guard),
-            content_length,
-            rx,
-            meta,
-        };
-        drop(state);
+        let path = CachePath::clone(&guard);
+        drop(data.status.replace(|_| {
+            Some(ActiveDownloadStatus::Download {
+                file: reader,
+                path,
+                content_length,
+                rx,
+                meta,
+            })
+        }));
 
         let download = DownloadBarrier {
             data: Some(DownloadBarrierData {
@@ -408,12 +400,6 @@ impl InitBarrier {
         (Settled(()), download)
     }
 
-    fn data(&self) -> &InitBarrierData {
-        self.data
-            .as_ref()
-            .expect("every sink consumes the instance")
-    }
-
     #[must_use]
     pub(crate) fn debname(&self) -> &str {
         &self.key.debname
@@ -431,7 +417,8 @@ impl InitBarrier {
     #[cfg(feature = "splice")]
     #[must_use]
     pub(crate) fn raw_uri_path(&self) -> &str {
-        &self.data().raw_uri_path
+        let data = self.data.as_ref();
+        &data.expect("every sink consumes the instance").raw_uri_path
     }
 
     #[must_use]
@@ -468,7 +455,7 @@ impl Drop for InitBarrier {
 }
 
 struct DownloadBarrierData {
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     lease: Arc<DownloadWriteLease>,
     /// Held until [`DownloadBarrier::begin_rename`], where every backend has
     /// finished reading the upstream body; never reaches the `RenameBarrier`.
@@ -558,33 +545,39 @@ impl DownloadBarrier {
         }
     }
 
-    pub(crate) async fn begin_rename(mut self) -> RenameBarrier {
-        let data = self.data_mut();
+    pub(crate) fn begin_rename(mut self) -> RenameBarrier {
+        let mut data = self.data.take().expect("every sink consumes the instance");
 
-        // Ordering matters: flush the final ping, flip `Download -> Verifying`
-        // under the status write lock, release the lock, then drop `tx`. A
-        // reader woken by the sender drop (`RecvError`) re-reads `status` and
-        // so sees `Verifying`, `Finished` or `Aborted`, never a stale
-        // `Download`. The lock is held only for the swap, not for the
-        // hashing in `RenameBarrier::commit`.
+        // Ordering matters: flush the final ping, flip `Download -> Verifying`,
+        // then drop `tx`. A reader woken by the sender drop (`RecvError`)
+        // re-reads `status` and so sees `Verifying`, `Finished` or `Aborted`,
+        // never a stale `Download`.
         data.flush_batched_ping();
-        {
-            let mut lock = data.status.write().await;
-            if let ActiveDownloadStatus::Download { path, meta, .. } = &mut *lock {
-                let path = std::mem::take(path);
-                let meta = Arc::clone(meta);
-                *lock = ActiveDownloadStatus::Verifying { path, meta };
-            } else {
-                error!(
-                    "Download barrier begin_rename reached with non-Download status for {} from mirror {}; leaving the status untouched: {lock:?}",
-                    data.lease.key.debname, data.lease.key.mirror
-                );
-            }
-            drop(lock);
+        let replaced = data.status.replace(|status| match status {
+            ActiveDownloadStatus::Download {
+                file,
+                path,
+                content_length: _,
+                rx: _,
+                meta,
+            } => Some(ActiveDownloadStatus::Verifying {
+                file: Arc::clone(file),
+                path: path.clone(),
+                meta: Arc::clone(meta),
+            }),
+            ActiveDownloadStatus::Init(_)
+            | ActiveDownloadStatus::Verifying { .. }
+            | ActiveDownloadStatus::Finished { .. }
+            | ActiveDownloadStatus::Aborted(_) => None,
+        });
+        if replaced.is_none() {
+            error!(
+                "Download barrier begin_rename reached with non-Download status for {} from mirror {}; leaving the status untouched: {:?}",
+                data.lease.key.debname,
+                data.lease.key.mirror,
+                data.status.snapshot()
+            );
         }
-        // No await after taking the state: cancellation while acquiring the
-        // status lock still publishes an abort through this barrier's Drop.
-        let data = self.data.take().expect("every sink consumes the instance");
         drop(data.slot);
         drop(data.tx);
 
@@ -616,7 +609,7 @@ impl DownloadBarrier {
     }
 
     #[cfg(feature = "splice")]
-    pub(crate) fn status(&self) -> &Arc<tokio::sync::RwLock<ActiveDownloadStatus>> {
+    pub(crate) fn status(&self) -> &Arc<StatusCell> {
         &self.data().status
     }
 }
@@ -688,7 +681,7 @@ impl Drop for FailedDownload {
 }
 
 struct RenameBarrierData {
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     lease: Arc<DownloadWriteLease>,
     resource_kind: ResourceKind,
     raw_uri_path: String,
@@ -722,8 +715,7 @@ impl RenameBarrier {
     /// All disk work -- `prepare` (splice's `fsync`; hyper passes none), the
     /// `fstat` that sizes the quota finalisation, verification and the
     /// `rename(2)`, or the unlink of a mismatching file -- is one blocking
-    /// job (`verify_and_rename`) that runs before the status write lock is
-    /// taken, so late joiners are not stalled while the file is hashed.
+    /// job (`verify_and_rename`).
     ///
     /// Cancellation: once spawned, that job runs to completion and holds its
     /// own registry lease, so a dropped `commit` future still ends with a
@@ -774,10 +766,11 @@ impl RenameBarrier {
             // a failure: every byte is on disk, so readers that already
             // hold the file drain it instead of truncating the body.
             if !matches!(err, CommitError::ChecksumMismatch) {
-                *self.data().status.write().await =
-                    ActiveDownloadStatus::Aborted(AbortReason::Discarded {
+                drop(self.data().status.replace(|_| {
+                    Some(ActiveDownloadStatus::Aborted(AbortReason::Discarded {
                         checksum_mismatch: false,
-                    });
+                    }))
+                }));
                 // Also a job lost to runtime shutdown, where no file
                 // operation failed: the counter ends with the process.
                 count_abort(&metrics::DOWNLOADS_ABORTED_CACHE);
@@ -787,36 +780,39 @@ impl RenameBarrier {
             return Err(err);
         }
 
-        // `self.data` stays populated across the lock `.await`, so a future
-        // cancelled while waiting still retires the entry through `Drop`.
-        // It is taken only past the last await, where no cancellation can
-        // turn a `Finished` entry back into an `Aborted` one.
-        let meta_for_status: Option<Arc<UpstreamMetadata>> = {
-            let data = self.data();
-            let mut lock = data.status.write().await;
-            let meta = match &*lock {
-                ActiveDownloadStatus::Verifying { path: _, meta } => Some(Arc::clone(meta)),
-                ActiveDownloadStatus::Init(_)
-                | ActiveDownloadStatus::Download { .. }
-                | ActiveDownloadStatus::Finished { .. }
-                | ActiveDownloadStatus::Aborted(_) => {
-                    error!(
-                        "RenameBarrier::commit reached with non-Verifying status for {} from mirror {}; finishing the download without publishing cache metadata: {:?}",
-                        data.lease.key.debname, data.lease.key.mirror, *lock
-                    );
-                    // Nothing to publish; the rename job already dropped the
-                    // previous version's validators.
-                    None
-                }
-            };
-            *lock = ActiveDownloadStatus::Finished {
-                path: plan.dest_path,
-                meta: meta.clone(),
-            };
-            meta
-        };
-
+        // No await is left: a commit polled once more after its job cannot
+        // be cancelled back from `Finished` into an `Aborted` entry.
         let data = self.data.take().expect("every sink consumes the instance");
+        let mut meta_for_status = None;
+        let replaced = data.status.replace(|status| match status {
+            ActiveDownloadStatus::Verifying {
+                file,
+                path: _,
+                meta,
+            } => {
+                meta_for_status = Some(Arc::clone(meta));
+                Some(ActiveDownloadStatus::Finished {
+                    file: Arc::clone(file),
+                    path: plan.dest_path,
+                    meta: Arc::clone(meta),
+                })
+            }
+            ActiveDownloadStatus::Init(_)
+            | ActiveDownloadStatus::Download { .. }
+            | ActiveDownloadStatus::Finished { .. }
+            | ActiveDownloadStatus::Aborted(_) => None,
+        });
+        if replaced.is_none() {
+            // Nothing to publish; the rename job already dropped the
+            // previous version's validators.
+            error!(
+                "RenameBarrier::commit reached with non-Verifying status for {} from mirror {}; leaving the status untouched and publishing no cache metadata: {:?}",
+                data.lease.key.debname,
+                data.lease.key.mirror,
+                data.status.snapshot()
+            );
+        }
+        drop(replaced);
         if let Some(meta) = meta_for_status {
             cache_metadata::store().set(&data.lease.key.as_ref().as_ref(), meta);
         }
@@ -848,7 +844,7 @@ mod tests {
         config::ClientHost,
         deb_mirror::MirrorKind,
         partial_claim::{PartialClaim, is_claimed},
-        test_support::{levels_during, probed_events_during},
+        test_support::{levels_during, probed_events_during, shared_cache_file},
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -908,8 +904,8 @@ mod tests {
             progress.changed().await.is_err(),
             "terminal publication closes sender"
         );
-        let state = status.read().await;
-        let actual = match &*state {
+        let state = status.snapshot();
+        let actual = match &state {
             ActiveDownloadStatus::Aborted(AbortReason::Failed(failure)) => Some(failure),
             ActiveDownloadStatus::Init(_)
             | ActiveDownloadStatus::Download { .. }
@@ -927,7 +923,6 @@ mod tests {
             Arc::ptr_eq(actual.expect("asserted above"), &expected),
             "Drop must publish the retained allocation, including after cancellation"
         );
-        drop(state);
         assert_eq!(active.len(), 0, "writer lease retires the entry");
     }
 
@@ -938,72 +933,10 @@ mod tests {
         let barrier = downloading(&active, &key).await;
         let status = Arc::clone(&barrier.data.as_ref().expect("live barrier").status);
         drop(barrier);
-        assert!(matches!(&*status.read().await,
+        assert!(matches!(&status.snapshot(),
             ActiveDownloadStatus::Aborted(AbortReason::Failed(failure))
                 if matches!(failure.as_ref(), DownloadFailure::Cancelled)
                     && Arc::ptr_eq(failure, &CANCELLED_DOWNLOAD)));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelled_init_transitions_keep_the_owner_until_status_publication() {
-        use std::task::{Context, Waker};
-        for download in [false, true] {
-            let active = ActiveDownloads::new();
-            let key = key("cancelled-init-transition.deb");
-            let details = details_for(&key);
-            let origination = active.originate_uncapped(key.as_ref());
-            let status = Arc::clone(&origination.status);
-            let mut barrier = InitBarrier::new(
-                origination,
-                active.clone(),
-                &details,
-                "/debian/pool/test.deb",
-            );
-            let held = status.write().await;
-            if download {
-                let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
-                let quota = CacheQuota::new(0, None)
-                    .acquire(&details.client, length, 0, None, &key.debname)
-                    .await
-                    .expect("unlimited quota");
-                let mut transition = Box::pin(barrier.download(
-                    partial_guard(),
-                    length,
-                    quota,
-                    Arc::new(UpstreamMetadata::default()),
-                ));
-                assert!(
-                    transition
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                drop(transition);
-            } else {
-                let mut transition = Box::pin(barrier.finished(CachePath::from("test.deb")));
-                assert!(
-                    transition
-                        .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending()
-                );
-                drop(transition);
-            }
-            assert!(
-                barrier.data.is_some(),
-                "the pending transition cannot disarm its owner"
-            );
-            drop(held);
-            drop(barrier);
-            assert!(matches!(&*status.read().await,
-                ActiveDownloadStatus::Aborted(AbortReason::Failed(failure))
-                    if matches!(failure.as_ref(), DownloadFailure::Cancelled)));
-            assert_eq!(
-                active.len(),
-                0,
-                "cancellation retires the initialized entry"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1039,7 +972,7 @@ mod tests {
             assert!(metrics::DOWNLOADS_ABORTED.get() > aborted);
             assert!(cause.get() > caused, "the abort names its cause");
             assert_eq!(ran, salvages, "{:?}", reported.failure());
-            assert!(matches!(&*status.read().await,
+            assert!(matches!(&status.snapshot(),
                 ActiveDownloadStatus::Aborted(AbortReason::Failed(published))
                     if Arc::ptr_eq(published, &reported.shared())));
         }
@@ -1056,12 +989,11 @@ mod tests {
             &active,
             &key,
             Declined::Passthrough(http::StatusCode::NOT_FOUND),
-        )
-        .await;
+        );
         // An abort is counted where it is published (`publish_abort`), so the
         // status says none was; `DOWNLOADS_ABORTED` itself is process-wide.
         assert!(matches!(
-            &*status.read().await,
+            &status.snapshot(),
             ActiveDownloadStatus::Aborted(AbortReason::Declined(_))
         ));
         assert!(metrics::DOWNLOADS_DECLINED.get() > declined);
@@ -1083,7 +1015,7 @@ mod tests {
         let active = ActiveDownloads::new();
         let key = key("throttled.deb");
         let details = details_for(&key);
-        let status = decline(&active, &key, THROTTLED).await;
+        let status = decline(&active, &key, THROTTLED);
         let rejected = metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.get();
         let failure = await_serveable(&status, &details).await.err();
         assert!(
@@ -1111,7 +1043,7 @@ mod tests {
         let active = ActiveDownloads::new();
         let key = key("cleanup-throttled.deb");
         let details = details_for(&key);
-        let status = decline(&active, &key, THROTTLED).await;
+        let status = decline(&active, &key, THROTTLED);
         let cleanup = ConnectionDetails {
             client: ClientInfo::new_cleanup(),
             ..details_for(&key)
@@ -1155,7 +1087,7 @@ mod tests {
                 None,
             ));
             cache_metadata::store().set(&key.as_ref(), Arc::clone(&old_metadata));
-            let barrier = downloading(&active, &key).await.begin_rename().await;
+            let barrier = downloading(&active, &key).await.begin_rename();
             let status = Arc::clone(&barrier.data.as_ref().unwrap().status);
             let lease = Arc::clone(&barrier.data.as_ref().unwrap().lease);
             let resume = pause_blocking_pool(&runtime);
@@ -1167,7 +1099,7 @@ mod tests {
             drop(job);
             drop(barrier);
             assert!(matches!(
-                *status.read().await,
+                status.snapshot(),
                 ActiveDownloadStatus::Aborted(_)
             ));
             assert!(
@@ -1206,11 +1138,7 @@ mod tests {
 
     /// Originate `key` and decline it with `why`; returns the status its
     /// joiners wait on.
-    async fn decline(
-        active: &ActiveDownloads,
-        key: &CacheEntryKey,
-        why: Declined,
-    ) -> Arc<tokio::sync::RwLock<ActiveDownloadStatus>> {
+    fn decline(active: &ActiveDownloads, key: &CacheEntryKey, why: Declined) -> Arc<StatusCell> {
         let origination = active.originate_uncapped(key.as_ref());
         let status = Arc::clone(&origination.status);
         let mut barrier = InitBarrier::new(
@@ -1219,7 +1147,7 @@ mod tests {
             &details_for(key),
             "/debian/pool/test.deb",
         );
-        let _settled = barrier.decline(why).await;
+        let _settled = barrier.decline(why);
         drop(barrier);
         status
     }
@@ -1245,8 +1173,13 @@ mod tests {
             &details,
             "/debian/pool/test.deb",
         )
-        .download(guard, length, quota, Arc::new(UpstreamMetadata::default()))
-        .await
+        .download(
+            guard,
+            shared_cache_file(b""),
+            length,
+            quota,
+            Arc::new(UpstreamMetadata::default()),
+        )
         .1
     }
 
@@ -1303,7 +1236,7 @@ mod tests {
         drop(barrier);
         assert!(progress.changed().await.is_err(), "readers wake on failure");
         assert!(matches!(
-            *status.read().await,
+            status.snapshot(),
             ActiveDownloadStatus::Aborted(_)
         ));
         assert_eq!(active.upstream_slots(), 0, "the upstream slot is released");
@@ -1328,10 +1261,10 @@ mod tests {
         let mut progress = barrier.subscribe();
         let writer = barrier.write_lease();
 
-        let rename = barrier.begin_rename().await;
+        let rename = barrier.begin_rename();
         assert!(progress.changed().await.is_err());
         assert!(matches!(
-            *status.read().await,
+            status.snapshot(),
             ActiveDownloadStatus::Verifying { .. }
         ));
         assert_eq!(active.upstream_slots(), 0);
@@ -1359,7 +1292,7 @@ mod tests {
 
         assert!(
             matches!(
-                &*status.read().await,
+                &status.snapshot(),
                 ActiveDownloadStatus::Aborted(AbortReason::Failed(failure))
                     if matches!(failure.as_ref(), DownloadFailure::Cancelled)
             ),
@@ -1419,7 +1352,7 @@ mod tests {
             let file = std::fs::File::open(&path).unwrap();
             let (active, barrier) = download_barrier(&details, guard, &quota, Some(reserved)).await;
             let status = Arc::clone(&barrier.data.as_ref().expect("live barrier").status);
-            let rename = barrier.begin_rename().await;
+            let rename = barrier.begin_rename();
             let resume = pause_blocking_pool(&runtime);
             let mut commit = Box::pin(rename.commit(
                 FinishedCacheFile::from_flushed(file),
@@ -1431,13 +1364,13 @@ mod tests {
             tokio::task::spawn_blocking(|| ()).await.unwrap();
 
             assert!(
-                rejected(&*status.read().await),
+                rejected(&status.snapshot()),
                 "published by the job, not by the commit that was not polled again"
             );
             assert!(!path.exists(), "the rejected file is gone");
             drop(commit);
             assert!(
-                rejected(&*status.read().await),
+                rejected(&status.snapshot()),
                 "a later cancellation leaves the verdict"
             );
             assert_eq!(active.len(), 0);
@@ -1484,19 +1417,18 @@ mod tests {
             .acquire(&details.client, length, 0, None, &key.debname)
             .await
             .expect("unlimited quota");
-        let (_settled, download) = init
-            .download(
-                partial_guard(),
-                length,
-                quota,
-                Arc::new(UpstreamMetadata::default()),
-            )
-            .await;
+        let (_settled, download) = init.download(
+            partial_guard(),
+            shared_cache_file(b""),
+            length,
+            quota,
+            Arc::new(UpstreamMetadata::default()),
+        );
         assert!(Arc::ptr_eq(
             &identity,
             &download.data.as_ref().unwrap().lease.key
         ));
-        let rename = download.begin_rename().await;
+        let rename = download.begin_rename();
         assert!(Arc::ptr_eq(
             &identity,
             &rename.data.as_ref().unwrap().lease.key
@@ -1527,7 +1459,11 @@ mod tests {
         );
         let result = barrier
             .run(async |barrier| {
-                let _settled = barrier.finished(CachePath::from("test.deb")).await;
+                let _settled = barrier.finished(
+                    shared_cache_file(b""),
+                    CachePath::from("test.deb"),
+                    Arc::default(),
+                );
                 Err::<(), _>(DownloadFailure::Cancelled)
             })
             .await;

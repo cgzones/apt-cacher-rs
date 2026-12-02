@@ -15,7 +15,7 @@ use crate::cache_layout::ConnectionDetails;
 use crate::cleanup::{FetchFailure, IndexAnswer};
 use crate::deb_mirror::Mirror;
 use crate::error::{ErrorReport, UpstreamFetchError};
-use crate::fs_open::{CacheAccessFailure, CacheFile, hint_sequential_read};
+use crate::fs_open::{CacheAccessFailure, CacheFile, PositionalReader, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
 use crate::integrity::note_cached_index_touch;
 use crate::limits::VOLATILE_CACHE_MAX_AGE;
@@ -64,8 +64,7 @@ async fn read_cached_index(
     // One extra byte lets cleanup's reducer reject a file that grew past
     // the cap after the stat without buffering the rest.
     let mut body = Vec::with_capacity(size);
-    match file
-        .into_tokio()
+    match PositionalReader::new(file, 0)
         .take(max_bytes.get().saturating_add(1))
         .read_to_end(&mut body)
         .await

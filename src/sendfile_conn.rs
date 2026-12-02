@@ -54,7 +54,7 @@ use crate::{
     AppState, Never,
     active_downloads::{
         ActiveDownloadStatus, AttachedReaderState, Declined, JoinFailure, Progress, Serveable,
-        await_progress, await_serveable,
+        StatusCell, await_progress, await_serveable,
     },
     build_info::APP_NAME,
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
@@ -1348,10 +1348,7 @@ struct ServeSource<'a> {
     /// `None` for a complete cache file; for an in-flight download, the
     /// receiver of its progress pings and its status, which
     /// [`async_sendfile_unfinished`] follows until the download ends.
-    progress: Option<(
-        tokio::sync::watch::Receiver<()>,
-        Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
-    )>,
+    progress: Option<(tokio::sync::watch::Receiver<()>, Arc<StatusCell>)>,
 }
 
 /// The serve tail shared by cached files and joined downloads.
@@ -2044,7 +2041,7 @@ pub(crate) async fn async_sendfile_unfinished(
     content_start: u64,
     content_length: u64,
     receiver: tokio::sync::watch::Receiver<()>,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
 ) -> TransferOutcome {
     let mut transferred = 0;
     match sendfile_unfinished_transfer(
@@ -2069,7 +2066,7 @@ async fn sendfile_unfinished_transfer(
     file_path: &CachePath,
     (content_start, content_length): (u64, u64),
     mut receiver: tokio::sync::watch::Receiver<()>,
-    status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    status: Arc<StatusCell>,
     progress: &mut u64,
 ) -> Result<(), DeliveryFailure> {
     let _counter = client_counter::ClientDownload::new();
@@ -2156,7 +2153,7 @@ async fn sendfile_unfinished_transfer(
                 // bytes as available.  Re-check the download status directly
                 // rather than relying on another fstat round-trip that could
                 // race with the writer task dropping the watch sender.
-                let state = status.read().await.attached_reader();
+                let state = status.read(ActiveDownloadStatus::attached_reader);
                 if let AttachedReaderState::Failed(failure) = state {
                     *progress = content_length - remaining + transferred;
                     return Err(DeliveryFailure::Download(failure));
@@ -2192,7 +2189,7 @@ async fn sendfile_unfinished_transfer(
 async fn serve_unfinished_sendfile(
     conn: ClientConn<'_>,
     conn_details: ConnectionDetails,
-    dl_status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
+    dl_status: Arc<StatusCell>,
     headers: RangeRequestHeaders<'_>,
 ) -> ZeroCopyResult {
     // Wait for the download to leave the Init state; a complete copy
@@ -2214,7 +2211,7 @@ async fn serve_unfinished_sendfile(
                     &file,
                     &path,
                     headers,
-                    meta.as_deref(),
+                    Some(&meta),
                 )
                 .await
                 .into();
@@ -2267,15 +2264,6 @@ async fn serve_unfinished_sendfile(
         };
     };
 
-    let file = match file.into_regular(&file_path) {
-        Ok(file) => file,
-        Err(CacheAccessFailure(_)) => {
-            return ZeroCopyResult::Invalid {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                msg: "Cache Access Failure",
-            };
-        }
-    };
     // Late-joiner: use the in-flight metadata captured from the active-
     // downloads status (no xattr reads — the temp file may still be
     // having its xattrs written concurrently).

@@ -12,6 +12,7 @@
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     path::Path,
+    sync::Arc,
 };
 
 use tracing::error;
@@ -88,8 +89,8 @@ impl NoFollowOptions {
 ///
 /// Deliberately implements none of `Read`/`Write`/`Seek` and offers no
 /// borrow of the inner file, so no body I/O can run on a runtime worker by
-/// accident. Use [`Self::into_tokio`] for async I/O, or [`Self::into_std`] to
-/// hand the file to blocking jobs.
+/// accident. A served file is read through [`PositionalReader`]; use
+/// [`Self::into_std`] to hand the file to blocking jobs.
 ///
 /// Holding one permits no inline syscall by itself. Each operation on the
 /// descriptor states its own requirement: xattr access and
@@ -118,6 +119,7 @@ impl CacheFile {
     /// Counts any other failed open and leaves reporting to the caller. A
     /// job cancelled by runtime shutdown is an error that counts nothing: no
     /// file operation failed.
+    #[cfg(any(test, all(feature = "splice", not(feature = "hyper"))))]
     pub(crate) async fn open_read(path: &Path) -> std::io::Result<Option<Self>> {
         let path = path.to_owned();
         match tokio::task::spawn_blocking(move || Self::open_read_inline(&path)).await? {
@@ -130,6 +132,7 @@ impl CacheFile {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn into_tokio(self) -> tokio::fs::File {
         tokio::fs::File::from_std(self.0)
@@ -168,6 +171,72 @@ impl AsRawFd for CacheFile {
 }
 
 impl xattr::FileExt for CacheFile {}
+
+/// The read side of a download's file, published in the download's status
+/// and shared by every joiner. It is the inode the writer writes, pinned: no
+/// joiner resolves a path, so none can open another file or lose this one to
+/// a removal.
+///
+/// One read-only open file description for all of them, so it is read at
+/// explicit offsets only (`sendfile(2)` with an offset,
+/// [`PositionalReader`]); its file position is never used.
+#[derive(Debug)]
+pub(crate) struct SharedCacheFile(CacheFile);
+
+impl SharedCacheFile {
+    /// `file` must be a description nothing reads through its position.
+    #[must_use]
+    pub(crate) fn new(file: CacheFile) -> Arc<Self> {
+        Arc::new(Self(file))
+    }
+
+    /// Open `path` for the readers of the download writing through `writer`,
+    /// in the blocking job that just created or validated it, and prove it
+    /// is the writer's inode, which the writer pins. A path changed
+    /// underneath the daemon fails the download instead of feeding joiners
+    /// another file. `O_NONBLOCK` keeps a FIFO planted there from stranding
+    /// the blocking thread.
+    ///
+    /// A second open, not a duplicate of the writer: a reader that used the
+    /// file position by mistake would otherwise move the writer's.
+    pub(crate) fn open_beside(
+        writer: &std::fs::File,
+        path: &Path,
+    ) -> Result<Arc<Self>, CacheError> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        const OPERATION: &str = "open download file for readers";
+        let reader = nofollow_nonblock_options()
+            .read(true)
+            .open(path)
+            .map_err(|err| CacheError::counted_io(OPERATION, path, err))?;
+        let written = writer
+            .metadata()
+            .map_err(|err| CacheError::counted_io(OPERATION, path, err))?;
+        let read = regular_metadata_blocking(&reader, path, OPERATION)?;
+        if (written.dev(), written.ino()) != (read.dev(), read.ino()) {
+            return Err(CacheError::invalid(
+                OPERATION,
+                format!("{} no longer names the file being written", path.log_path()),
+            ));
+        }
+        Ok(Self::new(CacheFile(reader)))
+    }
+}
+
+impl Drop for SharedCacheFile {
+    fn drop(&mut self) {
+        // The types cannot stop a reader from duplicating the descriptor
+        // into a cursor-based one; this catches it in every debug run.
+        if cfg!(debug_assertions) && !std::thread::panicking() {
+            let position = nix::unistd::lseek(&self.0, 0, nix::unistd::Whence::SeekCur);
+            debug_assert!(
+                matches!(position, Ok(0) | Err(_)),
+                "a shared cache file was read through its file position: {position:?}"
+            );
+        }
+    }
+}
 
 pub(crate) fn nofollow_options() -> NoFollowOptions {
     NoFollowOptions::new(0)
@@ -258,26 +327,59 @@ pub(crate) fn regular_metadata_blocking(
 /// proved it: what a serve path reads its size and dates from. The metadata
 /// is the open inode's at that moment; a file still being written is stat'ed
 /// again for its size ([`regular_file_metadata_typed`]).
+///
+/// The descriptor may be a download's [`SharedCacheFile`], so no serve path
+/// reads through the file position.
 #[derive(Debug)]
 pub(crate) struct RegularCacheFile {
-    file: CacheFile,
+    file: Handle,
     metadata: std::fs::Metadata,
 }
 
+#[derive(Debug)]
+enum Handle {
+    Own(CacheFile),
+    Shared(Arc<SharedCacheFile>),
+}
+
 impl RegularCacheFile {
+    /// A joiner's view of a download's file, with its own stat.
+    pub(crate) fn shared(
+        file: Arc<SharedCacheFile>,
+        path: &Path,
+    ) -> Result<Self, CacheAccessFailure> {
+        let metadata = regular_file_metadata_typed(&file.0, path, "inspect cache file")
+            .map_err(access_failure)?;
+        Ok(Self {
+            file: Handle::Shared(file),
+            metadata,
+        })
+    }
+
+    /// Make the file shareable and hand out the shared handle beside it:
+    /// for the originator that publishes a cached file it revalidated.
+    #[must_use]
+    pub(crate) fn into_shared(self) -> (Self, Arc<SharedCacheFile>) {
+        let Self { file, metadata } = self;
+        let shared = match file {
+            Handle::Own(file) => SharedCacheFile::new(file),
+            Handle::Shared(shared) => shared,
+        };
+        let file = Handle::Shared(Arc::clone(&shared));
+        (Self { file, metadata }, shared)
+    }
+
     #[must_use]
     pub(crate) fn file(&self) -> &CacheFile {
-        &self.file
+        match &self.file {
+            Handle::Own(file) => file,
+            Handle::Shared(file) => &file.0,
+        }
     }
 
     #[must_use]
     pub(crate) fn metadata(&self) -> &std::fs::Metadata {
         &self.metadata
-    }
-
-    #[must_use]
-    pub(crate) fn into_tokio(self) -> tokio::fs::File {
-        self.file.into_tokio()
     }
 }
 
@@ -291,7 +393,7 @@ impl CacheFile {
     ) -> Result<RegularCacheFile, CacheError> {
         let metadata = regular_file_metadata_typed(&self, path, operation)?;
         Ok(RegularCacheFile {
-            file: self,
+            file: Handle::Own(self),
             metadata,
         })
     }
@@ -300,12 +402,106 @@ impl CacheFile {
     /// already-logged cache failure.
     pub(crate) fn into_regular(self, path: &Path) -> Result<RegularCacheFile, CacheAccessFailure> {
         self.into_regular_typed(path, "inspect cache file")
-            .map_err(|err| {
-                CacheAccessFailure(Logged::error(format_args!(
-                    "Cache access failed; refusing to serve the file:  {}",
-                    ErrorReport(&err)
-                )))
-            })
+            .map_err(access_failure)
+    }
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "a `map_err` adapter: the error ends here"
+)]
+fn access_failure(err: CacheError) -> CacheAccessFailure {
+    CacheAccessFailure(Logged::error(format_args!(
+        "Cache access failed; refusing to serve the file:  {}",
+        ErrorReport(&err)
+    )))
+}
+
+/// Reads a cache file front to back without its file position, which a
+/// [`SharedCacheFile`] shares with every other reader: each read is a
+/// `pread(2)` on the blocking pool at this reader's own offset.
+#[cfg(any(feature = "hyper", feature = "splice"))]
+#[derive(Debug)]
+pub(crate) struct PositionalReader {
+    file: Arc<RegularCacheFile>,
+    offset: u64,
+    /// One buffer for the reader's whole life, lent to each read job and
+    /// handed back: allocating and zeroing one per read cost a 1 GiB
+    /// transfer about 7 % of its wall time. `buf[taken..filled]` is read but
+    /// not yet handed out (the next poll may bring a smaller buffer).
+    buf: Vec<u8>,
+    filled: usize,
+    taken: usize,
+    read: Option<ReadJob>,
+}
+
+/// The lent buffer back, with how much of it the read filled.
+#[cfg(any(feature = "hyper", feature = "splice"))]
+type ReadJob = tokio::task::JoinHandle<std::io::Result<(Vec<u8>, usize)>>;
+
+#[cfg(any(feature = "hyper", feature = "splice"))]
+impl PositionalReader {
+    /// Like `tokio::fs::File`, which this replaces.
+    const MAX_READ: usize = 2 * 1024 * 1024;
+
+    #[must_use]
+    pub(crate) fn new(file: RegularCacheFile, offset: u64) -> Self {
+        Self {
+            file: Arc::new(file),
+            offset,
+            buf: Vec::new(),
+            filled: 0,
+            taken: 0,
+            read: None,
+        }
+    }
+}
+
+#[cfg(any(feature = "hyper", feature = "splice"))]
+impl tokio::io::AsyncRead for PositionalReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::{future::Future as _, os::unix::fs::FileExt as _, task::Poll};
+
+        let this = &mut *self;
+        let out = buf;
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if this.taken == this.filled {
+            let read = this.read.get_or_insert_with(|| {
+                let file = Arc::clone(&this.file);
+                let offset = this.offset;
+                let want = out.remaining().min(Self::MAX_READ);
+                let mut buf = std::mem::take(&mut this.buf);
+                tokio::task::spawn_blocking(move || {
+                    if buf.len() < want {
+                        buf.resize(want, 0);
+                    }
+                    let read = loop {
+                        match file.file().0.read_at(&mut buf[..want], offset) {
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                            other => break other,
+                        }
+                    }?;
+                    Ok((buf, read))
+                })
+            });
+            let done = std::task::ready!(std::pin::Pin::new(read).poll(cx));
+            this.read = None;
+            // A job the runtime cancelled at shutdown, like `tokio::fs`.
+            let (buf, read) = done.map_err(std::io::Error::other)??;
+            this.offset += read as u64;
+            (this.buf, this.filled, this.taken) = (buf, read, 0);
+        }
+        // Nothing read is the end of the file: nothing is filled.
+        let end = this.filled.min(this.taken + out.remaining());
+        out.put_slice(&this.buf[this.taken..end]);
+        this.taken = end;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -380,6 +576,84 @@ pub(crate) fn release_page_cache(file: impl AsFd, display_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two readers of one shared description, read in turns through small
+    /// buffers from different offsets: each sees its own bytes in order, and
+    /// the description's file position never moves (the handle's drop
+    /// asserts that).
+    #[cfg(any(feature = "hyper", feature = "splice"))]
+    #[tokio::test]
+    async fn positional_readers_share_a_description_without_its_position() {
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("download");
+        std::fs::write(&path, b"0123456789").expect("fill");
+        let writer = std::fs::File::open(&path).expect("open");
+        let shared = SharedCacheFile::open_beside(&writer, &path).expect("same inode");
+        let reader = |offset| {
+            let file = RegularCacheFile::shared(Arc::clone(&shared), &path)
+                .map_err(|CacheAccessFailure(_)| ())
+                .expect("regular file");
+            PositionalReader::new(file, offset)
+        };
+        let (mut head, mut tail) = (reader(0), reader(6));
+        let (mut from_head, mut from_tail) = (Vec::new(), Vec::new());
+        let mut buf = [0; 3];
+        loop {
+            let read = head.read(&mut buf).await.expect("read head");
+            from_head.extend_from_slice(&buf[..read]);
+            let also = tail.read(&mut buf).await.expect("read tail");
+            from_tail.extend_from_slice(&buf[..also]);
+            if read == 0 && also == 0 {
+                break;
+            }
+        }
+        assert_eq!(from_head, b"0123456789");
+        assert_eq!(from_tail, b"6789");
+        assert_eq!(
+            nix::unistd::lseek(&shared.0, 0, nix::unistd::Whence::SeekCur),
+            Ok(0)
+        );
+    }
+
+    /// The read handle is the writer's inode or nothing: a path that names
+    /// another file by then, or a FIFO, is refused without blocking, and a
+    /// handle once opened no longer depends on the path.
+    #[test]
+    fn the_read_handle_is_the_writers_inode_or_nothing() {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("download.partial");
+        std::fs::write(&path, b"the download").expect("fill");
+        let writer = std::fs::File::open(&path).expect("open");
+        let reader = SharedCacheFile::open_beside(&writer, &path).expect("same inode");
+
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::write(&path, b"another file").expect("replace");
+        let refused = SharedCacheFile::open_beside(&writer, &path).expect_err("another inode");
+        assert!(refused.to_string().contains("no longer names"), "{refused}");
+        std::fs::remove_file(&path).expect("unlink");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        let before_non_regular = metrics::CACHE_NON_REGULAR.get();
+        let before_io = metrics::CACHE_IO_FAILURE.get();
+        let refused = SharedCacheFile::open_beside(&writer, &path).expect_err("FIFO");
+        assert!(
+            refused.to_string().contains("is not a regular file"),
+            "{refused}"
+        );
+        assert_eq!(metrics::CACHE_NON_REGULAR.get(), before_non_regular + 1);
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_io);
+
+        assert_eq!(
+            reader.0.0.metadata().expect("stat").ino(),
+            writer.metadata().expect("stat").ino()
+        );
+        let mut bytes = [0; 12];
+        reader.0.0.read_exact_at(&mut bytes, 0).expect("read");
+        assert_eq!(&bytes, b"the download");
+    }
 
     /// Returns the path of a symlink to a regular file, both under `dir`.
     fn planted_symlink(dir: &Path) -> std::path::PathBuf {

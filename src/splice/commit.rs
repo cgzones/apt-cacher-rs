@@ -120,7 +120,7 @@ impl CacheTarget {
             .await
             .map_err(FailedDownload::into_reported)?;
         let tempfile = FinishedCacheFile::from_writer(drained, sync_cache_file);
-        let rbarrier = dbarrier.begin_rename().await;
+        let rbarrier = dbarrier.begin_rename();
         Ok(CommitTail {
             tempfile,
             dest_path,

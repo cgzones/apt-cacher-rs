@@ -25,7 +25,10 @@ use crate::{
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
     deb_mirror,
     error::ErrorReport,
-    fs_open::{CacheFile, count_cache_failure, nofollow_options, regular_metadata_blocking},
+    fs_open::{
+        CacheFile, SharedCacheFile, count_cache_failure, nofollow_options,
+        regular_metadata_blocking,
+    },
     global_cache_quota,
     guards::InitBarrier,
     http_etag::{ETag, StrongETag},
@@ -173,7 +176,7 @@ impl PartialDownload {
         self,
         filename: &Path,
         initial: Option<TargetMetadata>,
-    ) -> Result<(CacheFile, TempPath), CacheError> {
+    ) -> Result<DownloadTarget, CacheError> {
         use std::io::Seek as _;
 
         match self {
@@ -196,7 +199,7 @@ impl PartialDownload {
                 if let Some(initial) = initial {
                     initial.write(&file, &guard, TargetFile::Resumed);
                 }
-                Ok((file.into(), guard))
+                DownloadTarget::new(file, guard)
             })
             .await
             .unwrap_or_else(|err| Err(job_failed("prepare partial resume", err))),
@@ -613,13 +616,35 @@ fn job_failed(operation: &'static str, err: tokio::task::JoinError) -> CacheErro
 /// The mode of every file a download writes into.
 const PARTIAL_FILE_MODE: u32 = 0o640;
 
+/// The file a download writes into, the read handle its joiners share and
+/// the guard of its path.
+#[derive(Debug)]
+pub(crate) struct DownloadTarget {
+    pub(crate) writer: CacheFile,
+    pub(crate) reader: std::sync::Arc<SharedCacheFile>,
+    pub(crate) guard: TempPath,
+}
+
+impl DownloadTarget {
+    /// Blocking: opens the read handle beside the writer, in the job that
+    /// created or validated it.
+    fn new(writer: std::fs::File, guard: TempPath) -> Result<Self, CacheError> {
+        let reader = SharedCacheFile::open_beside(&writer, &guard)?;
+        Ok(Self {
+            writer: writer.into(),
+            reader,
+            guard,
+        })
+    }
+}
+
 /// Create a readable/writable temporary file with a unique extension.
 /// Splice demotion duplicates this descriptor to read the growing file without
 /// reopening its pathname.
 pub(crate) async fn create_scratch_file(
     mut path: CachePath,
     initial: Option<TargetMetadata>,
-) -> Result<(CacheFile, TempPath), CacheError> {
+) -> Result<DownloadTarget, CacheError> {
     tokio::task::spawn_blocking(move || {
         let mut rng = fastrand::Rng::new();
 
@@ -649,7 +674,7 @@ pub(crate) async fn create_scratch_file(
                     if let Some(initial) = initial {
                         initial.write(&file, &guard, TargetFile::New);
                     }
-                    return Ok((file.into(), guard));
+                    return DownloadTarget::new(file, guard);
                 }
                 Err(err)
                     if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
@@ -739,7 +764,7 @@ fn inspect_partial_file(path: &CachePath) -> Result<PartialInspection, CacheErro
 async fn create_partial_file(
     guard: TempPath,
     initial: Option<TargetMetadata>,
-) -> Result<(CacheFile, TempPath), CacheError> {
+) -> Result<DownloadTarget, CacheError> {
     fn open(path: &Path) -> std::io::Result<std::fs::File> {
         nofollow_options()
             .create_new(true)
@@ -798,7 +823,7 @@ async fn create_partial_file(
         if let Some(initial) = initial {
             initial.write(&file, &guard, TargetFile::New);
         }
-        Ok((file.into(), guard))
+        DownloadTarget::new(file, guard)
     })
     .await
     .unwrap_or_else(|err| Err(job_failed("create partial cache file", err)))
@@ -1036,7 +1061,11 @@ mod tests {
             .build()
             .expect("test runtime");
         let (removed, kept) = runtime.block_on(async {
-            let (file, guard) = create_scratch_file(base.as_path().into(), None)
+            let DownloadTarget {
+                writer: file,
+                guard,
+                ..
+            } = create_scratch_file(base.as_path().into(), None)
                 .await
                 .expect("tempfile");
             let removed = guard.to_path_buf();
@@ -1045,7 +1074,11 @@ mod tests {
             drop(file);
             drop(guard);
 
-            let (file, guard) = create_scratch_file(dir.path().join("keep").into(), None)
+            let DownloadTarget {
+                writer: file,
+                guard,
+                ..
+            } = create_scratch_file(dir.path().join("keep").into(), None)
                 .await
                 .expect("tempfile");
             let kept = guard.to_path_buf();
@@ -1072,7 +1105,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
         let fresh = prepare(&path).await.expect("inspect missing partial");
-        let (file, guard) = fresh
+        let DownloadTarget {
+            writer: file,
+            guard,
+            ..
+        } = fresh
             .into_target(Path::new("x.deb"), None)
             .await
             .expect("create partial");
@@ -1217,14 +1254,18 @@ mod tests {
             let mut details = connection_details(&"00".repeat(32));
             details.resource_kind = ResourceKind::ByHash(HashAlgo::Sha256, ByHashContent::Other);
             let reserved = partial.reserved_partial();
-            let (file, guard) = partial
+            let DownloadTarget {
+                writer: file,
+                guard,
+                ..
+            } = partial
                 .into_target(Path::new(&details.debname), None)
                 .await
                 .unwrap();
             let (active, barrier) = download_barrier(&details, guard, &quota, reserved).await;
             let mut file = file.into_std();
             file.write_all(&vec![42; 1024 * 1024]).unwrap();
-            let rename = barrier.begin_rename().await;
+            let rename = barrier.begin_rename();
             let destination = dir.path().join(&details.debname);
             let resume = pause_blocking_pool(&runtime);
             let mut commit = Box::pin(rename.commit(
@@ -1263,10 +1304,13 @@ mod tests {
         let planted = plant_raw::<ETag>(&leftover, b"\"old\"");
         let old_ino = leftover.metadata().expect("stat leftover").ino();
 
-        let (file, guard) =
-            create_partial_file(TempPath::keeping(claim(&path), quota_for(&path)), None)
-                .await
-                .expect("create over a leftover");
+        let DownloadTarget {
+            writer: file,
+            guard,
+            ..
+        } = create_partial_file(TempPath::keeping(claim(&path), quota_for(&path)), None)
+            .await
+            .expect("create over a leftover");
         let file = file.into_regular(&path).expect("stat new partial");
         assert_eq!(guard.as_ref(), path.as_path());
         assert_ne!(
@@ -1481,7 +1525,11 @@ mod tests {
 
         let resume = prepare(&path).await.expect("the partial reopens");
         assert_resume_request(&resume, Some(4096));
-        let (file, guard) = resume
+        let DownloadTarget {
+            writer: file,
+            guard,
+            ..
+        } = resume
             .into_target(Path::new("x.deb"), None)
             .await
             .expect("acquire resume target");
@@ -1513,7 +1561,11 @@ mod tests {
         let guard = expect_fresh(resume, "no ETag means no resume");
 
         std::fs::write(&path, b"leftover!").expect("plant leftover");
-        let (file, guard) = create_partial_file(guard, None)
+        let DownloadTarget {
+            writer: file,
+            guard,
+            ..
+        } = create_partial_file(guard, None)
             .await
             .expect("create over a leftover");
         assert_eq!(

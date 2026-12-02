@@ -2248,7 +2248,7 @@ mod tests {
     use crate::{
         active_downloads::{AbortReason, ActiveDownloadStatus},
         guards::Consequence,
-        partial_file::create_scratch_file,
+        partial_file::{DownloadTarget, create_scratch_file},
     };
 
     #[tokio::test]
@@ -2311,7 +2311,11 @@ mod tests {
     async fn demotion_reads_bytes_appended_after_the_volatile_file_is_unlinked() {
         install_runtime_details();
         let dir = tempfile::tempdir().unwrap();
-        let (file, path) = create_scratch_file(dir.path().join("volatile").into(), None)
+        let DownloadTarget {
+            writer: file,
+            guard: path,
+            ..
+        } = create_scratch_file(dir.path().join("volatile").into(), None)
             .await
             .unwrap();
         let mut barrier = cache_barrier(&path).await;
@@ -2339,7 +2343,7 @@ mod tests {
             .unwrap();
         barrier.ping();
         drop(writer);
-        let _rename = barrier.begin_rename().await;
+        let _rename = barrier.begin_rename();
         assert_demotion_suffix(delivery, peer).await;
     }
 
@@ -2620,8 +2624,8 @@ mod tests {
             "terminal publication closes progress"
         );
         let observed = {
-            let state = status.read().await;
-            let observed = match &*state {
+            let state = status.snapshot();
+            let observed = match &state {
                 ActiveDownloadStatus::Aborted(AbortReason::Failed(failure)) => {
                     Some(Arc::clone(failure))
                 }
@@ -2637,7 +2641,6 @@ mod tests {
                 observed.is_some(),
                 "a worker error must publish its retained cause: {state:?}"
             );
-            drop(state);
             observed.expect("asserted above")
         };
         assert!(
@@ -2820,7 +2823,7 @@ mod tests {
         };
         drop(client);
 
-        let _rename = barrier.begin_rename().await;
+        let _rename = barrier.begin_rename();
         assert_demotion_suffix(handle, peer).await;
     }
 

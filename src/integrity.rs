@@ -5169,7 +5169,7 @@ mod tests {
                 let (guard, _unaccounted) = kept_partial(&path, &quota, 0);
                 let (_active, barrier) =
                     download_barrier(&connection_details("test.deb"), guard, &quota, None).await;
-                barrier.begin_rename().await
+                barrier.begin_rename()
             });
         let finished = FinishedCacheFile {
             file,

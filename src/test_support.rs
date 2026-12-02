@@ -10,6 +10,7 @@ use crate::{
     client_info::ClientInfo,
     config::ClientHost,
     deb_mirror::{Mirror, MirrorKind},
+    fs_open::SharedCacheFile,
     guards::DownloadBarrier,
     partial_claim::PartialClaim,
     partial_file::TempPath,
@@ -195,6 +196,16 @@ pub(crate) fn kept_partial(
     )
 }
 
+/// A download's read handle over an anonymous file holding `content`.
+pub(crate) fn shared_cache_file(content: &[u8]) -> std::sync::Arc<SharedCacheFile> {
+    use std::os::unix::fs::FileExt as _;
+
+    let file = tempfile::tempfile().expect("anonymous temp file");
+    // Positional: the handle's file position must stay untouched.
+    file.write_all_at(content, 0).expect("fill temp file");
+    SharedCacheFile::new(file.into())
+}
+
 /// Register a cache writer with a 1 MiB reservation for cancellation tests.
 pub(crate) async fn download_barrier(
     details: &ConnectionDetails,
@@ -215,11 +226,11 @@ pub(crate) async fn download_barrier(
     let (_, barrier) = InitBarrier::new(origination, active.clone(), details, "/debian/download")
         .download(
             guard,
+            shared_cache_file(b""),
             length,
             reservation,
             std::sync::Arc::new(UpstreamMetadata::default()),
-        )
-        .await;
+        );
     (active, barrier)
 }
 
