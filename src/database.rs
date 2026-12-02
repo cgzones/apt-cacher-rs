@@ -14,6 +14,7 @@ use sqlx::{
 use tracing::{debug, info, trace, warn};
 
 use crate::{
+    cache_layout::{MAX_DEBNAME_LEN, origin_index_name_len},
     cache_paths::MirrorSite,
     client_info::CLEANUP_CLIENT_ADDR,
     config::{Alias, ClientHost, DatabasePath, DomainName},
@@ -1322,6 +1323,9 @@ impl Database {
 
         // Origin fields become cache paths and cleanup's index URLs; only a
         // corrupted or hand-edited database holds a traversal segment in one.
+        // An earlier version also stored scopes whose `Packages` index the
+        // cache cannot store: cleanup cannot fetch it, which bails the
+        // mirror's whole sweep.
         let origins = query_as!(
             OriginRow,
             r#"SELECT id AS "id!: i64", distribution, component, architecture FROM origins;"#
@@ -1329,23 +1333,38 @@ impl Database {
         .fetch_all(&mut *tx)
         .await?;
         for origin in origins {
-            if [
+            let path_safe = [
                 &origin.distribution,
                 &origin.component,
                 &origin.architecture,
             ]
             .into_iter()
-            .all(|field| is_plain_relative_path(field))
-            {
+            .all(|field| is_plain_relative_path(field));
+            let name_len = origin_index_name_len(
+                &origin.distribution,
+                &origin.component,
+                &origin.architecture,
+            );
+            if path_safe && name_len <= MAX_DEBNAME_LEN {
                 continue;
             }
-            warn!(
-                "Removing origin id={} with a path-unsafe field (distribution `{}`, component `{}`, architecture `{}`)",
-                origin.id,
+            let fields = format!(
+                "distribution `{}`, component `{}`, architecture `{}`",
                 origin.distribution.escape_debug(),
                 origin.component.escape_debug(),
                 origin.architecture.escape_debug()
             );
+            if path_safe {
+                warn!(
+                    "Removing origin id={} whose {name_len}-byte `Packages.xz` cache name exceeds {MAX_DEBNAME_LEN} bytes ({fields})",
+                    origin.id
+                );
+            } else {
+                warn!(
+                    "Removing origin id={} with a path-unsafe field ({fields})",
+                    origin.id
+                );
+            }
             query!(r"DELETE FROM origins WHERE id = ?;", origin.id)
                 .execute(&mut *tx)
                 .await?;
@@ -2132,6 +2151,39 @@ mod retention_tests {
             left.iter().map(|o| &o.architecture).collect::<Vec<_>>(),
             ["binary-amd64"],
             "only a real binary architecture survives"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversize_origins_are_purged() {
+        let (_dir, db) = Database::temp().await;
+        let mirror_id = insert_mirror(&db, "debian").await;
+        let row = |distribution: String| OriginRow {
+            mirror_id,
+            fields: OriginFields {
+                distribution,
+                component: "c".to_owned(),
+                architecture: "binary-amd64".to_owned(),
+            },
+            create: true,
+        };
+        // Bytes outside the distribution in its `…_Packages.xz` name.
+        let fixed_len = "_c_binary-amd64_Packages.xz".len();
+        let at_cap = "a".repeat(MAX_DEBNAME_LEN - fixed_len);
+        let over_cap = "a".repeat(MAX_DEBNAME_LEN - fixed_len + 1);
+        // Fits in chars, not in bytes.
+        let multibyte = "\u{e9}".repeat(MAX_DEBNAME_LEN - fixed_len);
+        db.batch_upsert_origins(&[row(at_cap.clone()), row(over_cap), row(multibyte)])
+            .await
+            .expect("seed origins");
+
+        db.cleanup_invalid_rows().await.expect("repair pass");
+
+        let left = db.get_origins().await.expect("origins");
+        assert_eq!(
+            left.iter().map(|o| &o.distribution).collect::<Vec<_>>(),
+            [&at_cap],
+            "only the origin whose index names fit survives"
         );
     }
 

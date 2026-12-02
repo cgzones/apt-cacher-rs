@@ -673,6 +673,12 @@ fn decide_request(
                     return DispatchOutcome::Reject(RejectReason::UnsafePath);
                 }
 
+                if class.origin_too_long {
+                    warn_once_or_info!(
+                        "Not recording an origin for {uri_path} on host `{requested_host}` from client {client}: its `Packages.xz` cache name would exceed {MAX_DEBNAME_LEN} bytes, so cleanup could not fetch that index and it protects none of its packages"
+                    );
+                }
+
                 let cache_id = aliased_host.unwrap_or_else(|| requested_host.as_cache_host());
                 let layout = class.resource_kind.layout();
                 if query.is_some() {

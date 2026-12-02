@@ -8,7 +8,7 @@ use hashbrown::HashMap;
 use tracing::debug;
 
 use crate::{
-    cache_layout::classify_request,
+    cache_layout::{MAX_DEBNAME_LEN, classify_request, origin_index_name_len},
     cache_paths::{MirrorSite, SUBDIR_DISTS, SUBDIR_FLAT_BYHASH, SUBDIR_TMP},
     client_info::ClientInfo,
     config::{CacheHost, ClientHost},
@@ -228,21 +228,34 @@ pub(crate) struct OriginFields {
     pub(crate) architecture: String,
 }
 
+/// [`OriginFields::of_scope`]'s refusal of a scope whose `Packages` index the
+/// cache cannot store.
+#[derive(Debug)]
+pub(crate) struct OriginTooLong;
+
 impl OriginFields {
     /// The origin a decoded `dists/<dist>/<comp>/<arch>/` scope names. Only
     /// `binary-<arch>` is a real architecture ([`is_binary_arch`]); the
     /// metadata trees sharing its depth (`dep11`, `i18n`, `source`, Ubuntu's
-    /// `cnf`) map to no origin.
+    /// `cnf`) map to no origin. A binary scope whose `Packages` index the
+    /// cache cannot store is `Err`: cleanup could never fetch that index, and
+    /// the failure would keep the mirror's whole sweep from running.
     pub(crate) fn of_scope(
         distribution: Cow<'_, str>,
         component: Cow<'_, str>,
         architecture: Cow<'_, str>,
-    ) -> Option<Self> {
-        is_binary_arch(&architecture).then(|| Self {
+    ) -> Result<Option<Self>, OriginTooLong> {
+        if !is_binary_arch(&architecture) {
+            return Ok(None);
+        }
+        if origin_index_name_len(&distribution, &component, &architecture) > MAX_DEBNAME_LEN {
+            return Err(OriginTooLong);
+        }
+        Ok(Some(Self {
             distribution: distribution.into_owned(),
             component: component.into_owned(),
             architecture: architecture.into_owned(),
-        })
+        }))
     }
 }
 
@@ -2592,14 +2605,35 @@ mod tests {
         assert_eq!(decoded.mirror.path(), "debian");
         assert_eq!(decoded.fields.distribution, "sid");
 
-        // Individually valid fields can join to a name the cache cannot
-        // store. Origin registration shares the same exact byte boundary.
+        // Individually valid fields can join to a scope whose compressed
+        // index name the cache cannot store; no origin is minted for it,
+        // whichever request names the scope.
         let distribution = "a".repeat(128);
-        let fixed_len = distribution.len() + "__binary-amd64_Packages".len();
-        let max_len = crate::cache_layout::MAX_DEBNAME_LEN;
+        let fixed_len = distribution.len() + "__binary-amd64_Packages.xz".len();
+        let max_len = MAX_DEBNAME_LEN;
+        let digest = "0".repeat(64);
+        for xz_len in [max_len, max_len + 1] {
+            let scope = format!(
+                "/debian/dists/{distribution}/{}/binary-amd64",
+                "b".repeat(xz_len - fixed_len)
+            );
+            for path in [
+                format!("{scope}/Packages.xz"),
+                // Its raw name is 3 bytes shorter and fits.
+                format!("{scope}/Packages"),
+                format!("{scope}/by-hash/SHA256/{digest}"),
+            ] {
+                assert_eq!(from(&path).is_some(), xz_len == max_len, "{path}");
+            }
+        }
+
+        // A pdiff patch's own name is longer than its scope's `.xz` one, so
+        // its storage check, not the origin's, decides.
+        let pdiff = "T-2024-09-24-2005.48-F-2024-09-23-2021.00.gz";
+        let fixed_len = distribution.len() + "__binary-amd64_Packages.diff_".len() + pdiff.len();
         for name_len in [max_len, max_len + 1] {
             let path = format!(
-                "/debian/dists/{distribution}/{}/binary-amd64/Packages",
+                "/debian/dists/{distribution}/{}/binary-amd64/Packages.diff/{pdiff}",
                 "b".repeat(name_len - fixed_len)
             );
             assert_eq!(from(&path).is_some(), name_len == max_len, "{path}");

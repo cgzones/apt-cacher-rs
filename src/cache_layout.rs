@@ -716,6 +716,21 @@ pub(crate) fn dists_debname(
     format!("{distribution}_{component}_{architecture}_{filename}")
 }
 
+/// The length of the scope's longest `Packages` cache name, the `.xz` one
+/// [`dists_debname`] builds.  Cleanup fetches an origin's index through the
+/// cache, so an origin whose name exceeds [`MAX_DEBNAME_LEN`] is never
+/// recorded.
+#[must_use]
+pub(crate) const fn origin_index_name_len(
+    distribution: &str,
+    component: &str,
+    architecture: &str,
+) -> usize {
+    const LONGEST_FILENAME: &str = "Packages.xz";
+    const SEPARATORS: usize = 3;
+    distribution.len() + component.len() + architecture.len() + SEPARATORS + LONGEST_FILENAME.len()
+}
+
 const PDIFF_SEPARATOR: &str = ".diff_";
 
 /// Whether the cache name `debname` is that of a cached pdiff patch
@@ -745,6 +760,9 @@ pub(crate) struct RequestClass {
     pub(crate) debname: String,
     pub(crate) resource_kind: ResourceKind,
     pub(crate) origin_fields: Option<OriginFields>,
+    /// The scope names an origin whose index the cache cannot store, so
+    /// `origin_fields` is `None`; the dispatcher logs it.
+    pub(crate) origin_too_long: bool,
 }
 
 /// A classified resource whose on-disk name or layout cannot be stored.
@@ -854,6 +872,7 @@ pub(crate) fn classify_request<'a>(
                 debname: filename.into_owned(),
                 resource_kind: ResourceKind::Pool,
                 origin_fields: None,
+                origin_too_long: false,
             })
         }
         ResourceFile::Release {
@@ -874,6 +893,7 @@ pub(crate) fn classify_request<'a>(
                 debname: format!("{distribution}_{filename}"),
                 resource_kind: ResourceKind::Release,
                 origin_fields: None,
+                origin_too_long: false,
             })
         }
         ResourceFile::ByHash {
@@ -896,7 +916,7 @@ pub(crate) fn classify_request<'a>(
             // validated here because it reaches the upstream, the database
             // and cleanup's index-fetch URLs.  A run of any other depth
             // reaches only the upstream, and is validated just the same.
-            let (origin_fields, content) = if let Some(DistsScope {
+            let (origin, content) = if let Some(DistsScope {
                 distribution,
                 component,
                 architecture,
@@ -913,14 +933,15 @@ pub(crate) fn classify_request<'a>(
                 )
             } else {
                 let innermost = validate_directories(dirs)?;
-                (None, ByHashContent::of_directory(innermost.as_deref()))
+                (Ok(None), ByHashContent::of_directory(innermost.as_deref()))
             };
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
                 debname: filename.into_owned(),
                 resource_kind: ResourceKind::ByHash(*algorithm, content),
-                origin_fields,
+                origin_too_long: origin.is_err(),
+                origin_fields: origin.unwrap_or_default(),
             })
         }
         ResourceFile::Icon {
@@ -986,6 +1007,7 @@ pub(crate) fn classify_request<'a>(
                 debname: dists_debname(&distribution, &component, &architecture, &filename),
                 resource_kind: ResourceKind::ComponentRelease,
                 origin_fields: None,
+                origin_too_long: false,
             })
         }
         ResourceFile::Packages {
@@ -1011,13 +1033,14 @@ pub(crate) fn classify_request<'a>(
 
             let debname = dists_debname(&distribution, &component, &architecture, &filename);
 
-            let origin_fields = OriginFields::of_scope(distribution, component, architecture);
+            let origin = OriginFields::of_scope(distribution, component, architecture);
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
                 debname,
                 resource_kind: ResourceKind::Packages,
-                origin_fields,
+                origin_too_long: origin.is_err(),
+                origin_fields: origin.unwrap_or_default(),
             })
         }
         ResourceFile::Pdiff {
@@ -1044,7 +1067,7 @@ pub(crate) fn classify_request<'a>(
             // It also carries the index's origin: a client updating by
             // pdiff never fetches the full `Packages`, so without it the
             // origin would expire and cleanup sweep the debs still in use.
-            let (debname, origin_fields) = match architecture {
+            let (debname, origin) = match architecture {
                 Some(architecture) => {
                     let architecture = decode_validate(architecture, ValidateKind::Architecture)?;
                     if !is_packages_directory(&architecture) {
@@ -1063,7 +1086,7 @@ pub(crate) fn classify_request<'a>(
                 }
                 None => (
                     format!("{distribution}_{component}_{index}{PDIFF_SEPARATOR}{patch}"),
-                    None,
+                    Ok(None),
                 ),
             };
 
@@ -1071,7 +1094,8 @@ pub(crate) fn classify_request<'a>(
                 mirror_path: Arc::from(mirror_path),
                 debname,
                 resource_kind: ResourceKind::Pdiff,
-                origin_fields,
+                origin_too_long: origin.is_err(),
+                origin_fields: origin.unwrap_or_default(),
             })
         }
         ResourceFile::Flat {
@@ -1109,6 +1133,7 @@ pub(crate) fn classify_request<'a>(
                 debname: filename.into_owned(),
                 resource_kind,
                 origin_fields: None,
+                origin_too_long: false,
             })
         }
     }
@@ -1151,6 +1176,7 @@ fn classify_component_scoped<'a>(
         debname,
         resource_kind,
         origin_fields: None,
+        origin_too_long: false,
     })
 }
 
@@ -1204,6 +1230,76 @@ fn decode_validate(raw: &str, kind: ValidateKind) -> Result<Cow<'_, str>, Classi
 mod tests {
     use super::*;
     use crate::{deb_mirror::parse_request_path, test_support::local_client};
+
+    #[test]
+    fn origin_index_name_len_matches_the_xz_debname() {
+        use crate::limits::PackagesCompression;
+
+        /// Fails to compile for a new format, so it cannot escape the loop
+        /// below.
+        const fn listed(compression: PackagesCompression) {
+            match compression {
+                PackagesCompression::Raw | PackagesCompression::Gz | PackagesCompression::Xz => {}
+            }
+        }
+
+        let (distribution, component, architecture) = ("sid", "main", "binary-amd64");
+        let xz_name = dists_debname(distribution, component, architecture, "Packages.xz");
+        assert_eq!(
+            origin_index_name_len(distribution, component, architecture),
+            xz_name.len()
+        );
+        for compression in [
+            PackagesCompression::Raw,
+            PackagesCompression::Gz,
+            PackagesCompression::Xz,
+        ] {
+            listed(compression);
+            let name = dists_debname(
+                distribution,
+                component,
+                architecture,
+                format_args!("Packages{}", compression.extension()),
+            );
+            assert!(
+                name.len() <= xz_name.len(),
+                "{name} is longer than {xz_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_too_long_flags_only_a_refused_binary_scope() {
+        let distribution = "a".repeat(128);
+        let fixed_len = distribution.len() + "__binary-amd64_Packages.xz".len();
+        let digest = "0".repeat(64);
+        let classify = |path: &str| {
+            let res = parse_request_path(path).expect(path);
+            classify_request(&res, &local_client()).expect(path)
+        };
+        for xz_len in [MAX_DEBNAME_LEN, MAX_DEBNAME_LEN + 1] {
+            let refused = xz_len > MAX_DEBNAME_LEN;
+            let scope = format!(
+                "debian/dists/{distribution}/{}/binary-amd64",
+                "b".repeat(xz_len - fixed_len)
+            );
+            for path in [
+                format!("{scope}/Packages"),
+                format!("{scope}/by-hash/SHA256/{digest}"),
+            ] {
+                let class = classify(&path);
+                assert_eq!(class.origin_too_long, refused, "{path}");
+                assert_eq!(class.origin_fields.is_some(), !refused, "{path}");
+            }
+        }
+
+        // A scope naming no origin is not flagged, however long.
+        let path = format!(
+            "debian/dists/{distribution}/{}/dep11/by-hash/SHA256/{digest}",
+            "b".repeat(128)
+        );
+        assert!(!classify(&path).origin_too_long, "{path}");
+    }
 
     /// Fails to compile for a new `ResourceKind` variant, so it cannot
     /// escape [`ALL_KINDS`] (add it there too).

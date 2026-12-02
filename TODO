@@ -12,10 +12,6 @@
 * cache package list files and prefetch them every 30min?
 * add option to import packages locally
 
-* let cleanup reach a valid raw `Packages` index when the compressed cache names exceed `MAX_DEBNAME_LEN`.
-  The `.xz` probe currently aborts reconciliation before the raw fallback. Validate the origin against the raw URI
-  and skip the formats whose cache names exceed the limit.
-
 * count and reap partial downloads of unregistered mirrors (startup purge removed in 30517aab).
   An interrupted first `.deb` transfer can leave a `.partial` without a mirror database row. After a restart,
   the startup scan omits its bytes from `disk_quota`, and cleanup never visits it, even after 24 hours.

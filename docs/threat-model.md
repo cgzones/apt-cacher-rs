@@ -148,7 +148,9 @@ Not guaranteed:
 - that cached files stay. A mirror decides what its indexes list, and
   cleanup removes what none of them lists any more. For a structured mirror
   whose index it cannot get (a failed fetch, an empty, truncated or
-  unreadable index, a database error), cleanup keeps the packages. A flat
+  unreadable index, a database error), cleanup keeps the packages. A scope
+  whose compressed `Packages` cache name would exceed the cache's file-name
+  limit registers no origin, so its index protects none of its packages. A flat
   repository in a structured archive's pool goes by that archive's indexes
   when they complete. Otherwise it goes by its own index; when that cannot
   be fetched, by the index at the repository's top directory if that
