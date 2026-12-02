@@ -389,6 +389,10 @@ pub(crate) async fn request_with_retry(
         scheme_decided: bool,
         traffic: Traffic,
     ) -> Result<UpstreamExchange, RequestFailure> {
+        // Only an upgrade attempt learns a scheme: a configured or
+        // remembered one has nothing to teach, and in a full cache its entry
+        // would take a learned fallback's slot.
+        let learns_scheme = probe.is_probing();
         let budget = global_config().upstream_retry_budget;
         let now = coarsetime::Instant::now();
         let mut backoff = match traffic {
@@ -411,7 +415,7 @@ pub(crate) async fn request_with_retry(
                     if probe.is_probing() {
                         traffic.count(|| metrics::HTTPS_UPGRADE_SUCCEEDED.increment());
                     }
-                    if scheme_decided && let Some(auth) = parts.uri.authority() {
+                    if learns_scheme && let Some(auth) = parts.uri.authority() {
                         if let Some(scheme) = parts.uri.scheme().and_then(Scheme::from_uri_scheme) {
                             if scheme_cache::record_success(auth.into(), scheme) {
                                 debug!(

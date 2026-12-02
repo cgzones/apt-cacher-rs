@@ -7,14 +7,15 @@
 //! HTTP scheme only lives for [`HTTP_SCHEME_TTL`]: under `Auto` it records a
 //! failed upgrade probe, and a host that could not do TLS once (a transient
 //! outage, an on-path attacker blocking the handshake) must not be dialled in
-//! cleartext for the rest of the process lifetime.
+//! cleartext for the rest of the process lifetime. At most
+//! [`SCHEME_CACHE_MAX_HOSTS`] hosts are remembered ([`record_in`]).
 
 use std::fmt::Display;
 use std::num::NonZero;
 use std::sync::LazyLock;
 
 use coarsetime::Instant;
-use hashbrown::{Equivalent, HashMap, hash_map::EntryRef};
+use hashbrown::{Equivalent, HashMap};
 use http::uri::Authority;
 use parking_lot::RwLock;
 
@@ -24,6 +25,7 @@ use crate::mem_usage::Footprint;
 use crate::metrics;
 use crate::permitted_host_cache::port_permitted;
 use crate::uri_authority;
+use crate::warn_once_or_debug;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Scheme {
@@ -186,6 +188,12 @@ impl CachedScheme {
     }
 }
 
+/// Hosts [`SCHEME_CACHE`] remembers a scheme for. Mirrors are bounded by
+/// `allowed_mirrors`, far below this; the cap only keeps a wildcard entry
+/// whose DNS answers for any name from turning client requests into
+/// unbounded memory.
+pub(crate) const SCHEME_CACHE_MAX_HOSTS: usize = 1024;
+
 /// The scheme last known good for each upstream host.
 static SCHEME_CACHE: LazyLock<RwLock<HashMap<SchemeKey, CachedScheme>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -232,8 +240,9 @@ impl SchemeDecision {
         }
     }
 
-    /// Only splice reads this, for its upgrade accounting; hyper folds the
-    /// same distinction into its own `UpgradeProbe`.
+    /// Only splice reads this, for its upgrade accounting and whether the
+    /// answer teaches the scheme cache; hyper folds the same distinction
+    /// into its own `UpgradeProbe`.
     #[cfg(feature = "splice")]
     pub(crate) fn is_upgrade_attempt(self) -> bool {
         matches!(self, Self::AlwaysUpgrade | Self::AutoUpgrade)
@@ -437,7 +446,8 @@ fn is_http_only(key: SchemeKeyRef<'_>, config: &Config) -> bool {
 
 /// Cache the scheme a successful upstream connection used. Vacant-only: a
 /// live entry is left untouched, an expired HTTP entry is replaced (and dated
-/// afresh). Returns `true` if newly inserted, so the caller can emit its own
+/// afresh). A full cache makes room as [`record_in`] says, or records
+/// nothing. Returns `true` if newly inserted, so the caller can emit its own
 /// backend-flavored debug log.
 pub(crate) fn record_success(key: SchemeKeyRef<'_>, scheme: Scheme) -> bool {
     record_success_at(key, scheme, Instant::now())
@@ -447,30 +457,93 @@ fn record_success_at(key: SchemeKeyRef<'_>, scheme: Scheme, now: Instant) -> boo
     if cached_scheme_at(key, now).is_some() {
         return false;
     }
+    let recorded = record_in(
+        &mut SCHEME_CACHE.write(),
+        key,
+        scheme,
+        now,
+        SCHEME_CACHE_MAX_HOSTS,
+    );
+    match recorded {
+        Recorded::Inserted => true,
+        Recorded::Known => false,
+        Recorded::Full => {
+            let authority = DomainName::new(key.host).map_or_else(
+                |_err| key.host.to_owned(),
+                |host| {
+                    host.format_authority(key.port.and_then(NonZero::new))
+                        .into_owned()
+                },
+            );
+            warn_once_or_debug!(
+                "Scheme cache holds the {SCHEME_CACHE_MAX_HOSTS} hosts it keeps at most, all of them learned HTTPS; not remembering the {scheme} scheme of host {authority}, which decides its scheme anew on each request"
+            );
+            false
+        }
+    }
+}
+
+/// What [`record_in`] did.
+#[derive(Debug, Eq, PartialEq)]
+enum Recorded {
+    Inserted,
+    /// A live entry was already there (a racing request learned it first).
+    Known,
+    /// The map held `cap` hosts and none could go.
+    Full,
+}
+
+/// Record `scheme` for `key` in `map`, which holds at most `cap` hosts. A
+/// new host finding it full makes room by dropping the expired HTTP entries,
+/// then the oldest live HTTP entry, which costs that host an early HTTPS
+/// re-probe. A learned HTTPS entry never goes: under `Auto` it is what makes
+/// a rejected certificate terminal ([`https_verified_before`]). Without
+/// room the host is not recorded and re-decides its scheme per request.
+fn record_in(
+    map: &mut HashMap<SchemeKey, CachedScheme>,
+    key: SchemeKeyRef<'_>,
+    scheme: Scheme,
+    now: Instant,
+    cap: usize,
+) -> Recorded {
     let entry = CachedScheme {
         scheme,
         learned: now,
     };
-    match SCHEME_CACHE.write().entry_ref(&key) {
-        EntryRef::Occupied(mut occupied) => {
-            // Re-checked under the write lock: a racing request may have
-            // learned a scheme since the read above.
-            if occupied.get().live_at(now).is_some() {
-                return false;
-            }
-            *occupied.get_mut() = entry;
+    if let Some(cached) = map.get_mut(&key) {
+        if cached.live_at(now).is_some() {
+            return Recorded::Known;
         }
-        EntryRef::Vacant(ventry) => {
-            ventry.insert_entry_with_key(
-                SchemeKey {
-                    host: key.host.to_owned(),
-                    port: key.port,
-                },
-                entry,
-            );
-        }
+        *cached = entry;
+        return Recorded::Inserted;
     }
-    true
+    if map.len() >= cap {
+        map.retain(|_, cached| cached.live_at(now).is_some());
+    }
+    if map.len() >= cap {
+        let oldest_http = map
+            .values()
+            .filter(|cached| cached.scheme == Scheme::Http)
+            .map(|cached| cached.learned)
+            .min();
+        let Some(oldest) = oldest_http else {
+            return Recorded::Full;
+        };
+        let mut dropped = false;
+        map.retain(|_, cached| {
+            let drop = !dropped && cached.scheme == Scheme::Http && cached.learned == oldest;
+            dropped |= drop;
+            !drop
+        });
+    }
+    map.insert(
+        SchemeKey {
+            host: key.host.to_owned(),
+            port: key.port,
+        },
+        entry,
+    );
+    Recorded::Inserted
 }
 
 /// Evict any cached scheme for `key` after a terminal upstream failure, so the
@@ -702,6 +775,108 @@ mod tests {
         let expired_again = expired + HTTP_SCHEME_TTL;
         assert!(record_success_at(host, Scheme::Https, expired_again));
         assert_eq!(cached_scheme_at(host, expired_again), Some(Scheme::Https));
+    }
+
+    /// Clients naming ever-new hosts under a wildcard `allowed_mirrors`
+    /// entry must not grow the cache without bound.
+    #[test]
+    fn the_cache_holds_at_most_its_cap() {
+        let t0 = Instant::now();
+        let hosts: Vec<String> = (0..=SCHEME_CACHE_MAX_HOSTS)
+            .map(|i| format!("h{i}.cap.test.invalid"))
+            .collect();
+        for host in &hosts[..SCHEME_CACHE_MAX_HOSTS] {
+            assert!(record_success_at(key(host), Scheme::Https, t0));
+        }
+        let last = key(&hosts[SCHEME_CACHE_MAX_HOSTS]);
+        assert!(!record_success_at(last, Scheme::Https, t0));
+        assert_eq!(cached_scheme_at(last, t0), None);
+        assert_eq!(footprint().entries, SCHEME_CACHE_MAX_HOSTS);
+    }
+
+    fn map_with(entries: &[(&str, Scheme, Instant)]) -> HashMap<SchemeKey, CachedScheme> {
+        let mut map = HashMap::new();
+        for &(host, scheme, learned) in entries {
+            assert_eq!(
+                record_in(&mut map, key(host), scheme, learned, usize::MAX),
+                Recorded::Inserted
+            );
+        }
+        map
+    }
+
+    fn hosts(map: &HashMap<SchemeKey, CachedScheme>) -> Vec<&str> {
+        let mut hosts: Vec<&str> = map.keys().map(|k| k.host.as_str()).collect();
+        hosts.sort_unstable();
+        hosts
+    }
+
+    #[test]
+    fn a_full_cache_drops_expired_http_entries_first() {
+        let t0 = Instant::now();
+        let mut map = map_with(&[
+            ("a-http", Scheme::Http, t0),
+            ("b-https", Scheme::Https, t0),
+            ("c-http", Scheme::Http, t0 + HTTP_SCHEME_TTL),
+        ]);
+        let now = t0 + HTTP_SCHEME_TTL;
+        assert_eq!(
+            record_in(&mut map, key("d-new"), Scheme::Http, now, 3),
+            Recorded::Inserted
+        );
+        assert_eq!(hosts(&map), ["b-https", "c-http", "d-new"]);
+    }
+
+    #[test]
+    fn a_full_cache_then_drops_the_oldest_live_http_entry() {
+        let t0 = Instant::now();
+        let second = coarsetime::Duration::from_secs(1);
+        let mut map = map_with(&[
+            ("a-https", Scheme::Https, t0),
+            ("b-http", Scheme::Http, t0 + second + second),
+            ("c-http", Scheme::Http, t0 + second),
+        ]);
+        let now = t0 + second + second;
+        assert_eq!(
+            record_in(&mut map, key("d-new"), Scheme::Https, now, 3),
+            Recorded::Inserted
+        );
+        assert_eq!(hosts(&map), ["a-https", "b-http", "d-new"]);
+    }
+
+    #[test]
+    fn a_cache_full_of_https_entries_records_no_new_host() {
+        let t0 = Instant::now();
+        let mut map = map_with(&[
+            ("a-https", Scheme::Https, t0),
+            ("b-https", Scheme::Https, t0),
+        ]);
+        let later = t0 + HTTP_SCHEME_TTL;
+        assert_eq!(
+            record_in(&mut map, key("c-new"), Scheme::Https, later, 2),
+            Recorded::Full
+        );
+        assert_eq!(hosts(&map), ["a-https", "b-https"]);
+        assert_eq!(
+            record_in(&mut map, key("a-https"), Scheme::Http, later, 2),
+            Recorded::Known,
+            "a known host is still found"
+        );
+    }
+
+    #[test]
+    fn a_full_cache_still_renews_an_expired_entry_in_place() {
+        let t0 = Instant::now();
+        let mut map = map_with(&[("a-https", Scheme::Https, t0), ("b-http", Scheme::Http, t0)]);
+        let expired = t0 + HTTP_SCHEME_TTL;
+        assert_eq!(
+            record_in(&mut map, key("b-http"), Scheme::Https, expired, 2),
+            Recorded::Inserted
+        );
+        assert_eq!(
+            map.get(&key("b-http")).and_then(|e| e.live_at(expired)),
+            Some(Scheme::Https)
+        );
     }
 
     #[test]

@@ -323,7 +323,10 @@ pub(super) async fn standard_upstream_connect(
     };
     let scheme = up.scheme();
     if let Some(decision) = decision {
-        if scheme_cache::record_success(endpoint.into(), scheme) {
+        // Only an upgrade attempt learns a scheme: a configured or remembered
+        // one has nothing to teach, and in a full cache its entry would take
+        // a learned fallback's slot.
+        if decision.is_upgrade_attempt() && scheme_cache::record_success(endpoint.into(), scheme) {
             debug!(
                 "splice proxy: cached {scheme} scheme for {}",
                 endpoint.format_authority()
