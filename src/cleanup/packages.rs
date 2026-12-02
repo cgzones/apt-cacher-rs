@@ -208,8 +208,7 @@ pub(super) async fn reduce_file_list(
         compression,
         decompressed_limit(Some(compressed_size)),
         buffer_size,
-    )
-    .await;
+    );
 
     // `filename` is the synthetic index name, so name the mirror as well.
     let mut stanzas = StanzaStream::new(
@@ -246,12 +245,12 @@ mod tests {
         test_support::{gzip, structured_mirror},
     };
 
-    async fn fetched(
+    fn fetched(
         compression: PackagesCompression,
-        file: tokio::fs::File,
+        file: std::fs::File,
         name: &str,
     ) -> FetchedPackages {
-        let len = file.metadata().await.expect("stat fixture").len();
+        let len = file.metadata().expect("stat fixture").len();
         FetchedPackages {
             compression,
             name: Quoted(name.to_owned()),
@@ -358,13 +357,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("Packages");
         tokio::fs::write(&path, &raw).await.expect("write fixture");
-        let file = tokio::fs::File::open(&path).await.expect("open fixture");
+        let file = std::fs::File::open(&path).expect("open fixture");
 
         tokio::fs::write(dir.path().join("dummy_1.0_amd64.deb"), deb_body)
             .await
             .expect("write deb");
         let (result, file_list) = reduce_keys(
-            fetched(PackagesCompression::Raw, file, "Packages").await,
+            fetched(PackagesCompression::Raw, file, "Packages"),
             dir.path(),
             &["dummy_1.0_amd64.deb", "keep-me.deb"],
         )
@@ -429,22 +428,14 @@ mod tests {
         Bytes,
     }
 
-    async fn index_via(
-        via: Via,
-        compression: PackagesCompression,
-        bytes: Vec<u8>,
-    ) -> FetchedPackages {
+    fn index_via(via: Via, compression: PackagesCompression, bytes: Vec<u8>) -> FetchedPackages {
         match via {
             Via::File => {
-                let file = tempfile::tempfile().expect("tempfile");
-                let mut file = tokio::fs::File::from_std(file);
-                {
-                    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
-                    file.write_all(&bytes).await.expect("write index");
-                    file.flush().await.expect("flush index");
-                    file.rewind().await.expect("rewind index");
-                }
-                fetched(compression, file, "packages").await
+                use std::io::{Seek as _, Write as _};
+                let mut file = tempfile::tempfile().expect("tempfile");
+                file.write_all(&bytes).expect("write index");
+                file.rewind().expect("rewind index");
+                fetched(compression, file, "packages")
             }
             Via::Bytes => FetchedPackages {
                 compression,
@@ -488,7 +479,7 @@ mod tests {
             PackagesCompression::Xz,
         ] {
             for via in [Via::File, Via::Bytes] {
-                let index = index_via(via, compression, encoded_index(compression)).await;
+                let index = index_via(via, compression, encoded_index(compression));
                 let (result, left) = reduce_keys(
                     index,
                     dir.path(),
@@ -523,12 +514,12 @@ mod tests {
         raw.extend_from_slice(b"Package: tail\nFilename: pool/main/t/tail/\xff\xfe.deb\n\n");
 
         for via in [Via::File, Via::Bytes] {
-            let index = index_via(via, PackagesCompression::Raw, raw.clone()).await;
+            let index = index_via(via, PackagesCompression::Raw, raw.clone());
             let (result, left) = reduce_keys(index, dir.path(), &["kept_1_amd64.deb"]).await;
             assert!(result.is_ok(), "via {via:?}: {result:?}");
             assert!(left.is_empty());
 
-            let index = index_via(via, PackagesCompression::Raw, raw.clone()).await;
+            let index = index_via(via, PackagesCompression::Raw, raw.clone());
             let (result, left) =
                 reduce_keys(index, dir.path(), &["kept_1_amd64.deb", "unreferenced.deb"]).await;
             assert!(
@@ -554,7 +545,7 @@ mod tests {
         let keys = ["kept_1_amd64.deb", "unreferenced.deb"];
 
         for via in [Via::File, Via::Bytes] {
-            let index = index_via(via, PackagesCompression::Raw, latin1.clone()).await;
+            let index = index_via(via, PackagesCompression::Raw, latin1.clone());
             let (result, left) = reduce_keys(index, dir.path(), &keys).await;
             assert!(result.is_ok(), "via {via:?}: {result:?}");
             assert_eq!(
@@ -563,7 +554,7 @@ mod tests {
                 "via {via:?}"
             );
 
-            let index = index_via(via, PackagesCompression::Raw, bad_filename.clone()).await;
+            let index = index_via(via, PackagesCompression::Raw, bad_filename.clone());
             let (result, left) = reduce_keys(index, dir.path(), &keys).await;
             assert!(
                 matches!(
@@ -586,7 +577,7 @@ mod tests {
 
         for via in [Via::File, Via::Bytes] {
             let (result, left) = reduce_keys(
-                index_via(via, PackagesCompression::Raw, Vec::new()).await,
+                index_via(via, PackagesCompression::Raw, Vec::new()),
                 root,
                 &keys,
             )
@@ -596,7 +587,7 @@ mod tests {
 
             for compression in [PackagesCompression::Gz, PackagesCompression::Xz] {
                 let (result, left) =
-                    reduce_keys(index_via(via, compression, Vec::new()).await, root, &keys).await;
+                    reduce_keys(index_via(via, compression, Vec::new()), root, &keys).await;
                 assert!(
                     matches!(
                         &result,
@@ -607,7 +598,7 @@ mod tests {
                 assert_eq!(left.len(), 1);
 
                 let (result, left) = reduce_keys(
-                    index_via(via, compression, b"not a compressed stream".to_vec()).await,
+                    index_via(via, compression, b"not a compressed stream".to_vec()),
                     root,
                     &keys,
                 )
@@ -620,7 +611,7 @@ mod tests {
             }
 
             let (result, _) = reduce_keys(
-                index_via(via, PackagesCompression::Gz, bomb.clone()).await,
+                index_via(via, PackagesCompression::Gz, bomb.clone()),
                 root,
                 &keys,
             )
@@ -635,11 +626,11 @@ mod tests {
 
             // All zeroes (no xz header), so a decode attempt would fail as a
             // read instead.
-            let mut oversized = index_via(via, PackagesCompression::Xz, Vec::new()).await;
+            let mut oversized = index_via(via, PackagesCompression::Xz, Vec::new());
             oversized.len = MAX_COMPRESSED_PACKAGES_SIZE.get() + 1;
             match &mut oversized.input {
                 PackagesInput::File(file) => {
-                    file.set_len(oversized.len).await.expect("extend sparse");
+                    file.set_len(oversized.len).expect("extend sparse");
                 }
                 PackagesInput::Bytes(bytes) => {
                     bytes.resize(usize::try_from(oversized.len).expect("fits"), 0);

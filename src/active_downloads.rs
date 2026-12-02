@@ -24,7 +24,7 @@ use crate::cache_layout::{CacheEntryKey, CacheEntryKeyRef, ConnectionDetails};
 use crate::cache_metadata::UpstreamMetadata;
 use crate::client_info::ClientInfo;
 use crate::error::ErrorReport;
-use crate::fs_open::{count_cache_failure, nofollow_nonblock_options};
+use crate::fs_open::{CacheAccessFailure, CacheFile, RegularCacheFile, count_cache_failure};
 use crate::guards::CANCELLED_DOWNLOAD;
 use crate::humanfmt::HumanFmt;
 use crate::mem_usage::{ARC_HEADER, Footprint};
@@ -236,9 +236,10 @@ pub(crate) async fn await_progress(
 /// with the file already open. Produced by [`await_serveable`].
 pub(crate) enum Serveable {
     /// The writer is still streaming: serve from the growing partial file,
-    /// tailing `rx` for progress pings.
+    /// tailing `rx` for progress pings. The serving backend checks the inode
+    /// after deciding whether it can frame the response.
     InProgress {
-        file: tokio::fs::File,
+        file: CacheFile,
         path: CachePath,
         content_length: ContentLength,
         rx: tokio::sync::watch::Receiver<()>,
@@ -248,15 +249,15 @@ pub(crate) enum Serveable {
     /// complete cached copy. `meta` is `None` only for a `Finished` entry
     /// produced by `InitBarrier::finished` (see `ActiveDownloadStatus`).
     Complete {
-        file: tokio::fs::File,
+        file: RegularCacheFile,
         path: CachePath,
         meta: Option<Arc<UpstreamMetadata>>,
     },
 }
 
-/// Why a late joiner could not be served. Every variant was already logged
-/// (and metered where applicable) by [`await_serveable`]; callers only map
-/// it to their transport's response via [`Self::response_parts`].
+/// Why a late joiner could not be served. The site that detected the failure
+/// already logged and counted it where applicable. [`Self::response_parts`]
+/// supplies the response for either transport.
 #[derive(Clone, Debug)]
 pub(crate) enum JoinFailure {
     /// The writer's download failed: answered as the writer answered
@@ -340,12 +341,8 @@ pub(crate) async fn await_serveable(
         what: &str,
         path: &CachePath,
         conn_details: &ConnectionDetails,
-    ) -> Result<Option<tokio::fs::File>, JoinFailure> {
-        match nofollow_nonblock_options()
-            .read(true)
-            .open_async(path)
-            .await
-        {
+    ) -> Result<Option<CacheFile>, JoinFailure> {
+        match CacheFile::open_read(path).await {
             Ok(file) => Ok(Some(file)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => {
@@ -368,6 +365,14 @@ pub(crate) async fn await_serveable(
             conn_details.client,
         );
         JoinFailure::CacheAccess
+    }
+
+    /// Refuse a non-regular file, counted and logged. Never under the status
+    /// lock: the open descriptor already pins the inode, and a held read
+    /// lock keeps the download from moving on to its rename.
+    fn regular(file: CacheFile, path: &CachePath) -> Result<RegularCacheFile, JoinFailure> {
+        file.into_regular(path)
+            .map_err(|CacheAccessFailure(_)| JoinFailure::CacheAccess)
     }
 
     let mut init_waited = false;
@@ -407,18 +412,23 @@ pub(crate) async fn await_serveable(
                 rx,
                 meta,
             } => {
+                // Opened under the lock, so the path still names the partial:
+                // the rename that moves it away needs the write lock.
                 let Some(file) = open("downloading", path, conn_details).await? else {
                     return Err(vanished("downloading", path, conn_details));
                 };
-                let serveable = Serveable::InProgress {
-                    file,
-                    path: path.clone(),
-                    content_length: *content_length,
-                    rx: rx.clone(),
-                    meta: Arc::clone(meta),
-                };
+                let path = path.clone();
+                let content_length = *content_length;
+                let rx = rx.clone();
+                let meta = Arc::clone(meta);
                 drop(st);
-                return Ok(serveable);
+                return Ok(Serveable::InProgress {
+                    file,
+                    path,
+                    content_length,
+                    rx,
+                    meta,
+                });
             }
             ActiveDownloadStatus::Verifying { path, meta } => {
                 let path = path.clone();
@@ -428,6 +438,7 @@ pub(crate) async fn await_serveable(
                     // Lost the rename race; re-read status.
                     continue;
                 };
+                let file = regular(file, &path)?;
                 return Ok(Serveable::Complete { file, path, meta });
             }
             ActiveDownloadStatus::Finished { path, meta } => {
@@ -437,6 +448,7 @@ pub(crate) async fn await_serveable(
                 let Some(file) = open("finished", &path, conn_details).await? else {
                     return Err(vanished("finished", &path, conn_details));
                 };
+                let file = regular(file, &path)?;
                 return Ok(Serveable::Complete { file, path, meta });
             }
             ActiveDownloadStatus::Aborted(reason) => {
@@ -905,7 +917,7 @@ mod tests {
         let meta = Arc::new(UpstreamMetadata::default());
         let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Download {
             path: path.clone().into(),
-            content_length: ContentLength::Exact(crate::nonzero!(1)),
+            content_length: ContentLength::Unknown(crate::nonzero!(1)),
             rx,
             meta: Arc::clone(&meta),
         }));
@@ -915,16 +927,14 @@ mod tests {
 
         crate::test_support::fifo_read_timeout(&path, async {
             let joiner = async {
-                let Serveable::InProgress { file, path, .. } = await_serveable(&status, &conn)
-                    .await
-                    .expect("opened partial")
-                else {
-                    unreachable!("joiner must observe the downloading state");
-                };
-                // The serving backend rejects the descriptor after the shared
-                // state machine opens it and releases its status read lock.
-                crate::fs_open::regular_file_metadata_typed(&file, &path, "joiner metadata")
-                    .expect_err("FIFO must be rejected before serving");
+                // Sendfile can hand this unknown-length join to Hyper before
+                // inspecting the descriptor. The backend that serves it checks once.
+                let joined = await_serveable(&status, &conn).await.unwrap();
+                assert_eq!(metrics::CACHE_NON_REGULAR.get(), before);
+                assert!(match joined {
+                    Serveable::InProgress { file, path, .. } => file.into_regular(&path).is_err(),
+                    Serveable::Complete { .. } => false,
+                });
             };
             let writer = async {
                 *status.write().await = ActiveDownloadStatus::Verifying {

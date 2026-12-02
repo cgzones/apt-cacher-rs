@@ -15,10 +15,7 @@ use crate::cache_layout::ConnectionDetails;
 use crate::cleanup::{FetchFailure, IndexAnswer};
 use crate::deb_mirror::Mirror;
 use crate::error::{ErrorReport, UpstreamFetchError};
-use crate::fs_open::{
-    CacheAccessFailure, count_cache_failure, hint_sequential_read, nofollow_nonblock_options,
-    regular_file_metadata,
-};
+use crate::fs_open::{CacheAccessFailure, CacheFile, count_cache_failure, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
 use crate::integrity::note_cached_index_touch;
 use crate::limits::VOLATILE_CACHE_MAX_AGE;
@@ -40,17 +37,18 @@ const CACHE_FAILURE: IndexAnswer<Vec<u8>> = IndexAnswer::Status(StatusCode::INTE
 /// exceeds `max_bytes`, and the caller should fetch upstream; `Some` carries
 /// either the cached bytes or a 500 on cache anomalies.
 async fn read_cached_index(
-    file: tokio::fs::File,
+    file: CacheFile,
     cache_path: &CachePath,
     max_bytes: NonZero<u64>,
     now: SystemTime,
 ) -> Option<IndexAnswer<Vec<u8>>> {
-    let mdata = match regular_file_metadata(&file, cache_path) {
-        Ok(data) => data,
+    let file = match file.into_regular(cache_path) {
+        Ok(file) => file,
         Err(CacheAccessFailure(_)) => return Some(CACHE_FAILURE),
     };
+    let mdata = file.metadata();
 
-    let Ok(elapsed) = volatile_file_freshness(cache_path, &mdata, now) else {
+    let Ok(elapsed) = volatile_file_freshness(cache_path, mdata, now) else {
         return None;
     };
 
@@ -62,11 +60,12 @@ async fn read_cached_index(
     }
     let size = usize::try_from(mdata.len()).expect("size below buffering cap fits usize");
 
-    hint_sequential_read(&file, mdata.len(), cache_path);
+    hint_sequential_read(file.file(), mdata.len(), cache_path);
     // One extra byte lets cleanup's reducer reject a file that grew past
     // the cap after the stat without buffering the rest.
     let mut body = Vec::with_capacity(size);
     match file
+        .into_tokio()
         .take(max_bytes.get().saturating_add(1))
         .read_to_end(&mut body)
         .await
@@ -103,11 +102,7 @@ pub(crate) async fn cleanup_index_fetch(
     max_bytes: NonZero<u64>,
 ) -> Result<IndexAnswer<Vec<u8>>, FetchFailure> {
     let cache_path = conn_details.cache_file_path();
-    match nofollow_nonblock_options()
-        .read(true)
-        .open_async(&cache_path)
-        .await
-    {
+    match CacheFile::open_read(&cache_path).await {
         Ok(file) => {
             if let Some(answer) =
                 read_cached_index(file, &cache_path, max_bytes, SystemTime::now()).await
@@ -238,7 +233,7 @@ mod tests {
             let path = CachePath::from(dir.path().join("Packages"));
             std::fs::write(&path, b"x").expect("initial index");
             let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
-            let file = runtime.block_on(tokio::fs::File::open(&path)).unwrap();
+            let file = CacheFile::from(std::fs::File::open(&path).unwrap());
             let resume = crate::test_support::pause_blocking_pool(&runtime);
             runtime.block_on(async {
                 let mut read =
@@ -285,7 +280,7 @@ mod tests {
             (Duration::from_secs(30), false),
             (Duration::from_hours(6 * 24), false),
         ] {
-            let file = tokio::fs::File::open(&path).await.expect("open");
+            let file = CacheFile::from(std::fs::File::open(&path).expect("open"));
             assert_eq!(
                 read_cached_index(file, &path, cap, modified + age)
                     .await
@@ -293,7 +288,7 @@ mod tests {
                 fresh
             );
         }
-        let file = tokio::fs::File::open(&path).await.expect("open");
+        let file = CacheFile::from(std::fs::File::open(&path).expect("open"));
         assert!(
             read_cached_index(file, &path, cap, modified - Duration::from_secs(1))
                 .await
@@ -311,13 +306,13 @@ mod tests {
             .expect("metadata")
             .modified()
             .expect("mtime");
-        let file = tokio::fs::File::open(&path).await.expect("open");
+        let file = CacheFile::from(std::fs::File::open(&path).expect("open"));
         assert!(
             read_cached_index(file, &path, crate::nonzero!(4), modified)
                 .await
                 .is_none()
         );
-        let file = tokio::fs::File::open(&path).await.expect("open");
+        let file = CacheFile::from(std::fs::File::open(&path).expect("open"));
         assert!(matches!(
             read_cached_index(file, &path, crate::nonzero!(5), modified).await,
             Some(IndexAnswer::Complete(body)) if body == b"12345"

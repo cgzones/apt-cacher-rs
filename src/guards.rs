@@ -1168,7 +1168,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             let directory = tempfile::tempdir().unwrap();
-            let (file, path) = crate::partial_file::tokio_tempfile(
+            let (file, path) = crate::partial_file::create_scratch_file(
                 directory.path().join("bad.partial").into(),
                 0o600,
                 None,

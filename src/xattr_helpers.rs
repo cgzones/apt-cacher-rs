@@ -8,9 +8,9 @@
 //!
 //! # Blocking
 //!
-//! Attribute operations issue blocking syscalls through [`FileExt`]. Callers
-//! on a blocking thread use [`std::fs::File`] directly. Async callers wrap
-//! their Tokio file in [`XattrFile`] and batch its operations in one
+//! Attribute operations issue blocking syscalls through [`FileExt`]. A
+//! blocking job passes its [`std::fs::File`]; an async caller passes its
+//! `fs_open::CacheFile` and batches the operations in one
 //! [`tokio::task::block_in_place`] section on a multi-threaded runtime.
 
 use std::{
@@ -29,19 +29,6 @@ use crate::{
     error::ErrorReport, log_once::warn_once_or_info_gated, log_value::LogPathExt as _,
     warn_once_or_debug,
 };
-
-/// Wrapper to implement [`xattr::FileExt`] for [`tokio::fs::File`]. Issues
-/// the syscall directly; see the module doc's blocking section.
-pub(crate) struct XattrFile<'a>(pub(crate) &'a tokio::fs::File);
-
-impl std::os::fd::AsRawFd for XattrFile<'_> {
-    #[inline]
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        self.0.as_raw_fd()
-    }
-}
-
-impl FileExt for XattrFile<'_> {}
 
 /// A value persisted as one `user.apt_cacher_rs.*` extended attribute.
 ///
@@ -367,28 +354,28 @@ pub(crate) mod tests {
         assert_scrubs_malformed_and_round_trips(b"\xff\xfe", &ExpectedSize(7));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn write_then_read_expected_size_on_tokio_file() {
+    #[test]
+    fn write_then_read_expected_size() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("probe");
-        let file = tokio::fs::File::create(&path).await.expect("create file");
+        let file = std::fs::File::create(&path).expect("create file");
 
         if !supports_user_xattrs(&path) {
             return;
         }
-        write(&XattrFile(&file), &path, &ExpectedSize(1_071_434_820));
+        write(&file, &path, &ExpectedSize(1_071_434_820));
         assert_eq!(
-            read::<ExpectedSize>(&XattrFile(&file), &path),
+            read::<ExpectedSize>(&file, &path),
             Some(ExpectedSize(1_071_434_820))
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn read_expected_size_missing() {
+    #[test]
+    fn read_expected_size_missing() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("probe");
-        let file = tokio::fs::File::create(&path).await.expect("create file");
+        let file = std::fs::File::create(&path).expect("create file");
 
-        assert_eq!(read::<ExpectedSize>(&XattrFile(&file), &path), None);
+        assert_eq!(read::<ExpectedSize>(&file, &path), None);
     }
 }

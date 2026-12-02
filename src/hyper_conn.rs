@@ -76,8 +76,7 @@ use crate::{
         is_peer_disconnect, is_tls_certificate_rejection,
     },
     fs_open::{
-        CacheAccessFailure, count_cache_failure, hint_sequential_read, open_cached_file_inline,
-        regular_file_metadata,
+        CacheAccessFailure, CacheFile, RegularCacheFile, count_cache_failure, hint_sequential_read,
     },
     global_cache_quota, global_config, global_webif_hosts,
     guards::{Consequence, DownloadBarrier, InitBarrier, Settled},
@@ -899,7 +898,7 @@ fn passthrough_response(
 )]
 fn serve_unfinished_file(
     conn_details: ConnectionDetails,
-    mut file: tokio::fs::File,
+    file: CacheFile,
     file_path: CachePath,
     status: Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     content_length: ContentLength,
@@ -909,14 +908,11 @@ fn serve_unfinished_file(
 ) -> Response<ProxyCacheBody> {
     let config = global_config();
 
-    let md = match regular_file_metadata(&file, &file_path) {
-        Ok(data) => data,
-        Err(CacheAccessFailure(_)) => {
-            return cache_access_failure();
-        }
+    let file = match file.into_regular(&file_path) {
+        Ok(file) => file,
+        Err(CacheAccessFailure(_)) => return cache_access_failure(),
     };
-
-    let cache_info = CacheInfo::with_meta(&md, upstream_metadata);
+    let cache_info = CacheInfo::with_meta(file.metadata(), upstream_metadata);
 
     let content_type = content_type_for_cached_file(&conn_details.debname);
     let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -924,6 +920,7 @@ fn serve_unfinished_file(
     // The feeder owns no delivery counters or summaries: queued bytes have
     // not yet been consumed by Hyper. The outer body owns that progress.
     tokio::task::spawn(async move {
+        let mut file = file.into_tokio();
         hint_sequential_read(&file, u64::MAX, &file_path);
         let result = async {
             let mut draining = false;
@@ -992,37 +989,19 @@ fn serve_unfinished_file(
 async fn serve_cached_file(
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
-    mut file: tokio::fs::File,
+    cached: RegularCacheFile,
     file_path: CachePath,
     prefetched_upstream_metadata: Option<&UpstreamMetadata>,
-    prefetched_local_metadata: Option<std::fs::Metadata>,
 ) -> Response<ProxyCacheBody> {
     let aliased = conn_details.alias_suffix();
 
-    let mdata = match prefetched_local_metadata {
-        Some(m) => {
-            debug_assert!(
-                m.file_type().is_file(),
-                "prefetched_local_metadata must be a regular file; caller is responsible for the type check"
-            );
-            m
-        }
-        None => match regular_file_metadata(&file, &file_path) {
-            Ok(m) => m,
-            Err(CacheAccessFailure(_)) => {
-                return cache_access_failure();
-            }
-        },
-    };
-
-    let file_size = mdata.len();
+    let file_size = cached.metadata().len();
 
     let cache_key = conn_details.key();
 
     let cache_info = CacheInfo::resolve(
-        &file,
+        &cached,
         &file_path,
-        &mdata,
         &cache_key,
         prefetched_upstream_metadata,
     );
@@ -1054,7 +1033,7 @@ async fn serve_cached_file(
 
     // The file is streamed straight through; let the kernel grow its
     // readahead window accordingly.
-    hint_sequential_read(&file, params.content_length(), &file_path);
+    hint_sequential_read(cached.file(), params.content_length(), &file_path);
 
     debug!(
         "Serving cached file {} from mirror {}{} for client {} via stream...",
@@ -1065,6 +1044,8 @@ async fn serve_cached_file(
     let content_length = params.content_length();
 
     let config = global_config();
+
+    let mut file = cached.into_tokio();
 
     // Every caller hands over a file freshly opened for this response, so at
     // `start == 0` (the whole-file case, i.e. every non-Range request) the
@@ -1176,7 +1157,7 @@ async fn serve_joined(
             // path) wins over what the status carried.
             let meta = meta.filter(|_| prefetched_upstream_metadata.is_none());
             let borrowed = prefetched_upstream_metadata.or(meta.as_deref());
-            serve_cached_file(conn_details, req, file, path, borrowed, None).await
+            serve_cached_file(conn_details, req, file, path, borrowed).await
         }
         Err(failure) => {
             drop(status);
@@ -1194,7 +1175,7 @@ async fn serve_joined(
 async fn serve_volatile_file(
     conn_details: ConnectionDetails,
     req: Request<Empty<()>>,
-    file: tokio::fs::File,
+    file: CacheFile,
     file_path: CachePath,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
@@ -1204,20 +1185,20 @@ async fn serve_volatile_file(
         "serve_volatile_file() assumes volatile flavor"
     );
 
-    let mdata = match regular_file_metadata(&file, &file_path) {
-        Ok(data) => data,
+    let cached = match file.into_regular(&file_path) {
+        Ok(cached) => cached,
         Err(CacheAccessFailure(_)) => {
             return cache_access_failure();
         }
     };
 
-    let reason = match check_volatile_hit(&file_path, &mdata) {
+    let reason = match check_volatile_hit(&file_path, cached.metadata()) {
         Ok(()) => {
             // Lookup-site accounting (see `process_cache_request`).
             conn_details.count_lookup(LookupOutcome::Hit);
 
             note_cached_index_touch(&conn_details, req.uri().path(), &file_path);
-            return serve_cached_file(conn_details, &req, file, file_path, None, Some(mdata)).await;
+            return serve_cached_file(conn_details, &req, cached, file_path, None).await;
         }
         Err(reason) => reason,
     };
@@ -1226,8 +1207,7 @@ async fn serve_volatile_file(
     // `serve_new_file` records.
     let miss = CacheMiss::StaleVolatile {
         reason,
-        file,
-        metadata: Box::new(mdata),
+        file: Box::new(cached),
     };
     conn_details.count_lookup(miss.outcome());
 
@@ -1437,23 +1417,10 @@ async fn download_file(
             return;
         }
     };
-    // Flushed by the worker; the commit takes the idle file whole.
-    let outfile = writer.writer.into_inner();
-
-    let (dbarrier, outfile) = match dbarrier
-        .run(Consequence::Abandon, async |_barrier| {
-            crate::integrity::FinishedCacheFile::flush(outfile, &outpath)
-                .await
-                .map_err(DownloadFailure::from)
-        })
-        .await
-    {
-        Ok(finished) => finished,
-        Err(failed) => {
-            let _reported = failed.salvage(async || {}).await;
-            return;
-        }
-    };
+    // Flushed by the worker as its last step, through the buffer and the
+    // file; the commit takes the idle file whole.
+    let outfile =
+        crate::integrity::FinishedCacheFile::from_flushed(writer.writer.into_inner()).await;
 
     // Not created here: `integrity::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. The `warn_on_override` `try_exists` below
@@ -1839,11 +1806,7 @@ async fn serve_new_file_worker(
     // A stale copy's size was read when it was opened, so the quota
     // reservation needs no second metadata fetch.
     let (warn_on_override, prev_file_size) = match &miss {
-        CacheMiss::StaleVolatile {
-            reason: _,
-            file: _,
-            metadata,
-        } => (false, metadata.len()),
+        CacheMiss::StaleVolatile { reason: _, file } => (false, file.metadata().len()),
         CacheMiss::NotFound => (true, 0),
     };
 
@@ -1884,14 +1847,10 @@ async fn serve_new_file_worker(
     }
 
     let prefetched_upstream_metadata = match &miss {
-        CacheMiss::StaleVolatile {
-            reason: _,
-            file,
-            metadata: _,
-        } => {
+        CacheMiss::StaleVolatile { reason: _, file } => {
             let key = conn_details.key();
 
-            Some(cache_metadata::store().resolve(&key, file, &cache_path))
+            Some(cache_metadata::store().resolve(&key, file.file(), &cache_path))
         }
         CacheMiss::NotFound => None,
     };
@@ -1979,21 +1938,15 @@ async fn serve_new_file_worker(
     // `miss` was only needed by reference for the conditional headers of
     // the requests above; a retry below is an unconditional fresh fetch.
     let cached = match miss {
-        CacheMiss::StaleVolatile {
-            reason: _,
-            file,
-            metadata,
-        } => Some((file, cache_path, metadata)),
+        CacheMiss::StaleVolatile { reason: _, file } => Some(file),
         CacheMiss::NotFound => None,
     };
 
     let mut head = UpstreamHead::from_response(&fwd_response, body_framing);
 
-    if let Some((_, file_path, _)) = &cached
-        && head.status != StatusCode::NOT_MODIFIED
-    {
+    if cached.is_some() && head.status != StatusCode::NOT_MODIFIED {
         debug!(
-            "File {file_path} did not revalidate (status={})",
+            "File {cache_path} did not revalidate (status={})",
             head.status
         );
     }
@@ -2088,29 +2041,27 @@ async fn serve_new_file_worker(
     );
 
     let (total_content_length, body_content_length, resume_offset) = match plan {
-        DownloadPlan::NotModified((file, file_path, metadata)) => {
-            note_cached_index_touch(conn_details, req.uri().path(), &file_path);
+        DownloadPlan::NotModified(cached) => {
+            note_cached_index_touch(conn_details, req.uri().path(), &cache_path);
             note_release_revalidated(conn_details, req.uri().path());
             let (updated, renewal) = cache_metadata::revalidate(
                 conn_details.key(),
-                &file,
-                &file_path,
-                &metadata,
+                &cached,
+                &cache_path,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
             renewal.record(conn_details);
 
-            let settled = ibarrier.finished(file_path.clone()).await;
+            let settled = ibarrier.finished(cache_path.clone()).await;
 
             return Ok((
                 settled,
                 serve_cached_file(
                     conn_details.clone(),
                     req,
-                    file,
-                    file_path,
+                    *cached,
+                    cache_path,
                     Some(&updated),
-                    Some(*metadata),
                 )
                 .await,
             ));
@@ -2320,7 +2271,7 @@ async fn serve_new_file_worker(
                 &cd,
                 warn_on_override,
                 (body, body_content_length),
-                (outfile, outpath),
+                (outfile.into_tokio(), outpath),
                 dbarrier,
                 resume_offset,
                 (upstream_request_sent, head_timing.head_at),
@@ -2372,7 +2323,7 @@ pub(crate) async fn process_cache_request(
 ) -> Response<ProxyCacheBody> {
     let cache_path = conn_details.cache_file_path();
 
-    match open_cached_file_inline(&cache_path) {
+    match CacheFile::open_read_inline(&cache_path) {
         Ok(file) => {
             conn_details.refresh_origin();
 
@@ -2393,7 +2344,12 @@ pub(crate) async fn process_cache_request(
                     // freshness, in `serve_volatile_file`.
                     conn_details.count_lookup(LookupOutcome::Hit);
                     note_cached_index_touch(&conn_details, req.uri().path(), &cache_path);
-                    serve_cached_file(conn_details, &req, file, cache_path, None, None).await
+                    match file.into_regular(&cache_path) {
+                        Ok(cached) => {
+                            serve_cached_file(conn_details, &req, cached, cache_path, None).await
+                        }
+                        Err(CacheAccessFailure(_)) => cache_access_failure(),
+                    }
                 }
             }
         }

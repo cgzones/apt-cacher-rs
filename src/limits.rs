@@ -328,7 +328,7 @@ pub(crate) fn decompressed_limit(compressed_size: Option<NonZero<u64>>) -> NonZe
 /// (cleanup's hyper-less fetch, which reads the whole body anyway).
 #[derive(Debug)]
 pub(crate) enum PackagesInput {
-    File(tokio::fs::File),
+    File(std::fs::File),
     #[cfg_attr(
         all(feature = "hyper", not(test)),
         expect(
@@ -347,7 +347,7 @@ enum InputReader {
 impl From<PackagesInput> for InputReader {
     fn from(input: PackagesInput) -> Self {
         match input {
-            PackagesInput::File(file) => Self::File(file),
+            PackagesInput::File(file) => Self::File(tokio::fs::File::from_std(file)),
             PackagesInput::Bytes(bytes) => Self::Bytes(io::Cursor::new(bytes)),
         }
     }
@@ -385,20 +385,20 @@ impl AsyncRead for InputReader {
 /// first, and this layer holds the bytes actually read to the same bound,
 /// since a decoder does work per input byte that yields no output (xz's
 /// empty blocks), which no output cap sees.
-pub(crate) async fn packages_reader(
+pub(crate) fn packages_reader(
     input: PackagesInput,
     compression: PackagesCompression,
     limit: NonZero<u64>,
     buffer_size: usize,
 ) -> Box<dyn AsyncBufRead + Unpin + Send> {
     let input_cap = packages_file_cap(compression);
-    wrap_packages(input, compression, limit, input_cap, buffer_size).await
+    wrap_packages(input, compression, limit, input_cap, buffer_size)
 }
 
 /// [`packages_reader`] with the compressed-input cap as a parameter, so the
 /// tests can cross it without a 128 MiB fixture. Raw input has no
 /// compressed side; `limit` bounds it.
-async fn wrap_packages(
+fn wrap_packages(
     input: PackagesInput,
     compression: PackagesCompression,
     limit: NonZero<u64>,
@@ -416,7 +416,7 @@ async fn wrap_packages(
             } else {
                 xz_decoder
             };
-            let input = LimitedReader::compressed(blocking_input(input).await, input_cap);
+            let input = LimitedReader::compressed(blocking_input(input), input_cap);
             Box::new(tokio::io::BufReader::with_capacity(
                 buffer_size,
                 LimitedReader::decompressed(decoder(input), limit),
@@ -427,9 +427,9 @@ async fn wrap_packages(
 
 /// `input` as the blocking reader a decode task reads (see
 /// [`crate::blocking_decoder`]).
-async fn blocking_input(input: PackagesInput) -> Box<dyn io::Read + Send> {
+fn blocking_input(input: PackagesInput) -> Box<dyn io::Read + Send> {
     match input {
-        PackagesInput::File(file) => Box::new(file.into_std().await),
+        PackagesInput::File(file) => Box::new(file),
         PackagesInput::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
     }
 }
@@ -480,7 +480,7 @@ mod tests {
                         PackagesCompression::Raw,
                         MAX_DECOMPRESSED_PACKAGES_SIZE,
                         1024,
-                    ).await;
+                    );
                     loop {
                         let len = reader.fill_buf().await.expect("read memory index").len();
                         if len == 0 {
@@ -570,23 +570,18 @@ mod tests {
         compression: PackagesCompression,
         input_cap: u64,
     ) -> io::Result<Vec<u8>> {
+        use std::io::{Seek as _, Write as _};
         use tokio::io::AsyncReadExt as _;
-        let file = tempfile::tempfile().expect("temp file");
-        let mut file = tokio::fs::File::from_std(file);
-        tokio::io::AsyncWriteExt::write_all(&mut file, encoded)
-            .await
-            .expect("write fixture");
-        tokio::io::AsyncSeekExt::rewind(&mut file)
-            .await
-            .expect("rewind fixture");
+        let mut file = tempfile::tempfile().expect("temp file");
+        file.write_all(encoded).expect("write fixture");
+        file.rewind().expect("rewind fixture");
         let mut reader = wrap_packages(
             PackagesInput::File(file),
             compression,
             MAX_DECOMPRESSED_PACKAGES_SIZE,
             NonZero::new(input_cap).expect("non-zero cap"),
             1024,
-        )
-        .await;
+        );
         let mut out = Vec::new();
         reader.read_to_end(&mut out).await.map(|_| out)
     }

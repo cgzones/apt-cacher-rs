@@ -1250,7 +1250,7 @@ pub(crate) type PrepareStep = fn(&std::fs::File, &Path);
 pub(crate) struct FinishedCacheFile {
     /// The open descriptor: the job's `fstat`, and the read the verification
     /// may need.
-    file: tokio::fs::File,
+    file: std::fs::File,
     /// The digest the download computed incrementally over the bytes it
     /// wrote, when it could; spares `verify_temp_file` the re-read. `None`
     /// from every path that cannot produce one -- the zero-copy splice loop
@@ -1264,20 +1264,16 @@ pub(crate) struct FinishedCacheFile {
 }
 
 impl FinishedCacheFile {
+    /// `file` must have been flushed after its last write: the flush is
+    /// what reports a failed write, and it joins the write, so the
+    /// conversion here waits out no in-flight operation.
     #[cfg(feature = "hyper")]
-    pub(crate) async fn flush(
-        mut file: tokio::fs::File,
-        path: &Path,
-    ) -> Result<Self, crate::transfer_error::CacheError> {
-        use tokio::io::AsyncWriteExt as _;
-        file.flush().await.map_err(|err| {
-            crate::transfer_error::CacheError::counted_io("flush cache file for commit", path, err)
-        })?;
-        Ok(Self {
-            file,
+    pub(crate) async fn from_flushed(file: tokio::fs::File) -> Self {
+        Self {
+            file: file.into_std().await,
             digest: None,
             prepare: None,
-        })
+        }
     }
 
     #[cfg(feature = "splice")]
@@ -1287,7 +1283,7 @@ impl FinishedCacheFile {
     ) -> Self {
         let (file, digest) = writer.into_parts();
         Self {
-            file,
+            file: file.into_std(),
             digest,
             prepare: Some(prepare),
         }
@@ -1357,9 +1353,6 @@ pub(crate) async fn verify_and_rename(
         digest: streamed,
         prepare,
     } = finished;
-    // No blocking hop: the file is idle, so this only waits out an in-flight
-    // operation that cannot exist.
-    let file = file.into_std().await;
     // For the rename-failure line of a job that died with the guard.
     let temp_path = guard.clone();
 
@@ -2433,15 +2426,13 @@ async fn ingest_packages_file(
     })
     .await
     .map_err(std::io::Error::other)??;
-    let file = tokio::fs::File::from_std(file);
     limits::check_packages_file_size(compression, compressed_size)?;
     let reader = limits::packages_reader(
         limits::PackagesInput::File(file),
         compression,
         limits::decompressed_limit(NonZero::new(compressed_size)),
         buffer_size,
-    )
-    .await;
+    );
 
     let mut stanzas = StanzaStream::new(
         reader,

@@ -180,15 +180,7 @@ async fn reduce_against(
         now: _,
     } = ctx.mirror_ctx;
 
-    let index = match fetch_packages(
-        &plan.mirror,
-        &plan.base_uri,
-        &plan.debname,
-        appstate,
-        config.buffer_size,
-    )
-    .await
-    {
+    let index = match fetch_packages(&plan.mirror, &plan.base_uri, &plan.debname, appstate).await {
         Ok(index) => index,
         Err(failure) => return Ok(ReduceOutcome::FetchFailed(failure)),
     };

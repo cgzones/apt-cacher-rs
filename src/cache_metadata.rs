@@ -55,7 +55,7 @@ use hashbrown::{Equivalent, HashMap, HashSet};
 use crate::{
     cache_layout::{CacheEntryKeyRef, CacheLayout},
     deb_mirror::Mirror,
-    fs_open::touch_volatile_mtime,
+    fs_open::{CacheFile, RegularCacheFile, touch_volatile_mtime},
     http_etag::{ETag, MAX_ETAG_LEN, is_valid_etag},
     http_last_modified::LastModified,
     http_range::HttpDate,
@@ -129,13 +129,13 @@ impl UpstreamMetadata {
 /// Absent fields retain the values of the selected stored representation.
 pub(crate) fn revalidate(
     key: CacheEntryKeyRef<'_>,
-    file: &tokio::fs::File,
+    cached: &RegularCacheFile,
     path: &Path,
-    metadata: &std::fs::Metadata,
     update: UpstreamMetadata,
 ) -> (Arc<UpstreamMetadata>, Renewal) {
+    let file = cached.file();
     let xattrs = xattr_helpers::xattr_supported();
-    let has_birth_time = metadata.created().is_ok();
+    let has_birth_time = cached.metadata().created().is_ok();
     let refresh = || {
         let stored = store().resolve(&key, file, path);
         let updated = Arc::new(UpstreamMetadata {
@@ -145,13 +145,7 @@ pub(crate) fn revalidate(
                 .or_else(|| stored.last_modified.clone()),
         });
         if xattrs {
-            write_upstream_metadata_blocking(
-                &xattr_helpers::XattrFile(file),
-                path,
-                &updated,
-                None,
-                TargetFile::Resumed,
-            );
+            write_upstream_metadata_blocking(file, path, &updated, None, TargetFile::Resumed);
         }
         store().set(&key, Arc::clone(&updated));
         let renewal = if has_birth_time {
@@ -191,7 +185,7 @@ pub(crate) enum TargetFile {
 /// file whose download published `None`.
 #[cfg(any(feature = "splice", test))]
 pub(crate) fn write_upstream_metadata(
-    file: &tokio::fs::File,
+    file: &CacheFile,
     display_path: &Path,
     meta: &UpstreamMetadata,
     expected_size: Option<u64>,
@@ -201,13 +195,7 @@ pub(crate) fn write_upstream_metadata(
         return;
     }
     tokio::task::block_in_place(|| {
-        write_upstream_metadata_blocking(
-            &xattr_helpers::XattrFile(file),
-            display_path,
-            meta,
-            expected_size,
-            target,
-        );
+        write_upstream_metadata_blocking(file, display_path, meta, expected_size, target);
     });
 }
 
@@ -502,7 +490,7 @@ impl CacheMetadataStore {
     pub(crate) fn resolve(
         &self,
         key: &CacheEntryKeyRef<'_>,
-        file: &tokio::fs::File,
+        file: &CacheFile,
         path: &Path,
     ) -> Arc<UpstreamMetadata> {
         if let Some(entry) = self.inner.read().map.get(key) {
@@ -516,7 +504,6 @@ impl CacheMetadataStore {
         // resolve.
         let (etag_res, last_modified_res) = if xattr_helpers::xattr_supported() {
             tokio::task::block_in_place(|| {
-                let file = &xattr_helpers::XattrFile(file);
                 (
                     xattr_helpers::try_read::<ETag>(file, path),
                     xattr_helpers::try_read::<LastModified>(file, path),
@@ -623,25 +610,19 @@ pub(crate) fn store() -> &'static CacheMetadataStore {
 mod tests {
     use std::path::PathBuf;
 
-    use tokio::fs::File;
-
     use super::*;
     use crate::cache_layout::CacheEntryKey;
     use crate::config::ClientHost;
     use crate::deb_mirror::MirrorKind;
     use crate::xattr_helpers::tests::supports_user_xattrs;
 
-    fn write_etag(file: &File, path: &Path, etag: &str) {
-        xattr_helpers::write(
-            &xattr_helpers::XattrFile(file),
-            path,
-            &ETag::parse(etag).expect("valid ETag"),
-        );
+    fn write_etag(file: &CacheFile, path: &Path, etag: &str) {
+        xattr_helpers::write(file, path, &ETag::parse(etag).expect("valid ETag"));
     }
 
-    fn write_last_modified(file: &File, path: &Path, value: &str) {
+    fn write_last_modified(file: &CacheFile, path: &Path, value: &str) {
         xattr_helpers::write(
-            &xattr_helpers::XattrFile(file),
+            file,
             path,
             &LastModified::parse(value).expect("valid HTTP-date"),
         );
@@ -660,17 +641,17 @@ mod tests {
         }
     }
 
-    async fn fixture_file() -> (tempfile::TempDir, File, PathBuf) {
+    fn fixture_file() -> (tempfile::TempDir, CacheFile, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("probe.deb");
-        let file = File::create(&path).await.expect("create file");
-        (dir, file, path)
+        let file = std::fs::File::create(&path).expect("create file");
+        (dir, file.into(), path)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn resolve_misses_then_caches() {
         let store = CacheMetadataStore::new();
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
         }
@@ -691,7 +672,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn write_upstream_metadata_persists_what_resolve_reads() {
         let store = CacheMetadataStore::new();
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
         }
@@ -708,14 +689,14 @@ mod tests {
             "the published value is what was persisted"
         );
         assert_eq!(
-            xattr_helpers::read::<ExpectedSize>(&xattr_helpers::XattrFile(&file), &path),
+            xattr_helpers::read::<ExpectedSize>(&file, &path),
             Some(ExpectedSize(4096))
         );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn write_upstream_metadata_removes_validators_the_download_lacks() {
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
         }
@@ -726,15 +707,15 @@ mod tests {
         write_upstream_metadata(&file, &path, &meta, Some(4096), TargetFile::Resumed);
 
         assert!(
-            xattr_helpers::read::<ETag>(&xattr_helpers::XattrFile(&file), &path).is_none(),
+            xattr_helpers::read::<ETag>(&file, &path).is_none(),
             "the first attempt's ETag must not outlive a download without one"
         );
         assert!(
-            xattr_helpers::read::<LastModified>(&xattr_helpers::XattrFile(&file), &path).is_none(),
+            xattr_helpers::read::<LastModified>(&file, &path).is_none(),
             "the first attempt's Last-Modified must not outlive a download without one"
         );
         assert_eq!(
-            xattr_helpers::read::<ExpectedSize>(&xattr_helpers::XattrFile(&file), &path),
+            xattr_helpers::read::<ExpectedSize>(&file, &path),
             Some(ExpectedSize(4096))
         );
     }
@@ -742,7 +723,7 @@ mod tests {
     /// A value planted anyway survives, which is how the skip shows.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn write_upstream_metadata_skips_removals_on_a_new_file() {
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
         }
@@ -752,7 +733,7 @@ mod tests {
         write_upstream_metadata(&file, &path, &meta, None, TargetFile::New);
 
         assert_eq!(
-            xattr_helpers::read::<ETag>(&xattr_helpers::XattrFile(&file), &path),
+            xattr_helpers::read::<ETag>(&file, &path),
             ETag::parse("\"planted\""),
             "no removal is attempted on a new file"
         );
@@ -801,16 +782,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn write_upstream_metadata_without_size_leaves_no_expected_size() {
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         let meta = UpstreamMetadata::from_upstream(Some("\"abc\""), None);
         write_upstream_metadata(&file, &path, &meta, None, TargetFile::New);
-        assert_eq!(
-            xattr_helpers::read::<ExpectedSize>(&xattr_helpers::XattrFile(&file), &path),
-            None
-        );
-        assert!(
-            xattr_helpers::read::<LastModified>(&xattr_helpers::XattrFile(&file), &path).is_none()
-        );
+        assert_eq!(xattr_helpers::read::<ExpectedSize>(&file, &path), None);
+        assert!(xattr_helpers::read::<LastModified>(&file, &path).is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -825,7 +801,7 @@ mod tests {
             &key.as_ref(),
             Arc::new(UpstreamMetadata::from_upstream(Some("\"new\""), None)),
         );
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         let entry = store.resolve(&key.as_ref(), &file, &path);
         assert_eq!(entry.etag.as_deref(), Some("\"new\""));
     }
@@ -848,7 +824,7 @@ mod tests {
         );
         assert_eq!(store.len(), 2, "the layout discriminates the two entries");
 
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         assert_eq!(
             store
                 .resolve(&pool_key.as_ref(), &file, &path)
@@ -880,7 +856,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_borrowed_key_finds_the_entry_it_populated() {
         let store = CacheMetadataStore::new();
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         let key = fixture_key();
 
         let cold = store.resolve(&key.as_ref(), &file, &path);
@@ -988,7 +964,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn invalidate_makes_resolve_re_read_the_xattrs() {
         let store = CacheMetadataStore::new();
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
         }
@@ -1017,7 +993,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn negative_caching_for_absent_xattrs() {
         let store = CacheMetadataStore::new();
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         let key = fixture_key();
         let entry = store.resolve(&key.as_ref(), &file, &path);
         assert!(entry.etag.is_none());
@@ -1030,7 +1006,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_xattrs_do_not_require_a_blocking_runtime() {
-        let (_dir, file, path) = fixture_file().await;
+        let (_dir, file, path) = fixture_file();
         xattr_helpers::disable_xattr_support();
         let meta =
             UpstreamMetadata::from_upstream(Some("\"abc\""), Some("Thu, 01 Jan 1970 00:00:00 GMT"));

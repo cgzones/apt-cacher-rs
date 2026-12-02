@@ -1,14 +1,18 @@
 //! Cache-filesystem access primitives: symlink-refusing opens and stats,
 //! and the per-file kernel hints (readahead, volatile mtime touch) that every
-//! serve path applies.
+//! serve path applies. An async caller holds an open cache file as a
+//! [`CacheFile`], which exposes the descriptor only and is converted for
+//! body I/O.
 //!
 //! The `*nofollow*_options()` helpers are the clippy `disallowed-methods`
 //! blessed construction sites for [`NoFollowOptions`]. Its private options
-//! cannot be extracted or have their `custom_flags` overwritten, so both
-//! [`NoFollowOptions::open`] and [`NoFollowOptions::open_async`] always refuse
-//! a symlink at the final component.
+//! cannot be extracted or have their `custom_flags` overwritten, so every
+//! open through these options refuses a symlink at the final component.
 
-use std::path::Path;
+use std::{
+    os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
+    path::Path,
+};
 
 use tracing::error;
 
@@ -77,16 +81,82 @@ impl NoFollowOptions {
     pub(crate) fn open(&self, path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
         self.0.open(path)
     }
+}
 
-    pub(crate) async fn open_async(
-        &self,
-        path: impl AsRef<Path>,
-    ) -> std::io::Result<tokio::fs::File> {
-        tokio::fs::OpenOptions::from(self.0.clone())
-            .open(path)
-            .await
+/// An open cache file owned by an async task, which hands out only its
+/// descriptor.
+///
+/// Deliberately implements none of `Read`/`Write`/`Seek` and offers no
+/// borrow of the inner file, so no body I/O can run on a runtime worker by
+/// accident: such I/O goes through [`Self::into_tokio`]. A splice build can
+/// also consume the file inside a blocking job (`into_std`).
+///
+/// Holding one permits no inline syscall by itself. Each operation on the
+/// descriptor states its own requirement: xattr access and
+/// [`touch_volatile_mtime`] can wait on the filesystem and belong in the
+/// caller's `block_in_place` section (`xattr_helpers`' module doc).
+#[derive(Debug)]
+pub(crate) struct CacheFile(std::fs::File);
+
+impl CacheFile {
+    /// Open a cache file for reading on the calling thread, for a cache hit.
+    ///
+    /// Through [`tokio::fs`] the `openat` is a blocking-pool round trip on
+    /// every hit, where the call itself resolves a hot dentry in about a
+    /// microsecond. `block_in_place` would not save the handoff: it moves
+    /// the worker's core to another thread through the same blocking pool.
+    /// `O_NONBLOCK` keeps a FIFO planted at the path from blocking the
+    /// worker in `open`; [`Self::into_regular`] rejects every non-regular
+    /// file afterwards.
+    pub(crate) fn open_read_inline(path: &Path) -> std::io::Result<Self> {
+        nofollow_nonblock_options().read(true).open(path).map(Self)
+    }
+
+    /// [`Self::open_read_inline`] on a blocking thread, for a path that is
+    /// not known to be hot.
+    pub(crate) async fn open_read(path: &Path) -> std::io::Result<Self> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || Self::open_read_inline(&path)).await?
+    }
+
+    #[must_use]
+    pub(crate) fn into_tokio(self) -> tokio::fs::File {
+        tokio::fs::File::from_std(self.0)
+    }
+
+    /// For a blocking job only.
+    #[cfg(any(feature = "splice", test))]
+    #[must_use]
+    pub(crate) fn into_std(self) -> std::fs::File {
+        self.0
     }
 }
+
+impl From<std::fs::File> for CacheFile {
+    fn from(file: std::fs::File) -> Self {
+        Self(file)
+    }
+}
+
+impl From<std::os::fd::OwnedFd> for CacheFile {
+    fn from(fd: std::os::fd::OwnedFd) -> Self {
+        Self(fd.into())
+    }
+}
+
+impl AsFd for CacheFile {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl AsRawFd for CacheFile {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl xattr::FileExt for CacheFile {}
 
 pub(crate) fn nofollow_options() -> NoFollowOptions {
     NoFollowOptions::new(0)
@@ -103,21 +173,6 @@ pub(crate) fn nofollow_options() -> NoFollowOptions {
 /// narrows the race, it does not close it.
 pub(crate) fn nofollow_nonblock_options() -> NoFollowOptions {
     NoFollowOptions::new(nix::libc::O_NONBLOCK)
-}
-
-/// Open a cache file for reading on the calling thread, for a cache hit.
-///
-/// Through [`tokio::fs`] the `openat` is a blocking-pool round trip on every
-/// hit, where the call itself resolves a hot dentry in about a microsecond.
-/// `block_in_place` would not save the handoff: it moves the worker's core
-/// to another thread through the same blocking pool. `O_NONBLOCK` keeps a
-/// FIFO planted at the path from blocking the worker in `open`; callers
-/// reject every non-regular file after the `fstat`.
-pub(crate) fn open_cached_file_inline(path: &Path) -> std::io::Result<tokio::fs::File> {
-    nofollow_nonblock_options()
-        .read(true)
-        .open(path)
-        .map(tokio::fs::File::from_std)
 }
 
 /// Whether a failed syscall on a cache path failed because something other
@@ -150,67 +205,22 @@ pub(crate) fn count_cache_failure(err: &std::io::Error) {
 #[derive(Debug)]
 pub(crate) struct CacheAccessFailure(pub(crate) Logged);
 
-/// `statx` an already-open file without the blocking-pool round trip that
-/// `tokio::fs::File::metadata` pays on every cache hit.
-///
-/// It must stay a `statx`, not an `fstat`: `cache_file_http_date` reads
-/// `Metadata::created()` (btime) and only falls back to mtime, while
-/// [`touch_volatile_mtime`] repurposes mtime as "last revalidated".
-/// `fstat(2)` carries no btime and nix (as of 0.32) wraps no `statx`, so the fd is
-/// borrowed into a `std::fs::File` and std's own `statx` is used.
-fn borrowed_metadata(file: &tokio::fs::File) -> std::io::Result<std::fs::Metadata> {
-    with_borrowed_std(file, |std_file| {
-        borrowed_metadata_with(|| std_file.metadata())
-    })
-}
-
-/// Run `op` on a `std::fs::File` view of `file`'s descriptor, for the std
-/// calls tokio would route through its blocking pool (or, like `statx`,
-/// does not offer at all) -- without the `into_std()` / `from_std()`
-/// round trip, which waits for the file's in-flight operation and
-/// reallocates tokio's state.
-fn with_borrowed_std<T>(file: &tokio::fs::File, op: impl FnOnce(&std::fs::File) -> T) -> T {
-    use std::mem::ManuallyDrop;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
-
-    // SAFETY: `file` owns the descriptor and outlives this borrow, and
-    // `ManuallyDrop` keeps the wrapper from closing it on drop, so the
-    // borrowed `File` never takes ownership of the fd.
-    let borrowed = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(file.as_raw_fd()) });
-    op(&borrowed)
-}
-
-/// The EINTR retry of [`borrowed_metadata`], separated from the `unsafe` fd
-/// borrow so a test can drive the loop with an injected `stat`: an interrupted
-/// `statx` is not reproducible on demand.
-fn borrowed_metadata_with(
-    mut stat: impl FnMut() -> std::io::Result<std::fs::Metadata>,
-) -> std::io::Result<std::fs::Metadata> {
+/// Inspect the open inode through std's birth-time-aware stat. Volatile
+/// entries with a birth time use it for the content date and mtime for freshness.
+/// Counts failures and leaves reporting to the caller.
+pub(crate) fn regular_file_metadata_typed(
+    file: &CacheFile,
+    path: &Path,
+    operation: &'static str,
+) -> Result<std::fs::Metadata, CacheError> {
     // A signal delivered mid-`statx` is not a cache anomaly: retry it here so
     // no caller has to carry an EINTR arm of its own.
-    loop {
-        match stat() {
+    let metadata = loop {
+        match file.0.metadata() {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            other => return other,
+            other => break other,
         }
-    }
-}
-
-/// Counts the failure; the caller reports the returned error, which retains
-/// the operation and path.
-pub(crate) fn regular_file_metadata_typed(
-    file: &tokio::fs::File,
-    path: &Path,
-    operation: &'static str,
-) -> Result<std::fs::Metadata, CacheError> {
-    validate_regular_metadata(borrowed_metadata(file), path, operation)
-}
-
-fn validate_regular_metadata(
-    metadata: std::io::Result<std::fs::Metadata>,
-    path: &Path,
-    operation: &'static str,
-) -> Result<std::fs::Metadata, CacheError> {
+    };
     match metadata {
         Ok(md) if md.file_type().is_file() => Ok(md),
         Ok(_) => {
@@ -224,41 +234,66 @@ fn validate_regular_metadata(
     }
 }
 
-/// [`regular_file_metadata_typed`] for callers that return an already-logged
-/// cache failure.
-pub(crate) fn regular_file_metadata(
-    file: &tokio::fs::File,
-    path: &Path,
-) -> Result<std::fs::Metadata, CacheAccessFailure> {
-    regular_file_metadata_typed(file, path, "inspect cache file").map_err(|err| {
-        CacheAccessFailure(Logged::error(format_args!(
-            "Cache access failed; refusing to serve the file:  {}",
-            ErrorReport(&err)
-        )))
-    })
+/// An open cache file that passed the regular-file check, with the stat that
+/// proved it: what a serve path reads its size and dates from. The metadata
+/// is the open inode's at that moment; a file still being written is stat'ed
+/// again for its size ([`regular_file_metadata_typed`]).
+#[derive(Debug)]
+pub(crate) struct RegularCacheFile {
+    file: CacheFile,
+    metadata: std::fs::Metadata,
+}
+
+impl RegularCacheFile {
+    #[must_use]
+    pub(crate) fn file(&self) -> &CacheFile {
+        &self.file
+    }
+
+    #[must_use]
+    pub(crate) fn metadata(&self) -> &std::fs::Metadata {
+        &self.metadata
+    }
+
+    #[must_use]
+    pub(crate) fn into_tokio(self) -> tokio::fs::File {
+        self.file.into_tokio()
+    }
+}
+
+impl CacheFile {
+    /// Stat the open inode and refuse anything but a regular file. Counts
+    /// the failure and leaves reporting to the caller.
+    pub(crate) fn into_regular_typed(
+        self,
+        path: &Path,
+        operation: &'static str,
+    ) -> Result<RegularCacheFile, CacheError> {
+        let metadata = regular_file_metadata_typed(&self, path, operation)?;
+        Ok(RegularCacheFile {
+            file: self,
+            metadata,
+        })
+    }
+
+    /// [`Self::into_regular_typed`] for callers that return an
+    /// already-logged cache failure.
+    pub(crate) fn into_regular(self, path: &Path) -> Result<RegularCacheFile, CacheAccessFailure> {
+        self.into_regular_typed(path, "inspect cache file")
+            .map_err(|err| {
+                CacheAccessFailure(Logged::error(format_args!(
+                    "Cache access failed; refusing to serve the file:  {}",
+                    ErrorReport(&err)
+                )))
+            })
+    }
 }
 
 /// Renew a volatile inode with birth time. The caller owns the blocking
 /// section and preserves mtime on filesystems where it dates the content.
-///
-/// `futimens` runs on the descriptor directly, not through
-/// `tokio::fs::File::set_modified` (tokio >= 1.54): that one is a
-/// blocking-pool round trip, and on a journaling filesystem the timestamp
-/// write can block, so it belongs in the caller's blocking section.
-pub(crate) fn touch_volatile_mtime(file: &tokio::fs::File, display_path: &Path) -> Renewal {
+pub(crate) fn touch_volatile_mtime(file: &CacheFile, display_path: &Path) -> Renewal {
     use nix::sys::{stat::futimens, time::TimeSpec};
-    renew_volatile_mtime(display_path, || {
-        futimens(file, &TimeSpec::UTIME_OMIT, &TimeSpec::UTIME_NOW).map_err(std::io::Error::from)
-    })
-}
-
-/// The syscall is a parameter so a test can exercise a failed timestamp
-/// write on any test host.
-fn renew_volatile_mtime(
-    display_path: &Path,
-    update: impl FnOnce() -> std::io::Result<()>,
-) -> Renewal {
-    match update() {
+    match futimens(file, &TimeSpec::UTIME_OMIT, &TimeSpec::UTIME_NOW) {
         Ok(()) => Renewal::Renewed,
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
@@ -283,11 +318,7 @@ const SEQUENTIAL_HINT_MIN_SIZE: u64 = 256 * 1024;
 /// `transfer_size` is the number of bytes about to be read (`u64::MAX` when
 /// unknown, e.g. a still-growing download); small transfers skip the syscall.
 /// Failure is non-fatal.
-pub(crate) fn hint_sequential_read(
-    file: impl std::os::fd::AsFd,
-    transfer_size: u64,
-    display_path: &Path,
-) {
+pub(crate) fn hint_sequential_read(file: impl AsFd, transfer_size: u64, display_path: &Path) {
     use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
 
     if transfer_size < SEQUENTIAL_HINT_MIN_SIZE {
@@ -313,7 +344,7 @@ pub(crate) fn hint_sequential_read(
 /// this, one pass streams every file through the page cache and evicts the
 /// hot serving set. Deliberately NOT used at commit time, where the file was
 /// just written and may be served within milliseconds. Failure is non-fatal.
-pub(crate) fn release_page_cache(file: impl std::os::fd::AsFd, display_path: &Path) {
+pub(crate) fn release_page_cache(file: impl AsFd, display_path: &Path) {
     use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
 
     // Offset 0, length 0: the whole file, per posix_fadvise(2).
@@ -360,22 +391,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_nofollow_options_refuse_a_symlink_with_eloop() {
+    async fn open_read_refuses_a_symlink_with_eloop() {
         let dir = tempfile::tempdir().expect("tempdir");
         let link = planted_symlink(dir.path());
 
-        for mut options in [nofollow_options(), nofollow_nonblock_options()] {
-            let err = options
-                .read(true)
-                .open_async(&link)
-                .await
-                .expect_err("O_NOFOLLOW must refuse a symlink at the final component");
-            assert_eq!(
-                err.raw_os_error(),
-                Some(nix::libc::ELOOP),
-                "a refused symlink is recognized by ELOOP"
-            );
-        }
+        let err = CacheFile::open_read(&link)
+            .await
+            .expect_err("O_NOFOLLOW must refuse a symlink at the final component");
+        assert_eq!(
+            err.raw_os_error(),
+            Some(nix::libc::ELOOP),
+            "a refused symlink is recognized by ELOOP"
+        );
     }
 
     #[test]
@@ -447,49 +474,16 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_metadata_retries_an_interrupted_stat() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("stat-me");
-        std::fs::write(&path, b"0123456789").expect("write");
-
-        let mut calls = 0_u32;
-        let meta = borrowed_metadata_with(|| {
-            calls += 1;
-            if calls <= 2 {
-                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-            } else {
-                std::fs::metadata(&path)
-            }
-        })
-        .expect("the third stat succeeds");
-
-        assert_eq!(meta.len(), 10, "the retried call's result is returned");
-        assert_eq!(calls, 3, "both interruptions are retried");
-    }
-
-    #[test]
-    fn borrowed_metadata_returns_a_non_eintr_failure_at_once() {
-        let mut calls = 0_u32;
-        let err = borrowed_metadata_with(|| {
-            calls += 1;
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-        })
-        .expect_err("a non-EINTR failure is not retried");
-
-        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert_eq!(calls, 1, "the first failure is returned");
-    }
-
-    #[test]
-    fn regular_file_metadata_reports_size_without_blocking_pool() {
+    fn into_regular_stats_the_open_inode_with_birth_time() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cached.deb");
         std::fs::write(&path, b"0123456789").expect("write");
-        let file = open_cached_file_inline(&path).expect("open");
+        let file = CacheFile::open_read_inline(&path).expect("open");
         let via_path = std::fs::metadata(&path).expect("path stat");
         std::fs::remove_file(&path).expect("unlink open file");
 
-        let meta = regular_file_metadata(&file, &path).expect("regular file");
+        let cached = file.into_regular(&path).expect("regular file");
+        let meta = cached.metadata();
 
         assert_eq!(meta.len(), 10);
         // Compared against a path-based std stat (the same statx) so the
@@ -498,7 +492,7 @@ mod tests {
         assert_eq!(
             meta.created().is_ok(),
             via_path.created().is_ok(),
-            "regular_file_metadata must stay statx-backed; an fstat(2) loses btime"
+            "the stat must stay statx-backed; an fstat(2) loses btime"
         );
     }
 
@@ -508,9 +502,7 @@ mod tests {
         let path = dir.path().join("fifo");
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
         let file = crate::test_support::fifo_read_timeout(&path, async {
-            nofollow_nonblock_options()
-                .read(true)
-                .open_async(&path)
+            CacheFile::open_read(&path)
                 .await
                 .expect("open fifo without a writer")
         });
@@ -521,15 +513,15 @@ mod tests {
         assert!(err.to_string().contains("fifo"), "path in the error: {err}");
     }
 
-    #[tokio::test]
-    async fn regular_file_metadata_rejects_a_directory() {
+    #[test]
+    fn into_regular_rejects_a_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let file = tokio::fs::File::open(dir.path()).await.expect("open dir");
+        let file = CacheFile::open_read_inline(dir.path()).expect("open dir");
         let before = metrics::CACHE_NON_REGULAR.get();
         let before_io = metrics::CACHE_IO_FAILURE.get();
 
         assert!(
-            regular_file_metadata(&file, dir.path()).is_err(),
+            file.into_regular(dir.path()).is_err(),
             "a directory is not a regular file and must be refused"
         );
         assert_eq!(
@@ -544,12 +536,11 @@ mod tests {
     fn metadata_failure_keeps_path_operation_and_errno_once() {
         use crate::transfer_error::DeliveryFailure;
         let before = metrics::CACHE_IO_FAILURE.get();
-        let error = validate_regular_metadata(
-            Err(std::io::Error::from_raw_os_error(nix::libc::EIO)),
-            Path::new("injected.partial"),
+        let error = CacheError::counted_io(
             "growing-file metadata",
-        )
-        .expect_err("injected stat failure");
+            Path::new("injected.partial"),
+            std::io::Error::from_raw_os_error(nix::libc::EIO),
+        );
         let report = ErrorReport(&error).to_string();
         assert_eq!(report.matches("injected.partial").count(), 1, "{report}");
         assert_eq!(
@@ -560,17 +551,5 @@ mod tests {
         assert_eq!(report.matches("(os error").count(), 1, "{report}");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before + 1);
         assert!(!DeliveryFailure::from(error).is_peer_disconnect());
-    }
-
-    #[test]
-    fn volatile_renewal_reports_the_write_outcome() {
-        let path = Path::new("volatile-index");
-        assert_eq!(renew_volatile_mtime(path, || Ok(())), Renewal::Renewed);
-        assert_eq!(
-            renew_volatile_mtime(path, || {
-                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            }),
-            Renewal::Failed
-        );
     }
 }

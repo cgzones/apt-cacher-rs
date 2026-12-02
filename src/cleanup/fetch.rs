@@ -133,7 +133,6 @@ pub(super) async fn fetch_packages(
     base_uri: &str,
     debname: &DebnameKind<'_>,
     appstate: &AppState,
-    buffer_size: usize,
 ) -> Result<FetchedPackages, FetchFailure> {
     probe_formats(base_uri, |compression, uri| {
         let conn_details = ConnectionDetails {
@@ -147,7 +146,7 @@ pub(super) async fn fetch_packages(
             origin_fields: None,
         };
         let name = Quoted(debname.index_name(compression));
-        fetch_format(conn_details, uri, compression, name, appstate, buffer_size)
+        fetch_format(conn_details, uri, compression, name, appstate)
     })
     .await
 }
@@ -204,14 +203,13 @@ where
 
 #[cfg(feature = "hyper")]
 mod via_hyper {
-    use std::io;
+    use std::io::{self, Seek as _};
     use std::num::NonZero;
 
     use bytes::Buf as _;
     use http::{Method, Request, StatusCode, Uri, header::CACHE_CONTROL};
     use http_body_util::{BodyExt as _, Empty};
     use nix::sys::memfd::{MFdFlags, memfd_create};
-    use nix::unistd::{Whence, lseek};
     use tokio::io::{AsyncWriteExt as _, BufWriter};
     use tracing::{debug, error};
 
@@ -239,7 +237,6 @@ mod via_hyper {
         compression: PackagesCompression,
         name: Quoted<String>,
         appstate: &AppState,
-        buffer_size: usize,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {
         let req = Request::builder()
             .method(Method::GET)
@@ -277,13 +274,8 @@ mod via_hyper {
             .and_then(|s| s.parse::<u64>().ok());
 
         // `packages_body_to_memfd` already logged the cause.
-        let Ok((file, len)) = packages_body_to_memfd(
-            Quoted(name.as_str()),
-            compression,
-            response.body_mut(),
-            buffer_size,
-        )
-        .await
+        let Ok((file, len)) =
+            packages_body_to_memfd(Quoted(name.as_str()), compression, response.body_mut()).await
         else {
             return Err(BODY_FAILURE);
         };
@@ -322,6 +314,9 @@ mod via_hyper {
         TooLarge { max: NonZero<u64> },
     }
 
+    /// How many body bytes go to the memfd per blocking-pool round trip.
+    const MEMFD_WRITE_BATCH: usize = 1024 * 1024;
+
     /// Buffer `body` into `file`, returning the file (rewound to offset 0) and the
     /// number of bytes written.
     ///
@@ -331,11 +326,15 @@ mod via_hyper {
     /// shrink the reference set and over-evict.
     async fn body_to_file(
         body: &mut ProxyCacheBody,
-        file: tokio::fs::File,
+        file: std::fs::File,
         max_bytes: NonZero<u64>,
-        buffer_size: usize,
-    ) -> Result<(tokio::fs::File, u64), PackagesBufferError> {
-        let mut writer = BufWriter::with_capacity(buffer_size, file);
+    ) -> Result<(std::fs::File, u64), PackagesBufferError> {
+        // Through Tokio, so the writes run on the blocking pool: a memfd
+        // write allocates pages and can enter direct reclaim under memory
+        // pressure, which must not stall a runtime worker. The buffer makes
+        // that one pool round trip per batch instead of one per frame.
+        let mut writer =
+            BufWriter::with_capacity(MEMFD_WRITE_BATCH, tokio::fs::File::from_std(file));
 
         let mut written: u64 = 0;
         while let Some(next) = body.frame().await {
@@ -354,11 +353,11 @@ mod via_hyper {
 
         writer.flush().await.map_err(PackagesBufferError::Io)?;
 
-        // This fresh memfd has only been written. Flush has joined its last
-        // write, so its offset can be reset directly before the first read.
-        let memfd = writer.into_inner();
-        lseek(&memfd, 0, Whence::SeekSet).map_err(|err| PackagesBufferError::Io(err.into()))?;
-        Ok((memfd, written))
+        // Flush has joined the last write, so the conversion waits out no
+        // operation and the offset can be reset before the first read.
+        let mut file = writer.into_inner().into_std().await;
+        file.rewind().map_err(PackagesBufferError::Io)?;
+        Ok((file, written))
     }
 
     /// Whether the body ended short of an announced `Content-Length`. `None`
@@ -370,17 +369,16 @@ mod via_hyper {
 
     /// A close-on-exec in-memory file named `name` (the name only shows in
     /// `/proc/<pid>/fd`).
-    fn memfd_file(name: &str) -> nix::Result<tokio::fs::File> {
+    fn memfd_file(name: &str) -> nix::Result<std::fs::File> {
         let fd = memfd_create(name, MFdFlags::MFD_CLOEXEC)?;
-        Ok(tokio::fs::File::from_std(std::fs::File::from(fd)))
+        Ok(std::fs::File::from(fd))
     }
 
     async fn packages_body_to_memfd(
         memfdname: Quoted<&str>,
         compression: PackagesCompression,
         body: &mut ProxyCacheBody,
-        buffer_size: usize,
-    ) -> Result<(tokio::fs::File, u64), PackagesBufferError> {
+    ) -> Result<(std::fs::File, u64), PackagesBufferError> {
         let file = memfd_file(&memfdname).map_err(|err| {
             error!(
                 "Failed to create in-memory file {memfdname} for the Packages index; skipping this mirror's reconcile this cycle:  {}",
@@ -388,7 +386,7 @@ mod via_hyper {
             );
             PackagesBufferError::Memfd(err)
         })?;
-        body_to_file(body, file, packages_file_cap(compression), buffer_size)
+        body_to_file(body, file, packages_file_cap(compression))
             .await
             .inspect_err(|err| {
                 error!(
@@ -404,8 +402,6 @@ mod via_hyper {
 
         use crate::{nonzero, proxy_body::full_body};
 
-        const BUFFER_SIZE: usize = 32 * 1024;
-
         #[test]
         fn body_is_incomplete_only_flags_short_announced_bodies() {
             assert!(!body_is_incomplete(None, 0));
@@ -418,7 +414,7 @@ mod via_hyper {
 
         #[tokio::test]
         async fn packages_body_to_memfd_counts_bytes_and_rewinds() {
-            use tokio::io::AsyncReadExt as _;
+            use std::io::Read as _;
 
             let payload = b"Package: hello\nFilename: pool/main/h/hello/hello_1_amd64.deb\n\n";
             let mut body = full_body(bytes::Bytes::from_static(payload));
@@ -427,7 +423,6 @@ mod via_hyper {
                 Quoted("apt_cacher_rs_test_count"),
                 PackagesCompression::Raw,
                 &mut body,
-                BUFFER_SIZE,
             )
             .await
             .expect("buffer body");
@@ -439,9 +434,8 @@ mod via_hyper {
             );
 
             let mut roundtrip = Vec::new();
-            file.read_to_end(&mut roundtrip)
-                .await
-                .expect("read memfd back");
+            #[expect(clippy::verbose_file_reads, reason = "a memfd has no path to read by")]
+            file.read_to_end(&mut roundtrip).expect("read memfd back");
             assert_eq!(roundtrip, payload, "file must be rewound to offset 0");
         }
 
@@ -450,7 +444,7 @@ mod via_hyper {
             let mut body = full_body(bytes::Bytes::from(vec![b'x'; 4096]));
             let file = memfd_file("apt_cacher_rs_test_over_cap").expect("memfd");
 
-            let err = body_to_file(&mut body, file, nonzero!(1024), BUFFER_SIZE)
+            let err = body_to_file(&mut body, file, nonzero!(1024))
                 .await
                 .expect_err("a body exceeding the cap must error rather than buffer unbounded");
             assert!(
@@ -464,7 +458,7 @@ mod via_hyper {
             let mut body = full_body(bytes::Bytes::from(vec![b'y'; 1024]));
             let file = memfd_file("apt_cacher_rs_test_at_cap").expect("memfd");
 
-            let (_file, written) = body_to_file(&mut body, file, nonzero!(1024), BUFFER_SIZE)
+            let (_file, written) = body_to_file(&mut body, file, nonzero!(1024))
                 .await
                 .expect("a body exactly at the cap must buffer successfully");
             assert_eq!(written, 1024);
@@ -490,7 +484,6 @@ mod via_bridge {
         compression: PackagesCompression,
         name: Quoted<String>,
         _appstate: &AppState,
-        _buffer_size: usize,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {
         Ok(
             match cleanup_index_fetch(&conn_details, &uri, packages_file_cap(compression)).await? {

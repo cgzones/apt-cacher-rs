@@ -28,7 +28,7 @@ use tokio::{
 use tracing::{debug, info};
 
 use crate::error::{ErrorReport, errno_to_io_error};
-use crate::fs_open::hint_sequential_read;
+use crate::fs_open::{CacheFile, hint_sequential_read};
 use crate::guards::{DownloadBarrier, DownloadWriteLease};
 use crate::humanfmt::HumanFmt;
 use crate::index_parser::{HashAlgo, StreamHasher, StreamedDigest};
@@ -265,7 +265,7 @@ pub(super) enum ClientEnd {
 /// A blocking cache write must retain both the descriptor and the permission
 /// to write this partial. On cancellation a job can outlive the async transfer;
 /// its last owner releases the lease only after the descriptor is closed.
-struct CacheFile {
+struct LeasedCacheFd {
     fd: OwnedFd,
     _write_lease: Arc<DownloadWriteLease>,
 }
@@ -279,11 +279,11 @@ pub(super) struct CacheWriter {
 }
 
 pub(super) struct CacheWriterCore {
-    tempfile: tokio::fs::File,
+    tempfile: CacheFile,
     path: CachePath,
     // Duplicate once, before the first write. Blocking jobs retain their own
     // Arc so cancellation cannot close their file or release the write lease.
-    file: Arc<CacheFile>,
+    file: Arc<LeasedCacheFd>,
     file_offset: i64,
     hasher: Option<StreamHasher>,
     /// Some byte of this transfer reached the file (a body prefix or a
@@ -325,12 +325,12 @@ impl<S> std::ops::DerefMut for CacheWriterRef<'_, S> {
     }
 }
 
-/// A writer whose pending bytes and Tokio I/O have both drained. No writable
-/// access escapes this wrapper; only the commit file can be extracted.
+/// A writer whose pending bytes have drained. No writable access escapes
+/// this wrapper; only the commit file can be extracted.
 pub(crate) struct DrainedCacheWriter(CacheWriter);
 
 impl DrainedCacheWriter {
-    pub(crate) fn into_parts(self) -> (tokio::fs::File, Option<StreamedDigest>) {
+    pub(crate) fn into_parts(self) -> (CacheFile, Option<StreamedDigest>) {
         let CacheWriterCore {
             tempfile, hasher, ..
         } = self.0.core;
@@ -357,26 +357,22 @@ pub(super) enum CacheSink {
 
 /// Whether every new byte is available in userspace. Resumed downloads cannot
 /// supply a whole-file digest even in userspace mode.
+#[derive(Clone, Copy)]
 pub(super) enum CacheWriteMode {
     Kernel,
     Userspace(Option<HashAlgo>),
 }
 
 impl CacheWriter {
-    /// Take ownership before the first prefix/body write. Finish any previous
-    /// Tokio I/O once; all subsequent writes use this owner's explicit offset.
-    pub(super) async fn new(
-        mut tempfile: tokio::fs::File,
+    /// Take ownership before the first prefix/body write; all writes use
+    /// this owner's explicit offset.
+    pub(super) fn new(
+        tempfile: CacheFile,
         file_offset: i64,
         mode: CacheWriteMode,
         dbarrier: &DownloadBarrier,
         path: &CachePath,
     ) -> Result<Self, DownloadFailure> {
-        use tokio::io::AsyncWriteExt as _;
-        tempfile
-            .flush()
-            .await
-            .map_err(|err| CacheError::counted_io("prepare splice cache writer", path, err))?;
         let fd = tempfile
             .as_fd()
             .try_clone_to_owned()
@@ -389,7 +385,7 @@ impl CacheWriter {
             core: CacheWriterCore {
                 tempfile,
                 path: path.clone(),
-                file: Arc::new(CacheFile {
+                file: Arc::new(LeasedCacheFd {
                     fd,
                     _write_lease: dbarrier.write_lease(),
                 }),
@@ -402,7 +398,7 @@ impl CacheWriter {
     }
 
     /// Borrow the owned descriptor for explicit-offset reads of the cached prefix.
-    pub(super) fn file(&self) -> &tokio::fs::File {
+    pub(super) fn file(&self) -> &CacheFile {
         &self.tempfile
     }
 
@@ -423,18 +419,10 @@ impl CacheWriter {
         self.write_cache_chunk(buf).await
     }
 
-    /// Land the pending batch and Tokio's buffered file I/O. A failure
-    /// leaves the writer with its owner, to salvage like any body failure.
+    /// Land the pending batch. A failure leaves the writer with its owner,
+    /// to salvage like any body failure.
     pub(super) async fn drain(&mut self) -> Result<Drained, DownloadFailure> {
-        use tokio::io::AsyncWriteExt as _;
         self.flush().await?;
-        self.core.tempfile.flush().await.map_err(|err| {
-            DownloadFailure::from(CacheError::counted_io(
-                "flush splice cache file",
-                &self.core.path,
-                err,
-            ))
-        })?;
         Ok(Drained(()))
     }
 
@@ -1396,7 +1384,7 @@ async fn drive_batches(
 /// a CPU without SHA extensions). A cancelled write takes the hasher with it,
 /// which only drops the streamed digest: the commit then hashes the file.
 async fn pwrite_buf_to_file(
-    file: &Arc<CacheFile>,
+    file: &Arc<LeasedCacheFd>,
     buf: &mut Vec<u8>,
     range: Range<usize>,
     mut offset: i64,
@@ -1739,7 +1727,7 @@ async fn write_client_or_demote<'a>(
 /// [`ClientEnd`] for where it may be awaited.
 fn prepare_file_serve(
     client: &TcpStream,
-    cache_file: &tokio::fs::File,
+    cache_file: &CacheFile,
     cache_path: &CachePath,
     content_start: u64,
     content_length: u64,
@@ -1758,11 +1746,11 @@ fn prepare_file_serve(
 
     // Retain the writer's inode directly: pathname replacement, rename and
     // unlink cannot change which bytes this client receives. Duplicate only
-    // the descriptor, not CacheFile's write lease; a slow reader must not keep
+    // the descriptor, not LeasedCacheFd's write lease; a slow reader must not keep
     // a completed/aborted producer registered. Both sides use explicit offsets
     // (pwrite/splice and sendfile), so sharing the open-file cursor is safe.
     let fd = cache_file.as_fd().try_clone_to_owned()?;
-    let file = tokio::fs::File::from_std(std::fs::File::from(fd));
+    let file = CacheFile::from(fd);
 
     Ok(PreparedFileServe {
         client: client_stream,
@@ -1779,7 +1767,7 @@ fn prepare_file_serve(
 /// Spawning consumes this handoff, so only one task can become its writer.
 struct PreparedFileServe {
     client: TcpStream,
-    file: tokio::fs::File,
+    file: CacheFile,
     cache_path: CachePath,
     content_start: u64,
     content_length: u64,
@@ -1989,7 +1977,7 @@ impl SplicePipes {
 
     async fn salvage_into(
         mut self,
-        cache_file: &Arc<CacheFile>,
+        cache_file: &Arc<LeasedCacheFd>,
         file_offset: &mut i64,
     ) -> std::io::Result<()> {
         drain_pipe_to_file(&self.cache.sink.rx, cache_file, file_offset).await?;
@@ -2439,7 +2427,7 @@ fn range_overlap(
 /// the caller's `.partial` accounting stays exact.
 async fn drain_pipe_to_file(
     rx: &Arc<OwnedFd>,
-    file: &Arc<CacheFile>,
+    file: &Arc<LeasedCacheFd>,
     file_offset: &mut i64,
 ) -> std::io::Result<()> {
     let src = Arc::clone(rx);
@@ -2542,17 +2530,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn demotion_reads_unlinked_volatile_file_without_retaining_the_write_lease() {
         let dir = tempfile::tempdir().unwrap();
-        let (file, path) =
-            crate::partial_file::tokio_tempfile(dir.path().join("volatile").into(), 0o640, None)
-                .await
-                .unwrap();
+        let (file, path) = crate::partial_file::create_scratch_file(
+            dir.path().join("volatile").into(),
+            0o640,
+            None,
+        )
+        .await
+        .unwrap();
         let barrier = cache_barrier(&path).await;
         let lifetime = Arc::downgrade(&barrier.write_lease());
         let receiver = barrier.subscribe();
         let status = Arc::clone(barrier.status());
-        let mut writer = CacheWriter::new(file, 0, CacheWriteMode::Kernel, &barrier, &path)
-            .await
-            .unwrap();
+        let mut writer =
+            CacheWriter::new(file, 0, CacheWriteMode::Kernel, &barrier, &path).unwrap();
         writer.write_prefix(b"prefix-").await.unwrap();
         std::fs::remove_file(&*path).unwrap();
         let (mut peer, client) = crate::test_support::connected_tcp_pair().await;
@@ -2595,9 +2585,9 @@ mod tests {
         Arc::new(fd.as_fd().try_clone_to_owned().unwrap())
     }
 
-    async fn owned_cache_file(scratch: &ScratchFile) -> Arc<CacheFile> {
+    async fn owned_cache_file(scratch: &ScratchFile) -> Arc<LeasedCacheFd> {
         let barrier = cache_barrier(&scratch.path).await;
-        Arc::new(CacheFile {
+        Arc::new(LeasedCacheFd {
             fd: scratch.file.as_fd().try_clone_to_owned().unwrap(),
             _write_lease: barrier.write_lease(),
         })
@@ -2666,8 +2656,7 @@ mod tests {
                 CacheWriteMode::Kernel,
                 &barrier,
                 &scratch.path,
-            )
-            .await;
+            );
             let mut write = Box::pin(writer.write_prefix(b"prefix"));
             assert!(
                 write
@@ -2745,14 +2734,14 @@ mod tests {
     struct ScratchFile {
         _dir: tempfile::TempDir,
         path: CachePath,
-        file: tokio::fs::File,
+        file: CacheFile,
     }
 
     impl ScratchFile {
         fn new() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("salvage.partial");
-            let file = tokio::fs::File::from_std(
+            let file = CacheFile::from(
                 crate::fs_open::nofollow_options()
                     .create_new(true)
                     .read(true)
@@ -2774,16 +2763,14 @@ mod tests {
 
     const HASHED: CacheWriteMode = CacheWriteMode::Userspace(Some(HashAlgo::Sha256));
 
-    async fn writer_at(
-        file: tokio::fs::File,
+    fn writer_at(
+        file: CacheFile,
         offset: i64,
         mode: CacheWriteMode,
         barrier: &DownloadBarrier,
         path: &CachePath,
     ) -> CacheWriter {
-        CacheWriter::new(file, offset, mode, barrier, path)
-            .await
-            .expect("a fresh descriptor duplicates and flushes")
+        CacheWriter::new(file, offset, mode, barrier, path).expect("a fresh descriptor duplicates")
     }
 
     async fn cache_barrier(path: &CachePath) -> DownloadBarrier {
@@ -2817,16 +2804,14 @@ mod tests {
         let status = Arc::clone(barrier.status());
         let mut receiver = barrier.subscribe();
         let lease = Arc::downgrade(&barrier.write_lease());
-        let readonly = tokio::fs::File::from_std(
+        let readonly = CacheFile::from(
             crate::fs_open::nofollow_options()
                 .read(true)
                 .open(&scratch.path)
                 .unwrap(),
         );
         let mut writer =
-            CacheWriter::new(readonly, 0, CacheWriteMode::Kernel, &barrier, &scratch.path)
-                .await
-                .unwrap();
+            CacheWriter::new(readonly, 0, CacheWriteMode::Kernel, &barrier, &scratch.path).unwrap();
         let failure = barrier
             .run(Consequence::CloseConnection, async |_barrier| {
                 writer.write_prefix(b"prefix").await
@@ -2904,8 +2889,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let (_peer, client) = crate::test_support::connected_tcp_pair().await;
 
         // A one-second window that one noted byte fills, far below the rate
@@ -2989,18 +2973,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn resumed_prefix_uses_original_descriptor_and_preserves_cursor() {
         use crate::cache_conditional::ServeParams;
-        use tokio::io::AsyncSeekExt as _;
 
         install_sendfile_config();
         let details = connection_details("writer.deb");
         for replace in [false, true] {
-            let mut scratch = ScratchFile::new();
+            let scratch = ScratchFile::new();
             std::fs::write(&scratch.path, b"0123456789").unwrap();
-            scratch
-                .file
-                .seek(std::io::SeekFrom::Start(3))
-                .await
-                .unwrap();
+            nix::unistd::lseek(&scratch.file, 3, nix::unistd::Whence::SeekSet).unwrap();
             let barrier = cache_barrier(&scratch.path).await;
             let writer = writer_at(
                 scratch.file,
@@ -3008,8 +2987,7 @@ mod tests {
                 CacheWriteMode::Kernel,
                 &barrier,
                 &scratch.path,
-            )
-            .await;
+            );
             std::fs::remove_file(&scratch.path).unwrap();
             if replace {
                 std::fs::write(&scratch.path, b"replacement").unwrap();
@@ -3059,8 +3037,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let (mut peer, mut client) = crate::test_support::connected_tcp_pair().await;
         client.write_all(b"sent").await.unwrap();
         let mut delivered = [0; 4];
@@ -3149,8 +3126,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let (_peer, client) = crate::test_support::connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
@@ -3226,8 +3202,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let xfer = BodyTransfer::new(
             BodyClient::Absent,
             &mut writer,
@@ -3277,8 +3252,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let filter = SpliceRangeFilter { skip: 0, send: 0 };
         let xfer = BodyTransfer::new(
             BodyClient::Absent,
@@ -3335,8 +3309,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let mut view = pipes_view(&mut writer);
         queue_cache(view.pipes_mut(), b"first").await;
         view.flush_if_due().await.unwrap();
@@ -3355,7 +3328,7 @@ mod tests {
         use sha2::Digest as _;
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
-        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path).await;
+        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path);
         writer.write_prefix(b"prefix-").await.unwrap();
         let mut body = b"body".to_vec();
         writer.write_cache_chunk(&mut body).await.unwrap();
@@ -3375,7 +3348,7 @@ mod tests {
         use sha2::Digest as _;
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
-        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path).await;
+        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path);
         let mut view = buffer_view(&mut writer, 7);
         view.buffer_mut().sink.buf.extend_from_slice(b"pending");
         view.buffer_mut().queue(7);
@@ -3410,7 +3383,7 @@ mod tests {
 
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
-        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path).await;
+        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path);
         writer.write_prefix(prefix).await.unwrap();
         let mut view = buffer_view(&mut writer, u64::try_from(body.len()).unwrap());
 
@@ -3484,7 +3457,7 @@ mod tests {
         // The open descriptor's cursor is still zero. Only the writer's
         // explicit resume offset may determine where the prefix lands.
         let barrier = cache_barrier(&scratch.path).await;
-        let mut writer = writer_at(scratch.file, 7, HASHED, &barrier, &scratch.path).await;
+        let mut writer = writer_at(scratch.file, 7, HASHED, &barrier, &scratch.path);
         writer.write_prefix(b"prefix-").await.unwrap();
         writer
             .write_cache_chunk(&mut b"body".to_vec())
@@ -3502,7 +3475,7 @@ mod tests {
 
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
-        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path).await;
+        let mut writer = writer_at(scratch.file, 0, HASHED, &barrier, &scratch.path);
         writer.write_prefix(b"whole body").await.unwrap();
         writer.write_prefix(b"").await.unwrap();
         let drained = writer.drain().await.expect("drained writer");
@@ -3513,31 +3486,6 @@ mod tests {
             digest.digest.as_slice(),
             sha2::Sha256::digest(b"whole body").to_vec()
         );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn cache_writer_waits_for_buffered_writes_before_raw_append() {
-        use tokio::io::AsyncWriteExt as _;
-        let mut scratch = ScratchFile::new();
-        let prefix = vec![b'p'; 128 * 1024];
-        // Deliberately omit flush: entering the writer must wait for this write.
-        scratch.file.write_all(&prefix).await.unwrap();
-        let barrier = cache_barrier(&scratch.path).await;
-        let mut writer = writer_at(
-            scratch.file,
-            i64::try_from(prefix.len()).unwrap(),
-            CacheWriteMode::Kernel,
-            &barrier,
-            &scratch.path,
-        )
-        .await;
-        let mut view = pipes_view(&mut writer);
-        accumulate(view.pipes_mut(), b"tail");
-        view.write_through().await.unwrap();
-        drop(writer);
-        let mut expected = prefix;
-        expected.extend_from_slice(b"tail");
-        assert_eq!(std::fs::read(&scratch.path).unwrap(), expected);
     }
 
     fn pipes_view(writer: &mut CacheWriter) -> CacheWriterRef<'_, SplicePipes> {
@@ -3608,8 +3556,7 @@ mod tests {
             CacheWriteMode::Kernel,
             &barrier,
             &scratch.path,
-        )
-        .await;
+        );
         let (mut peer, client) = crate::test_support::connected_tcp_pair().await;
         let config = crate::config::Config::default();
         let filter = SpliceRangeFilter { skip: 2, send: 10 };

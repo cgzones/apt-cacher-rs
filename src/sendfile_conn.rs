@@ -14,7 +14,11 @@
 //! matching what it has already run and accounted for; the accounting rules
 //! are on `HandoffPlan` and `cache_layout::CacheMiss`.
 
-use std::{io::ErrorKind, os::fd::AsFd as _, sync::Arc};
+use std::{
+    io::ErrorKind,
+    os::fd::{AsFd as _, BorrowedFd},
+    sync::Arc,
+};
 #[cfg(feature = "hyper")]
 use std::{
     pin::Pin,
@@ -70,8 +74,8 @@ use crate::{
     delivery::{Mechanism, Role, ServeOutcome, finish_cached_serve},
     error::{ErrorReport, is_expected_client_end, is_peer_disconnect},
     fs_open::{
-        CacheAccessFailure, count_cache_failure, hint_sequential_read, open_cached_file_inline,
-        regular_file_metadata, regular_file_metadata_typed,
+        CacheAccessFailure, CacheFile, RegularCacheFile, count_cache_failure, hint_sequential_read,
+        regular_file_metadata_typed,
     },
     global_config, global_webif_hosts,
     http_helpers::{
@@ -186,7 +190,6 @@ impl From<SendfileResult> for ZeroCopyResult {
     fn from(value: SendfileResult) -> Self {
         match value {
             SendfileResult::Served(ca) => Self::Served(ca),
-            SendfileResult::Invalid { status, msg } => Self::Invalid { status, msg },
             SendfileResult::Closed => Self::Closed,
         }
     }
@@ -1104,7 +1107,7 @@ async fn try_sendfile_request(
     // hit/miss/refetch counters are bumped exactly here, whether the miss is
     // then fetched by splice below or handed to hyper.
     let cached_file = 'cache_lookup: {
-        let file = match open_cached_file_inline(&cache_path) {
+        let file = match CacheFile::open_read_inline(&cache_path) {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 break 'cache_lookup Err(CacheMiss::NotFound);
@@ -1123,43 +1126,47 @@ async fn try_sendfile_request(
             }
         };
 
-        // A stale volatile file is a cache miss. Keep the metadata for the
-        // serve path so it doesn't fstat a second time.
-        if conn_details.cached_flavor() == CachedFlavor::Volatile {
-            match regular_file_metadata(&file, &cache_path) {
-                Ok(md) => {
-                    if let Err(reason) = check_volatile_hit(&cache_path, &md) {
-                        break 'cache_lookup Err(CacheMiss::StaleVolatile {
-                            reason,
-                            file,
-                            metadata: Box::new(md),
-                        });
-                    }
-                    break 'cache_lookup Ok((file, Some(md)));
-                }
-                Err(CacheAccessFailure(_)) => {
-                    return ZeroCopyResult::Invalid {
-                        status: StatusCode::INTERNAL_SERVER_ERROR,
-                        msg: "Cache Access Failure",
-                    };
-                }
-            }
-        }
-
-        Ok((file, None))
-    };
-
-    let miss = match cached_file {
-        Ok((file, mdata)) => {
-            // A permanent file, or a volatile one inside its freshness window.
+        // A permanent file is a hit once it opens; a volatile one only
+        // inside its freshness window, which its stat decides.
+        let record_hit = || {
             conn_details.count_lookup(LookupOutcome::Hit);
             conn_details.refresh_origin();
             note_cached_index_touch(&conn_details, uri_path, &cache_path);
+        };
+        let volatile = conn_details.cached_flavor() == CachedFlavor::Volatile;
+        if !volatile {
+            record_hit();
+        }
+        let cached = match file.into_regular(&cache_path) {
+            Ok(cached) => cached,
+            Err(CacheAccessFailure(_)) => {
+                return ZeroCopyResult::Invalid {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    msg: "Cache Access Failure",
+                };
+            }
+        };
+        if volatile {
+            // A stale volatile file is a cache miss.
+            if let Err(reason) = check_volatile_hit(&cache_path, cached.metadata()) {
+                break 'cache_lookup Err(CacheMiss::StaleVolatile {
+                    reason,
+                    file: Box::new(cached),
+                });
+            }
+            record_hit();
+        }
 
+        Ok(cached)
+    };
+
+    let miss = match cached_file {
+        Ok(cached) => {
             return serve_file_via_sendfile(
                 conn,
                 &conn_details,
-                (file, mdata, &cache_path),
+                &cached,
+                &cache_path,
                 RangeRequestHeaders::extract(req.headers),
                 None,
             )
@@ -1296,10 +1303,6 @@ fn splice_error_outcome(
 }
 
 pub(crate) enum SendfileResult {
-    Invalid {
-        status: StatusCode,
-        msg: &'static str,
-    },
     Served(ConnectionAction),
     /// See [`ZeroCopyResult::Closed`].
     Closed,
@@ -1308,32 +1311,14 @@ pub(crate) enum SendfileResult {
 pub(crate) async fn serve_file_via_sendfile(
     conn: ClientConn<'_>,
     conn_details: &ConnectionDetails,
-    source: (tokio::fs::File, Option<std::fs::Metadata>, &CachePath),
+    cached: &RegularCacheFile,
+    file_path: &CachePath,
     headers: RangeRequestHeaders<'_>,
     prefetched_upstream_metadata: Option<&cache_metadata::UpstreamMetadata>,
 ) -> SendfileResult {
-    let (file, prefetched_mdata, file_path) = source;
-
-    // The volatile-hit path already fetched (and is_file-validated) the
-    // metadata for its staleness check; don't pay a second fstat here.
-    let mdata = if let Some(m) = prefetched_mdata {
-        m
-    } else {
-        match regular_file_metadata(&file, file_path) {
-            Ok(m) => m,
-            Err(CacheAccessFailure(_)) => {
-                return SendfileResult::Invalid {
-                    status: StatusCode::INTERNAL_SERVER_ERROR,
-                    msg: "Cache Access Failure",
-                };
-            }
-        }
-    };
-
     let cache_info = CacheInfo::resolve(
-        &file,
+        cached,
         file_path,
-        &mdata,
         &conn_details.key(),
         prefetched_upstream_metadata,
     );
@@ -1344,9 +1329,9 @@ pub(crate) async fn serve_file_via_sendfile(
         headers,
         &cache_info,
         ServeSource {
-            file: &file,
+            file: cached.file(),
             path: file_path,
-            size: mdata.len(),
+            size: cached.metadata().len(),
             progress: None,
         },
     )
@@ -1354,7 +1339,7 @@ pub(crate) async fn serve_file_via_sendfile(
 }
 
 struct ServeSource<'a> {
-    file: &'a tokio::fs::File,
+    file: &'a CacheFile,
     path: &'a CachePath,
     /// The representation's full size, which the client's `Range` resolves
     /// against: the file's length, or for a download still in flight the
@@ -1758,14 +1743,13 @@ struct SendfileFds {
 }
 
 impl SendfileFds {
-    fn dup(socket: &TcpStream, file: &tokio::fs::File) -> Result<Self, InternalError> {
+    fn dup(socket: &TcpStream, file: BorrowedFd<'_>) -> Result<Self, InternalError> {
         Ok(Self {
             socket: socket
                 .as_fd()
                 .try_clone_to_owned()
                 .map_err(|err| InternalError::io("dup of socket fd failed", err))?,
             file: file
-                .as_fd()
                 .try_clone_to_owned()
                 .map_err(|err| InternalError::io("dup of file fd failed", err))?,
         })
@@ -1927,8 +1911,8 @@ async fn sendfile_chunk_loop(
 /// A readiness probe must execute the syscall inside `try_io`, so EAGAIN
 /// clears only the readiness tick that the actual syscall observed.
 fn sendfile_once(
-    socket: std::os::fd::BorrowedFd<'_>,
-    file: std::os::fd::BorrowedFd<'_>,
+    socket: BorrowedFd<'_>,
+    file: BorrowedFd<'_>,
     offset: &mut nix::libc::off_t,
     count: usize,
 ) -> std::io::Result<usize> {
@@ -1946,12 +1930,12 @@ fn sendfile_once(
 /// the typed cause, not yet concluded -- the caller owns the delivery.
 pub(crate) async fn async_sendfile(
     socket: &TcpStream,
-    file: &tokio::fs::File,
+    file: &CacheFile,
     offset: u64,
     count: u64,
 ) -> TransferOutcome {
     let mut transferred = 0;
-    match sendfile_transfer(socket, file, offset, count, &mut transferred).await {
+    match sendfile_transfer(socket, file.as_fd(), offset, count, &mut transferred).await {
         Ok(()) => TransferOutcome::complete(transferred),
         Err(failure) => TransferOutcome::aborted(transferred, failure),
     }
@@ -1959,7 +1943,7 @@ pub(crate) async fn async_sendfile(
 
 async fn sendfile_transfer(
     socket: &TcpStream,
-    file: &tokio::fs::File,
+    file: BorrowedFd<'_>,
     offset: u64,
     count: u64,
     progress: &mut u64,
@@ -1996,7 +1980,7 @@ async fn sendfile_transfer(
         )]
         let want = count as usize;
         match socket.try_io(Interest::WRITABLE, || {
-            sendfile_once(socket.as_fd(), file.as_fd(), &mut file_offset, want)
+            sendfile_once(socket.as_fd(), file, &mut file_offset, want)
         }) {
             Ok(0) => {
                 return Err(CacheError::invalid(
@@ -2055,7 +2039,7 @@ async fn sendfile_transfer(
 /// splice demoted-client path which already counted as `REQUESTS_SPLICE`).
 pub(crate) async fn async_sendfile_unfinished(
     socket: &TcpStream,
-    file: &tokio::fs::File,
+    file: &CacheFile,
     file_path: &CachePath,
     content_start: u64,
     content_length: u64,
@@ -2081,7 +2065,7 @@ pub(crate) async fn async_sendfile_unfinished(
 
 async fn sendfile_unfinished_transfer(
     socket: &TcpStream,
-    file: &tokio::fs::File,
+    file: &CacheFile,
     file_path: &CachePath,
     (content_start, content_length): (u64, u64),
     mut receiver: tokio::sync::watch::Receiver<()>,
@@ -2103,7 +2087,7 @@ async fn sendfile_unfinished_transfer(
 
     // One dup pair for the whole transfer, reused across availability
     // windows (each window is one `sendfile_chunk_loop` call).
-    let mut fds = SendfileFds::dup(socket, file)?;
+    let mut fds = SendfileFds::dup(socket, file.as_fd())?;
 
     while remaining > 0 {
         let offset_u64: u64 = file_offset
@@ -2227,7 +2211,8 @@ async fn serve_unfinished_sendfile(
                 return serve_file_via_sendfile(
                     conn,
                     &conn_details,
-                    (file, None, &path),
+                    &file,
+                    &path,
                     headers,
                     meta.as_deref(),
                 )
@@ -2282,20 +2267,14 @@ async fn serve_unfinished_sendfile(
         };
     };
 
-    let metadata = match regular_file_metadata(&file, &file_path) {
-        Ok(m) => m,
-        Err(CacheAccessFailure(_)) => {
-            return ZeroCopyResult::Invalid {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                msg: "Cache Access Failure",
-            };
-        }
-    };
-
     // Late-joiner: use the in-flight metadata captured from the active-
     // downloads status (no xattr reads — the temp file may still be
     // having its xattrs written concurrently).
-    let cache_info = CacheInfo::with_meta(&metadata, &status_meta);
+    let Ok(file) = file.into_regular(&file_path) else {
+        let (status, msg) = JoinFailure::CacheAccess.response_parts();
+        return ZeroCopyResult::Invalid { status, msg };
+    };
+    let cache_info = CacheInfo::with_meta(file.metadata(), &status_meta);
 
     // Range handling uses the total upstream size (not the current partial
     // size on disk).
@@ -2305,7 +2284,7 @@ async fn serve_unfinished_sendfile(
         headers,
         &cache_info,
         ServeSource {
-            file: &file,
+            file: file.file(),
             path: &file_path,
             size: exact_size.get(),
             progress: Some((receiver, dl_status)),

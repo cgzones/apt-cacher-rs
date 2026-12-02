@@ -17,6 +17,7 @@ use tracing::debug;
 
 use crate::cache_layout::{CacheEntryKeyRef, MissReason};
 use crate::cache_metadata;
+use crate::fs_open::RegularCacheFile;
 #[cfg(feature = "sendfile")]
 use crate::http_helpers::find_header;
 use crate::{
@@ -269,9 +270,8 @@ impl CacheInfo {
     /// in-process [`cache_metadata`] cache, lazy-loading xattrs on miss.
     #[must_use]
     pub(crate) fn resolve(
-        file: &tokio::fs::File,
+        cached: &RegularCacheFile,
         file_path: &Path,
-        metadata: &std::fs::Metadata,
         key: &CacheEntryKeyRef<'_>,
         prefetched: Option<&UpstreamMetadata>,
     ) -> Self {
@@ -279,10 +279,10 @@ impl CacheInfo {
         let meta = if let Some(meta) = prefetched {
             meta
         } else {
-            resolved = cache_metadata::store().resolve(key, file, file_path);
+            resolved = cache_metadata::store().resolve(key, cached.file(), file_path);
             &resolved
         };
-        Self::with_meta(metadata, meta)
+        Self::with_meta(cached.metadata(), meta)
     }
 
     /// No xattr/cache lookup happens; a missing upstream `Last-Modified`
@@ -739,18 +739,20 @@ mod tests {
     fn an_empty_prefetched_snapshot_bypasses_the_metadata_store() {
         // The global metadata store is deliberately uninitialized in this test.
         let temp = tempfile::NamedTempFile::new().expect("create temp file");
-        let metadata = temp.as_file().metadata().expect("stat temp file");
-        let file = tokio::fs::File::from_std(temp.reopen().expect("reopen temp file"));
+        let file = crate::fs_open::CacheFile::open_read_inline(temp.path())
+            .expect("reopen temp file")
+            .into_regular(temp.path())
+            .expect("regular file");
+        let metadata = file.metadata();
         let details = crate::test_support::connection_details("cached.deb");
         let info = CacheInfo::resolve(
             &file,
             temp.path(),
-            &metadata,
             &details.key(),
             Some(&UpstreamMetadata::default()),
         );
         assert!(info.file_etag.is_none());
-        assert_eq!(info.last_modified.time(), cache_file_http_date(&metadata));
+        assert_eq!(info.last_modified.time(), cache_file_http_date(metadata));
     }
 
     #[test]

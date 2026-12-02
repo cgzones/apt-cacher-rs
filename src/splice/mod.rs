@@ -54,7 +54,7 @@ use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
 use crate::cache_quota::QuotaExceeded;
 use crate::error::ErrorReport;
-use crate::fs_open::{open_cached_file_inline, regular_file_metadata_typed};
+use crate::fs_open::{CacheFile, RegularCacheFile, regular_file_metadata_typed};
 use crate::guards::{Consequence, DownloadBarrier, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
@@ -163,13 +163,8 @@ async fn serve_volatile_304_via_sendfile(
     client_range: RangeRequestHeaders<'_>,
     mut ibarrier: InitBarrier,
 ) -> Result<SpliceProxyOutcome, SpliceProxyError> {
-    let StaleCopy {
-        file,
-        path,
-        metadata,
-    } = stale;
-    let (updated, renewal) =
-        cache_metadata::revalidate(conn_details.key(), &file, &path, &metadata, update);
+    let StaleCopy { file, path } = stale;
+    let (updated, renewal) = cache_metadata::revalidate(conn_details.key(), &file, &path, update);
     renewal.record(conn_details);
     let _settled = ibarrier.finished(path.clone()).await;
 
@@ -179,7 +174,8 @@ async fn serve_volatile_304_via_sendfile(
     match serve_file_via_sendfile(
         client,
         conn_details,
-        (file, Some(metadata), &path),
+        &file,
+        &path,
         client_range,
         Some(&updated),
     )
@@ -187,11 +183,6 @@ async fn serve_volatile_304_via_sendfile(
     {
         SendfileResult::Served(_) => Ok(SpliceProxyOutcome::Served),
         SendfileResult::Closed => Ok(SpliceProxyOutcome::ClientLost),
-        SendfileResult::Invalid { status, msg } => client
-            .write_invalid(status, msg, None)
-            .await
-            .map(|()| SpliceProxyOutcome::Served)
-            .map_err(SpliceProxyError::client("post-304 invalid response")),
     }
 }
 
@@ -542,7 +533,6 @@ async fn prepare_cache_target(
                 barrier,
                 &temppath,
             )
-            .await
         })
         .await
         .map_err(|failed| SpliceProxyError::ReportedBeforeHeader(failed.into_reported()))?;
@@ -644,11 +634,10 @@ async fn open_partial_resume(
 /// settles, and a cache file is only ever replaced by the rename of that
 /// key's commit.
 struct StaleCopy {
-    file: tokio::fs::File,
+    /// Its metadata was taken before the request went upstream, and so
+    /// before the freshness touch a `304` applies.
+    file: RegularCacheFile,
     path: CachePath,
-    /// Taken before the request went upstream, and so before the freshness
-    /// touch a `304` applies.
-    metadata: std::fs::Metadata,
 }
 
 /// Volatile revalidation: build the conditional headers from the stale
@@ -665,7 +654,7 @@ fn read_volatile_validators(
 
     // On the worker, like the lookup that just resolved this path: the
     // dentry is hot, and a blocking-pool round trip costs more than the open.
-    let file = match open_cached_file_inline(&cache_path) {
+    let file = match CacheFile::open_read_inline(&cache_path) {
         Ok(f) => f,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -676,7 +665,7 @@ fn read_volatile_validators(
     };
     // The mtime is no validator (see below); the stat is the regular-file
     // check and the size and timestamps the `StaleCopy` carries on.
-    let mdata = regular_file_metadata_typed(&file, &cache_path, "stat volatile cached file")?;
+    let file = file.into_regular_typed(&cache_path, "stat volatile cached file")?;
 
     // The stored upstream `Last-Modified`, never the local mtime: the mtime
     // only dates the last fetch or revalidation (`touch_volatile_mtime`), so
@@ -686,7 +675,7 @@ fn read_volatile_validators(
     let cache_metadata::UpstreamMetadata {
         etag,
         last_modified,
-    } = &*cache_metadata::store().resolve(&key, &file, &cache_path);
+    } = &*cache_metadata::store().resolve(&key, file.file(), &cache_path);
     let if_modified_since = last_modified.as_ref().map(|date| date.time().format());
     let if_none_match = etag.clone();
     Ok(Some((
@@ -697,7 +686,6 @@ fn read_volatile_validators(
         StaleCopy {
             file,
             path: cache_path,
-            metadata: mdata,
         },
     )))
 }
@@ -976,7 +964,7 @@ fn lost_prefix_client(
 async fn send_resumed_prefix<'a>(
     client: BodyClient<'a>,
     conn_details: &ConnectionDetails,
-    partial_reader: &tokio::fs::File,
+    partial_reader: &CacheFile,
     range_plan: &ServeParams,
     resume_offset: u64,
 ) -> (BodyClient<'a>, u64) {
@@ -1257,7 +1245,7 @@ pub(crate) async fn splice_proxy(
             let (volatile_cond, stale) = read_volatile_validators(conn_details)?.unzip();
             // The size a download's commit frees by replacing the stale copy,
             // read before the planner takes the copy.
-            let prev_file_size = stale.as_ref().map_or(0, |copy| copy.metadata.len());
+            let prev_file_size = stale.as_ref().map_or(0, |copy| copy.file.metadata().len());
             let mut revalidation = crate::volatile_metrics::Revalidation::new(
                 conn_details,
                 volatile_cond.as_ref().map(|headers| {

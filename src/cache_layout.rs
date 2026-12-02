@@ -71,6 +71,7 @@ use crate::{
         valid_mirrorname, valid_path_segment,
     },
     flat_blocklist::path_collides_with_flat_layout,
+    fs_open::RegularCacheFile,
     index_parser::HashAlgo,
     metrics,
     partial_file::PARTIAL_SUFFIX,
@@ -396,9 +397,9 @@ pub(crate) enum CacheMiss {
     /// (or its mtime is in the future); revalidate it upstream.
     StaleVolatile {
         reason: MissReason,
-        file: tokio::fs::File,
-        /// The open inode's size and timestamps for quota, renewal and serving.
-        metadata: Box<std::fs::Metadata>,
+        /// Its metadata gives the size and timestamps for quota, renewal
+        /// and serving.
+        file: Box<RegularCacheFile>,
     },
 }
 
@@ -406,11 +407,7 @@ impl CacheMiss {
     pub(crate) const fn outcome(&self) -> LookupOutcome {
         LookupOutcome::Miss(match self {
             Self::NotFound => MissReason::Absent,
-            Self::StaleVolatile {
-                reason,
-                file: _,
-                metadata: _,
-            } => *reason,
+            Self::StaleVolatile { reason, file: _ } => *reason,
         })
     }
 }
@@ -697,7 +694,7 @@ const NAME_MAX: usize = 255;
 
 /// The longest `debname` the cache can store: [`NAME_MAX`] less the longest
 /// suffix a download's temporary file appends to it (`.partial`;
-/// `partial_file::tokio_tempfile`'s random `.XXXXXX` extension is a byte
+/// `partial_file::create_scratch_file`'s random `.XXXXXX` extension is a byte
 /// shorter).  Every field of a `dists/` name is within its own cap, but
 /// joined they can exceed this; the dispatcher relays such a request
 /// uncached rather than fail to create its file.
