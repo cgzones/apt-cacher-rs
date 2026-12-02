@@ -65,8 +65,8 @@ the
 .B Proxy-Authorization
 and
 .B Cookie
-headers clients send and those sent to authenticated
-repositories. They are intended for
+headers clients send (the proxy never forwards them to a mirror).
+They are intended for
 troubleshooting only; do not enable them in production and do not share
 such logs unredacted.
 .TP
