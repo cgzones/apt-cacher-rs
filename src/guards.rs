@@ -1014,7 +1014,6 @@ mod tests {
         let active = ActiveDownloads::new();
         let key = key("declined.deb");
         let details = details_for(&key);
-        let aborted = metrics::DOWNLOADS_ABORTED.get();
         let declined = metrics::DOWNLOADS_DECLINED.get();
         let status = decline(
             &active,
@@ -1022,7 +1021,12 @@ mod tests {
             Declined::Passthrough(http::StatusCode::NOT_FOUND),
         )
         .await;
-        assert_eq!(metrics::DOWNLOADS_ABORTED.get(), aborted);
+        // An abort is counted where it is published (`publish_abort`), so the
+        // status says none was; `DOWNLOADS_ABORTED` itself is process-wide.
+        assert!(matches!(
+            &*status.read().await,
+            ActiveDownloadStatus::Aborted(AbortReason::Declined(_))
+        ));
         assert!(metrics::DOWNLOADS_DECLINED.get() > declined);
         assert_eq!(active.len(), 0, "the declined entry is retired");
         let failure = await_serveable(&status, &details).await.err();
@@ -1065,6 +1069,8 @@ mod tests {
     async fn verify_throttled_decline_exempts_a_cleanup_joiner() {
         use crate::active_downloads::await_serveable;
         use crate::client_info::ClientInfo;
+        use crate::test_support::events_during;
+        use futures_util::FutureExt as _;
         let active = ActiveDownloads::new();
         let key = key("cleanup-throttled.deb");
         let details = details_for(&key);
@@ -1073,14 +1079,22 @@ mod tests {
             client: ClientInfo::new_cleanup(),
             ..details_for(&key)
         };
-        let rejected = metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.get();
-        let failure = await_serveable(&status, &cleanup)
-            .await
+        let mut joined = None;
+        let events = events_during(|| joined = await_serveable(&status, &cleanup).now_or_never());
+        let failure = joined
+            .expect("a retired entry answers at once")
             .err()
             .expect("a declined download serves nothing");
         assert!(failure.exempts(&cleanup.client), "{failure:?}");
         assert!(!failure.exempts(&details.client), "{failure:?}");
-        assert_eq!(metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.get(), rejected);
+        // The exempt branch returns ahead of the rejection counter, which is
+        // process-wide and so cannot be compared here.
+        assert!(
+            events
+                .iter()
+                .any(|(_, message)| message.contains("the exempt joining client")),
+            "{events:?}"
+        );
     }
 
     #[cfg(feature = "splice")]

@@ -124,6 +124,14 @@ impl<P: Fn() -> T + Send + Sync + 'static, T: Send + 'static> tracing::Subscribe
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// While one dispatcher exists, tracing registers a callsite against the
+/// subscriber of whichever thread reaches it first: a test running in
+/// parallel without one would disable it for the collecting thread too. With
+/// a second one registered, every dispatcher is consulted.
+fn second_dispatcher() -> tracing::Dispatch {
+    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+}
+
 /// [`events_during`], with `probe` sampled as each event is emitted: the
 /// state in the middle of the operation that logs it.
 pub(crate) fn probed_events_during<T: Clone + Send + 'static>(
@@ -131,6 +139,7 @@ pub(crate) fn probed_events_during<T: Clone + Send + 'static>(
     f: impl FnOnce(),
 ) -> Vec<(tracing::Level, String, T)> {
     let events = Events::new(probe);
+    let _second = second_dispatcher();
     let guard = tracing::subscriber::set_default(std::sync::Arc::clone(&events));
     f();
     drop(guard);
@@ -143,12 +152,14 @@ pub(crate) fn probed_events_during<T: Clone + Send + 'static>(
 #[derive(Clone)]
 pub(crate) struct ThreadEvents {
     events: std::sync::Arc<Events<fn(), ()>>,
+    _second: tracing::Dispatch,
 }
 
 impl ThreadEvents {
     pub(crate) fn new() -> Self {
         Self {
             events: Events::new(|| ()),
+            _second: second_dispatcher(),
         }
     }
 
