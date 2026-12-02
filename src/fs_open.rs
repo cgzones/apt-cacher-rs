@@ -238,6 +238,9 @@ impl Drop for SharedCacheFile {
     }
 }
 
+/// For `create_new` opens, which never open an existing file, and for the
+/// operator-chosen log file, which may deliberately be a FIFO. Any other
+/// cache path takes [`nofollow_nonblock_options`].
 pub(crate) fn nofollow_options() -> NoFollowOptions {
     NoFollowOptions::new(0)
 }

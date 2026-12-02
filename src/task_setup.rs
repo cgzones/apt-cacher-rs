@@ -14,7 +14,7 @@ use xattr::FileExt as _;
 use crate::{
     cache_paths::{CachePath, CachePaths},
     error::ErrorReport,
-    fs_open::nofollow_options,
+    fs_open::{NoFollowOptions, is_non_regular_errno, nofollow_nonblock_options},
     global_config,
     log_value::LogPathExt as _,
     xattr_helpers::disable_xattr_support,
@@ -32,6 +32,8 @@ pub(crate) enum SetupError {
     },
     #[error("Cache directory {0} is not a directory")]
     NotADirectory(CachePath),
+    #[error("{0} is not a regular file; remove it and start the daemon again")]
+    NotARegularFile(CachePath),
     #[error("No file modification timestamp (mtime) support")]
     NoMtimeSupport(#[source] std::io::Error),
     #[error("Cache directory {path} is already in use by another apt-cacher-rs instance{holder}")]
@@ -61,17 +63,41 @@ pub(crate) struct CacheDirLock {
     _file: std::fs::File,
 }
 
+/// Open one of the daemon's own files at the cache root, refusing anything
+/// but a regular file. `options` carry `O_NONBLOCK`: a FIFO at the path would
+/// otherwise block startup in the open or a later read.
+fn open_regular(
+    options: &NoFollowOptions,
+    action: &'static str,
+    path: &Path,
+) -> Result<std::fs::File, SetupError> {
+    let file = options.open(path).map_err(|err| {
+        if is_non_regular_errno(&err) {
+            SetupError::NotARegularFile(path.into())
+        } else {
+            SetupError::io(action, path)(err)
+        }
+    })?;
+    let mdata = file.metadata().map_err(SetupError::io("inspect", path))?;
+    if !mdata.file_type().is_file() {
+        return Err(SetupError::NotARegularFile(path.into()));
+    }
+    Ok(file)
+}
+
 /// A second instance sharing the cache would purge `.apt-cacher-rs.tmp/`
 /// under live downloads, double-count the quota, and run cleanup against
 /// files the other is serving.
 fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     let lock_path = cache_path.join(LOCK_FILENAME);
-    let mut file = nofollow_options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .open(&lock_path)
-        .map_err(SetupError::io("open lock file", &lock_path))?;
+    let mut file = open_regular(
+        nofollow_nonblock_options()
+            .read(true)
+            .write(true)
+            .create(true),
+        "open lock file",
+        &lock_path,
+    )?;
     match file.try_lock() {
         Ok(()) => {
             // Best-effort PID stamp for operator diagnostics.
@@ -169,15 +195,14 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
 
         let xattr_probe_path = cache_path.join(".xattr_probe");
 
-        let xattr_probe_file = nofollow_options()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&xattr_probe_path)
-            .map_err(SetupError::io(
-                "create extended attribute probe file",
-                &xattr_probe_path,
-            ))?;
+        let xattr_probe_file = open_regular(
+            nofollow_nonblock_options()
+                .write(true)
+                .create(true)
+                .truncate(true),
+            "create extended attribute probe file",
+            &xattr_probe_path,
+        )?;
 
         let xattr_result = xattr_probe_file
             .set_xattr(XATTR_PROBE, XATTR_PROBE_VALUE)
@@ -291,12 +316,26 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd as _;
+
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
     use super::*;
 
     #[test]
     fn cache_dir_lock_excludes_second_instance() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let first = lock_cache_dir(tmp.path()).expect("first lock");
+        // The FIFO tests below cannot catch a lost `O_NONBLOCK`: Linux opens a
+        // FIFO read-write without blocking either way.
+        #[expect(
+            clippy::used_underscore_binding,
+            reason = "the lock is held, never read, outside tests"
+        )]
+        let flags = OFlag::from_bits_truncate(
+            fcntl(first._file.as_fd(), FcntlArg::F_GETFL).expect("F_GETFL"),
+        );
+        assert!(flags.contains(OFlag::O_NONBLOCK), "got {flags:?}");
         let err = lock_cache_dir(tmp.path()).expect_err("second lock must fail");
         assert!(
             err.to_string().contains("already in use"),
@@ -304,6 +343,62 @@ mod tests {
         );
         drop(first);
         let _relock = lock_cache_dir(tmp.path()).expect("relock after release");
+    }
+
+    /// Runs `setup` on its own thread, so a blocking open or read fails the
+    /// test instead of hanging it, and returns its error.
+    fn setup_error(
+        setup: impl FnOnce() -> Result<CacheDirLock, SetupError> + Send + 'static,
+    ) -> SetupError {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(setup()));
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("setup must not block on a FIFO")
+            .expect_err("a FIFO must be refused")
+    }
+
+    #[test]
+    fn cache_dir_lock_refuses_a_fifo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(LOCK_FILENAME);
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+
+        let root = tmp.path().to_path_buf();
+        let err = setup_error(move || lock_cache_dir(&root));
+        assert!(matches!(err, SetupError::NotARegularFile(_)), "{err}");
+
+        // With the lock held, reading the holder's PID would block.
+        let holder = nofollow_nonblock_options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open the FIFO");
+        holder.try_lock().expect("lock the FIFO");
+        let root = tmp.path().to_path_buf();
+        let err = setup_error(move || lock_cache_dir(&root));
+        assert!(matches!(err, SetupError::NotARegularFile(_)), "{err}");
+    }
+
+    #[test]
+    fn xattr_probe_refuses_a_fifo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(".xattr_probe");
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+
+        // Without a reader the open itself fails (`ENXIO`).
+        let root = tmp.path().to_path_buf();
+        let err = setup_error(move || prepare_cache_dir(&root));
+        assert!(matches!(err, SetupError::NotARegularFile(_)), "{err}");
+
+        // With one it succeeds, and the type check refuses the file.
+        let _reader = nofollow_nonblock_options()
+            .read(true)
+            .open(&path)
+            .expect("open the FIFO");
+        let root = tmp.path().to_path_buf();
+        let err = setup_error(move || prepare_cache_dir(&root));
+        assert!(matches!(err, SetupError::NotARegularFile(_)), "{err}");
+        assert!(path.exists(), "the FIFO is left for the operator");
     }
 
     #[test]

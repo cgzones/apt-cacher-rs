@@ -26,8 +26,8 @@ use crate::{
     deb_mirror,
     error::ErrorReport,
     fs_open::{
-        CacheFile, SharedCacheFile, count_cache_failure, nofollow_options,
-        regular_metadata_blocking,
+        CacheFile, SharedCacheFile, count_cache_failure, nofollow_nonblock_options,
+        nofollow_options, regular_metadata_blocking,
     },
     global_cache_quota,
     guards::InitBarrier,
@@ -727,7 +727,11 @@ fn inspect_partial_file(path: &CachePath) -> Result<PartialInspection, CacheErro
     use std::os::unix::fs::MetadataExt as _;
 
     // Splice uses explicit offsets, which are incompatible with O_APPEND.
-    let file = match nofollow_options().write(true).read(true).open(path) {
+    let file = match nofollow_nonblock_options()
+        .write(true)
+        .read(true)
+        .open(path)
+    {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PartialInspection::Missing);
@@ -1343,6 +1347,37 @@ mod tests {
         );
         drop(failure);
         assert!(path.exists(), "the guard keeps the path untouched");
+    }
+
+    /// The FIFO test above cannot catch a lost `O_NONBLOCK`: Linux opens a
+    /// FIFO read-write without blocking either way.
+    #[tokio::test]
+    async fn a_resumable_partial_is_opened_nonblocking() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::os::fd::AsFd as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = partial_path(&dir);
+        seed(&path, b"partial-bytes");
+        let std_file = std::fs::File::open(&path).expect("open");
+        if !plant_raw::<ETag>(&std_file, b"\"strong\"") {
+            return;
+        }
+        drop(std_file);
+
+        let resume = prepare(&path).await.expect("the partial reopens");
+        let file = match &resume {
+            PartialDownload::Resumable(ResumablePartial { file, .. }) => Some(file),
+            PartialDownload::Fresh(_) | PartialDownload::Scratch => None,
+        };
+        assert!(file.is_some(), "the partial is resumable");
+        let flags = OFlag::from_bits_truncate(
+            fcntl(file.expect("asserted above").as_fd(), FcntlArg::F_GETFL).expect("F_GETFL"),
+        );
+        assert!(
+            flags.contains(OFlag::O_NONBLOCK),
+            "inspection must open without blocking, got {flags:?}"
+        );
     }
 
     #[tokio::test]
