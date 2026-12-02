@@ -58,7 +58,6 @@ use crate::{
     fs_open::{CacheFile, RegularCacheFile, touch_volatile_mtime},
     http_etag::{ETag, MAX_ETAG_LEN, is_valid_etag},
     http_last_modified::LastModified,
-    http_range::HttpDate,
     mem_usage::{ARC_HEADER, Footprint},
     volatile_metrics::Renewal,
     warn_once_or_info,
@@ -352,7 +351,7 @@ pub(crate) fn check_upstream_validators<S: AsRef<str>>(
             });
             return false;
         }
-        let valid = HttpDate::parse(lm).is_some();
+        let valid = LastModified::date_of(lm).is_some();
         if !valid {
             on_invalid(InvalidValidator::LastModified(lm));
         }
@@ -1056,7 +1055,7 @@ mod tests {
             (Option<&'static str>, Option<&'static str>),
             &'static [InvalidValidator<'static>],
         );
-        let cases: [Case; 5] = [
+        let cases: [Case; 6] = [
             (
                 Some("W/\"abc\""),
                 Some(EPOCH_LM),
@@ -1075,6 +1074,14 @@ mod tests {
                 Some("not a date"),
                 (Some("\"abc\""), None),
                 &[InvalidValidator::LastModified("not a date")],
+            ),
+            (
+                None,
+                Some("Sun,\t06 Nov 1994 08:49:37 GMT"),
+                (None, None),
+                &[InvalidValidator::LastModified(
+                    "Sun,\t06 Nov 1994 08:49:37 GMT",
+                )],
             ),
             (
                 Some("bad"),

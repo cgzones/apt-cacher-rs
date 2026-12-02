@@ -26,6 +26,18 @@ impl LastModified {
     pub(crate) const fn time(&self) -> HttpDate {
         self.time
     }
+
+    /// The date of a value [`XattrValue::parse`] would accept. The RFC 2822
+    /// grammar also admits folding, control bytes in comments and a
+    /// quoted-pair LF; the kept text is sent as a header verbatim, so only
+    /// visible ASCII and spaces pass.
+    #[must_use]
+    pub(crate) fn date_of(raw: &str) -> Option<HttpDate> {
+        if !raw.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+            return None;
+        }
+        HttpDate::parse(raw)
+    }
 }
 
 impl AsRef<str> for LastModified {
@@ -52,7 +64,7 @@ impl XattrValue for LastModified {
     }
 
     fn parse(raw: &str) -> Option<Self> {
-        HttpDate::parse(raw).map(|time| Self {
+        Self::date_of(raw).map(|time| Self {
             raw: Arc::from(raw),
             time,
         })
@@ -87,5 +99,23 @@ mod tests {
         let valid = LastModified::parse("Thu, 01 Jan 1970 00:00:00 GMT").expect("valid date");
         assert_scrubs_malformed_and_round_trips(b"garbage", &valid);
         assert_scrubs_malformed_and_round_trips(b"Thu, 32 Jan 1970 00:00:00 GMT", &valid);
+        assert_scrubs_malformed_and_round_trips(b"Sun, 06 Nov 1994 08:49:37\r\n GMT", &valid);
+    }
+
+    /// RFC 2822 folding, a quoted-pair LF and control bytes in comments
+    /// parse as dates, but the kept text becomes a response header.
+    #[test]
+    fn last_modified_rejects_what_no_header_line_can_carry() {
+        for value in [
+            "Sun, 06 Nov 1994 08:49:37\r\n GMT",
+            "Sun, 06 Nov 1994 08:49:37 (\\\nX-Injected: 1\n) GMT",
+            "Sun, 06 Nov 1994 08:49:37 (\u{1}) GMT",
+            "Sun,\t06 Nov 1994 08:49:37 GMT",
+        ] {
+            assert!(HttpDate::parse(value).is_some(), "{value:?} is a date");
+            assert!(LastModified::parse(value).is_none(), "{value:?} is kept");
+        }
+        assert!(LastModified::parse("Sun, 06 Nov 1994 08:49:37 GMT").is_some());
+        assert!(LastModified::parse("Sun, 06 Nov 1994 08:49:37 (comment) GMT").is_some());
     }
 }
