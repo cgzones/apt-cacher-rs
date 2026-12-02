@@ -480,17 +480,14 @@ mod tests {
         assert_eq!(calls, 1, "the first failure is returned");
     }
 
-    #[tokio::test]
-    async fn regular_file_metadata_reports_size_without_blocking_pool() {
-        use std::io::Write as _;
-
+    #[test]
+    fn regular_file_metadata_reports_size_without_blocking_pool() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("cached.deb");
-        {
-            let mut f = std::fs::File::create(&path).expect("create");
-            f.write_all(b"0123456789").expect("write");
-        }
-        let file = tokio::fs::File::open(&path).await.expect("open");
+        std::fs::write(&path, b"0123456789").expect("write");
+        let file = open_cached_file_inline(&path).expect("open");
+        let via_path = std::fs::metadata(&path).expect("path stat");
+        std::fs::remove_file(&path).expect("unlink open file");
 
         let meta = regular_file_metadata(&file, &path).expect("regular file");
 
@@ -498,7 +495,6 @@ mod tests {
         // Compared against a path-based std stat (the same statx) so the
         // check fails on a regression to fstat(2), which carries no btime,
         // while staying green on a filesystem that reports none.
-        let via_path = std::fs::metadata(&path).expect("path stat");
         assert_eq!(
             meta.created().is_ok(),
             via_path.created().is_ok(),
