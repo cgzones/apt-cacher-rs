@@ -32,11 +32,10 @@
 
 use std::fmt;
 use std::num::NonZero;
-use std::path::Path;
 use std::time::Duration;
 
 use tokio::sync::oneshot;
-use tracing::{error, info};
+use tracing::info;
 
 use crate::cache_layout::{CachedFlavor, ConnectionDetails};
 use crate::database_task::{DatabaseCommand, DbCmdTransfer, TransferKind, send_db_command};
@@ -46,7 +45,7 @@ use crate::humanfmt::HumanFmt;
 use crate::integrity::FinishedCacheFile;
 use crate::precise_instant::PreciseInstant;
 use crate::transfer_error::ReportedDownloadFailure;
-use crate::{cache_paths::CachePath, log_value::LogPathExt as _, metrics, mirror_perf, rate_log};
+use crate::{cache_paths::CachePath, mirror_perf, rate_log};
 
 use super::CacheTarget;
 use super::RateTimestamps;
@@ -119,7 +118,7 @@ impl CacheTarget {
             .run(Consequence::Abandon, async |_barrier| writer.finish().await)
             .await
             .map_err(FailedDownload::into_reported)?;
-        let tempfile = FinishedCacheFile::from_writer(drained, sync_cache_file);
+        let tempfile = FinishedCacheFile::from_writer(drained);
         let rbarrier = dbarrier.begin_rename();
         Ok(CommitTail {
             tempfile,
@@ -371,20 +370,6 @@ async fn await_demoted_client(
     };
     rates.t_client_done = PreciseInstant::now();
     end
-}
-
-/// Sync the cache file to ensure durability: the commit job's prepare step,
-/// on the job's blocking thread ahead of the verify + rename. A failure is
-/// reported and the commit goes on.
-fn sync_cache_file(file: &std::fs::File, path: &Path) {
-    if let Err(err) = file.sync_all() {
-        metrics::CACHE_IO_FAILURE.increment();
-        error!(
-            "splice proxy: failed to sync cache file {}; committing it to the cache anyway:  {}",
-            path.log_path(),
-            ErrorReport(&err)
-        );
-    }
 }
 
 impl Committed {

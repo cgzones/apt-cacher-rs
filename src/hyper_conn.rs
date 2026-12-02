@@ -1457,12 +1457,12 @@ async fn download_file(
             }
         }
 
-        // No streamed digest and no prepare step: the commit re-reads and
-        // hashes the finished file.
+        // No streamed digest: the commit re-reads and hashes the finished
+        // file.
         if rbarrier.commit(outfile, dest_file_path).await.is_err() {
             // The commit's job logged the failure and published the abort.
-            // A mismatching file is removed; any other failure keeps a
-            // permanent partial for a later resume. The client was already
+            // A mismatching or unflushed file is removed; any other failure
+            // keeps a permanent partial for a later resume. The client was already
             // served from the live stream.
             return;
         }

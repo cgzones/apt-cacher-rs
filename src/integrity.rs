@@ -78,8 +78,9 @@ use crate::{
 /// Why a download could not be committed to the cache. Every variant retires
 /// the active-downloads entry and skips the DB records;
 /// [`Self::ChecksumMismatch`] additionally arms the verify throttle and
-/// unlinks the temp file, both in [`verify_and_rename`]'s job, while the two
-/// transient variants keep it for a later resume.
+/// unlinks the temp file, [`Self::Flush`] unlinks it too, all in
+/// [`verify_and_rename`]'s job, while the two transient variants keep it for
+/// a later resume.
 ///
 /// `Display` carries the message only; the `io::Error` hangs off `source()`,
 /// so report it through [`ErrorReport`].
@@ -93,9 +94,16 @@ pub(crate) enum CommitError {
     /// by runtime shutdown, which is logged but not counted as an I/O failure.
     #[error("verification I/O error")]
     VerifyIo(#[source] std::io::Error),
+    /// The `fsync` before the rename failed. Fail-closed, counted and logged
+    /// where it arises. The temp file is removed, not kept: after a failed
+    /// flush the kernel may have dropped pages it could not write while the
+    /// page cache still reads back whole, so a resume could build on bytes
+    /// that never reached the disk.
+    #[error("flush failed")]
+    Flush(#[source] std::io::Error),
     /// The `rename(2)` (or the `create_dir_all` it falls back to) failed, the
     /// path no longer named the verified file, or the job died while
-    /// renaming. Counted and logged once, in [`verify_and_rename`]'s tail.
+    /// renaming. Counted and logged once, by [`verify_and_rename`].
     #[error("rename failed")]
     Rename(#[source] std::io::Error),
 }
@@ -1238,11 +1246,6 @@ fn check_path_names_file(path: &Path, verified: &Metadata) -> std::io::Result<()
     }
 }
 
-/// A step the commit job runs on the open temp file before anything else:
-/// splice's `fsync` (`splice/commit.rs::sync_cache_file`). It reports its own
-/// failure; the commit goes on either way.
-pub(crate) type PrepareStep = fn(&std::fs::File, &Path);
-
 /// A file whose writer has completed and flushed all pending I/O, handed to
 /// the commit job whole. Commit consumes this proof rather than accepting an
 /// arbitrary writable file.
@@ -1257,31 +1260,21 @@ pub(crate) struct FinishedCacheFile {
     /// download whose temp file already held a prefix, `volatile.rs`, and the
     /// hyper backend, which verifies the completed file at commit.
     digest: Option<StreamedDigest>,
-    /// `None` from the hyper backend, which has never `fsync`ed a download.
-    prepare: Option<PrepareStep>,
 }
 
 impl FinishedCacheFile {
     /// Hyper has landed its buffered tail and joined every write to this file.
     #[cfg(any(feature = "hyper", test))]
     pub(crate) fn from_flushed(file: std::fs::File) -> Self {
-        Self {
-            file,
-            digest: None,
-            prepare: None,
-        }
+        Self { file, digest: None }
     }
 
     #[cfg(feature = "splice")]
-    pub(crate) fn from_writer(
-        writer: crate::splice::DrainedCacheWriter,
-        prepare: PrepareStep,
-    ) -> Self {
+    pub(crate) fn from_writer(writer: crate::splice::DrainedCacheWriter) -> Self {
         let (file, digest) = writer.into_parts();
         Self {
             file: file.into_std(),
             digest,
-            prepare: Some(prepare),
         }
     }
 }
@@ -1289,10 +1282,14 @@ impl FinishedCacheFile {
 /// Verify the finished temp file and rename it into the cache.
 ///
 /// Everything that touches the disk runs as **one** blocking job owning the
-/// descriptor, the write lease and the reservation, in order: the
-/// [`PrepareStep`], an `fstat`, the verification (on the open descriptor,
-/// never a reopen of the path), [`check_path_names_file`], then the
-/// `rename(2)`.
+/// descriptor, the write lease and the reservation, in order: an `fstat`,
+/// the verification (on the open descriptor, never a reopen of the path),
+/// an `fsync`, [`check_path_names_file`], then the `rename(2)`.
+///
+/// The `fsync` is what keeps a partly written file from ever standing under
+/// a final cache name after a crash or power loss (`docs/threat-model.md`).
+/// The rename itself is not flushed: the latest commits may be lost, never
+/// broken.
 ///
 /// The quota reservation is finalised inside that job, right after the
 /// `rename(2)` succeeds: a `spawn_blocking` closure runs to completion even
@@ -1336,7 +1333,6 @@ pub(crate) async fn verify_and_rename(
     let FinishedCacheFile {
         file,
         digest: streamed,
-        prepare,
     } = finished;
     // For the rename-failure line of a job that died with the guard.
     let temp_path = lease.partial_path().expect("commit runs once per barrier");
@@ -1354,9 +1350,6 @@ pub(crate) async fn verify_and_rename(
             // scratch guard's unlink. The job defuses the guard after the
             // rename and removes known-bad bytes on a mismatch.
             let (guard, reservation) = lease.take_partial().expect("commit runs once per barrier");
-            if let Some(prepare) = prepare {
-                prepare(&file, &guard);
-            }
             // Without it the rename could not be tied to the verified file,
             // so a failed `fstat` fails the commit closed, like a failed read.
             let verified_meta = match file.metadata() {
@@ -1397,6 +1390,18 @@ pub(crate) async fn verify_and_rename(
                     lease.discard();
                 }
                 return Err(err);
+            }
+            if let Err(err) = file.sync_all() {
+                metrics::CACHE_IO_FAILURE.increment();
+                error!(
+                    "Failed to sync temp file {guard} before rename; discarding the download, not caching:  {}",
+                    ErrorReport(&err)
+                );
+                lease.discard();
+                // Removed like a mismatching file, see `CommitError::Flush`.
+                drop(reservation);
+                guard.remove_blocking();
+                return Err(CommitError::Flush(err));
             }
             drop(file);
             renaming.store(true, Ordering::Relaxed);
@@ -5180,11 +5185,7 @@ mod tests {
                     download_barrier(&connection_details("test.deb"), guard, &quota, None).await;
                 barrier.begin_rename()
             });
-        let finished = FinishedCacheFile {
-            file,
-            digest: None,
-            prepare: None,
-        };
+        let finished = FinishedCacheFile { file, digest: None };
         let handle = shut_down_runtime();
         let _context = handle.enter();
         let before = metrics::CACHE_IO_FAILURE.get();

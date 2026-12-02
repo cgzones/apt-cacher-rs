@@ -217,8 +217,8 @@ impl DownloadWriteLease {
         global_verify_throttle().record_success(key);
     }
 
-    /// The commit job could not read back or rename the finished file: this
-    /// disk's fault, transient. `Discarded`, not a failure: every byte is on
+    /// The commit job could not read back, flush or rename the finished
+    /// file: this disk's fault, transient. `Discarded`, not a failure: every byte is on
     /// disk, so readers that already hold the file drain it instead of
     /// truncating the body.
     pub(crate) fn discard(&self) {
@@ -711,11 +711,11 @@ impl RenameBarrier {
     ///
     /// All of it is one blocking job (`integrity::verify_and_rename`), which
     /// holds the registry lease and publishes whatever it reaches through
-    /// it: `prepare` (splice's `fsync`; hyper passes none), the `fstat` that
-    /// sizes the quota finalisation, verification, then the `rename(2)` and
-    /// `Finished`, or the rejection and unlink of a mismatching file
+    /// it: the `fstat` that sizes the quota finalisation, verification, the
+    /// `fsync`, then the `rename(2)` and `Finished`, or the rejection and
+    /// unlink of a mismatching file
     /// ([`DownloadWriteLease::reject_checksum`]), or `Aborted(Discarded)`
-    /// for a failed read or rename.
+    /// for a failed read, flush or rename.
     ///
     /// Cancellation: once spawned, the job runs to completion, so a dropped
     /// `commit` future changes nothing about the outcome or what joiners
@@ -731,9 +731,9 @@ impl RenameBarrier {
     /// carrier.
     ///
     /// `finished` must be idle (every write flushed). On success the
-    /// partial's guard is defused, on a checksum mismatch the file is
-    /// unlinked, and on a transient verify/rename failure the guard's
-    /// `OnDrop::Keep` keeps it for resumption. Every failure is logged and
+    /// partial's guard is defused, on a checksum mismatch or a failed flush
+    /// the file is unlinked, and on a transient verify/rename failure the
+    /// guard's `OnDrop::Keep` keeps it for resumption. Every failure is logged and
     /// counted by the job.
     pub(crate) async fn commit(
         mut self,
@@ -1324,6 +1324,45 @@ mod tests {
             assert_eq!(active.len(), 0);
             assert_eq!(metrics::DOWNLOADS_ABORTED.get(), aborted);
         });
+    }
+
+    /// A file whose data could not be flushed never gets a cache name, and
+    /// is not kept for a resume either. A pipe stands in for the failing
+    /// disk: `fsync(2)` refuses it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_download_that_cannot_be_flushed_is_not_committed() {
+        crate::test_support::install_runtime_details();
+        let PendingCommit {
+            dir: _dir,
+            partial,
+            destination,
+            active,
+            status,
+            rename,
+            finished: _,
+        } = pending_commit().await;
+        let io_failures = metrics::CACHE_IO_FAILURE.get();
+        let (unsyncable, _writer) = std::io::pipe().unwrap();
+        let unsyncable = std::fs::File::from(std::os::fd::OwnedFd::from(unsyncable));
+
+        let outcome = rename
+            .commit(
+                integrity::FinishedCacheFile::from_flushed(unsyncable),
+                destination.clone(),
+            )
+            .await;
+
+        assert!(matches!(outcome, Err(CommitError::Flush(_))), "{outcome:?}");
+        assert!(matches!(
+            status.snapshot(),
+            ActiveDownloadStatus::Aborted(AbortReason::Discarded {
+                checksum_mismatch: false
+            })
+        ));
+        assert!(!destination.exists(), "nothing was renamed into the cache");
+        assert!(!partial.exists(), "an unflushed file is no resume state");
+        assert_eq!(active.len(), 0);
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failures + 1);
     }
 
     /// A commit job the runtime never ran publishes nothing itself. Its

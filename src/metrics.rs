@@ -876,8 +876,8 @@ pub(crate) static DOWNLOADS_ABORTED: Signal = Signal::new();
 /// The mirror failed the transfer (`DownloadFailure::Upstream`).
 pub(crate) static DOWNLOADS_ABORTED_UPSTREAM: Signal = Signal::new();
 /// A local cache syscall failed (`DownloadFailure::Cache`), or the commit
-/// could not read back or rename the finished file. Also a blocking cache
-/// job (partial file, write) lost to runtime shutdown, which
+/// could not read back, flush or rename the finished file. Also a blocking
+/// cache job (partial file, write) lost to runtime shutdown, which
 /// `CACHE_IO_FAILURE` leaves out: no file operation failed.
 pub(crate) static DOWNLOADS_ABORTED_CACHE: Signal = Signal::new();
 /// The commit discarded a complete body whose digest did not match.
