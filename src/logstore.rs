@@ -16,7 +16,7 @@
 //! bounded raw prefix while waiting for its newline; leading whitespace in
 //! an oversized fragmented line counts toward that prefix too.
 
-use std::num::NonZero;
+use std::{collections::TryReserveError, num::NonZero};
 
 use crate::{
     mem_usage::{Footprint, buffer_bytes},
@@ -66,13 +66,15 @@ struct LogStoreImpl {
 }
 
 impl LogStoreImpl {
-    #[must_use]
-    fn new(capacity: NonZero<usize>) -> Self {
-        Self {
-            entries: RingBuffer::new(capacity),
-            buffer: Vec::with_capacity(1024),
+    fn try_new(capacity: NonZero<usize>) -> Result<Self, TryReserveError> {
+        let entries = RingBuffer::try_new(capacity)?;
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(1024)?;
+        Ok(Self {
+            entries,
+            buffer,
             truncated: false,
-        }
+        })
     }
 
     /// Retain a bounded prefix until the newline, discarding the rest of an
@@ -128,12 +130,21 @@ pub(crate) struct LogStore {
     inner: parking_lot::RwLock<LogStoreImpl>,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid logstore_capacity of {capacity}: unable to reserve the log buffer")]
+pub(crate) struct LogStoreCapacityError {
+    capacity: NonZero<usize>,
+    #[source]
+    source: TryReserveError,
+}
+
 impl LogStore {
-    #[must_use]
-    pub(crate) fn new(capacity: NonZero<usize>) -> Self {
-        Self {
-            inner: parking_lot::RwLock::new(LogStoreImpl::new(capacity)),
-        }
+    pub(crate) fn try_new(capacity: NonZero<usize>) -> Result<Self, LogStoreCapacityError> {
+        let inner = LogStoreImpl::try_new(capacity)
+            .map_err(|source| LogStoreCapacityError { capacity, source })?;
+        Ok(Self {
+            inner: parking_lot::RwLock::new(inner),
+        })
     }
 
     pub(crate) fn snapshot(&self) -> Vec<String> {
@@ -174,7 +185,8 @@ mod tests {
     use super::*;
 
     fn new_store(capacity: usize) -> LogStore {
-        LogStore::new(NonZero::new(capacity).expect("non-zero capacity"))
+        LogStore::try_new(NonZero::new(capacity).expect("non-zero capacity"))
+            .expect("test log buffer fits")
     }
 
     #[test]

@@ -8,15 +8,21 @@ use std::fs::TryLockError;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use hashbrown::HashSet;
+use nix::{NixPath as _, errno::Errno, libc};
 use tracing::{debug, error, info, warn};
 use xattr::FileExt as _;
 
 use crate::{
+    cache_layout::CacheLayout,
     cache_paths::{CachePath, CachePaths},
+    database::MirrorEntry,
+    deb_mirror::MirrorKind,
     error::ErrorReport,
     fs_open::{NoFollowOptions, is_non_regular_errno, nofollow_nonblock_options},
     global_config,
     log_value::LogPathExt as _,
+    metrics,
     xattr_helpers::disable_xattr_support,
 };
 
@@ -356,6 +362,117 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     remove_legacy_scratch_dir(cache_path, sqlite_tmpdir.as_deref().map(Path::new));
 
     Ok(cache_lock)
+}
+
+fn stat_mount_id(path: &Path) -> nix::Result<Option<u64>> {
+    path.with_nix_path(|path| {
+        let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: the C string lives through the call and stat points to a
+        // writable statx-sized buffer. A successful call fills the result.
+        let result = unsafe {
+            libc::statx(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::AT_NO_AUTOMOUNT,
+                libc::STATX_MNT_ID,
+                stat.as_mut_ptr(),
+            )
+        };
+        Errno::result(result)?;
+        // SAFETY: the buffer was zero-initialized and statx succeeded.
+        let stat = unsafe { stat.assume_init() };
+        Ok((stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id))
+    })?
+}
+
+/// Check the mount of the intended directory, or of its nearest existing
+/// parent when a download will still have to create the directory.
+fn cache_mount_id(path: &Path, root: &Path) -> Option<u64> {
+    for candidate in path.ancestors().take_while(|path| path.starts_with(root)) {
+        match stat_mount_id(candidate) {
+            Ok(id) => return id,
+            Err(Errno::ENOENT) if candidate != root => {}
+            Err(err)
+                if err == Errno::ENOSYS
+                    || err == Errno::EINVAL
+                    || err == Errno::EOPNOTSUPP
+                    || err == Errno::EPERM =>
+            {
+                debug!(
+                    "Could not check the mount ID of cache path {}:  {}",
+                    candidate.log_path(),
+                    ErrorReport(&err)
+                );
+                return None;
+            }
+            Err(err) => {
+                metrics::CACHE_IO_FAILURE.increment();
+                error!(
+                    "Failed to get the mount ID of cache path {}. Cannot check whether staged downloads can be committed there:  {}",
+                    candidate.log_path(),
+                    ErrorReport(&err)
+                );
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Volatile downloads stage in root scratch and commit via rename. Even
+/// bind mounts of the same device cannot be crossed by that rename.
+pub(crate) async fn warn_about_cache_mounts(paths: CachePaths<'_>, mirrors: &[MirrorEntry]) {
+    let root = paths.root().to_path_buf();
+    let scratch = paths.scratch_dir();
+    let destinations = mirrors
+        .iter()
+        .flat_map(|mirror| {
+            // A structured registration can also have flat metadata at
+            // the same site, as reflected by the cleanup's layout choices.
+            let site = mirror.site();
+            let dists = (mirror.kind() == MirrorKind::Structured)
+                .then(|| paths.entry_dir(CacheLayout::Dists, site));
+            [Some(paths.entry_dir(CacheLayout::Flat, site)), dists]
+                .into_iter()
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+
+    let checked = tokio::task::spawn_blocking(move || {
+        let Some(scratch_id) = cache_mount_id(scratch.as_ref(), scratch.as_ref()) else {
+            return;
+        };
+        let mut seen = HashSet::<u64>::from([scratch_id]);
+        for destination in std::iter::once(root.as_path()).chain(destinations.iter().map(AsRef::as_ref)) {
+            if let Some(id) = cache_mount_id(destination, &root)
+                && seen.insert(id)
+            {
+                warn!(
+                    "Cache scratch directory {scratch} is on a different mount from {}. Volatile downloads targeting that mount cannot be committed. Keep scratch and the cache destination on the same mount",
+                    destination.log_path()
+                );
+            }
+        }
+    })
+    .await;
+    if let Err(err) = checked {
+        debug!(
+            "Could not complete the cache mount check:  {}",
+            ErrorReport(&err)
+        );
+    }
+}
+
+/// Check directory type and permissions with the same access test SQLite
+/// uses when choosing a temporary directory.
+pub(crate) fn check_directory_access(
+    path: &Path,
+    mode: nix::unistd::AccessFlags,
+) -> std::io::Result<()> {
+    if !path.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    nix::unistd::access(path, mode).map_err(Into::into)
 }
 
 /// Root scratch directory name up to v0.8.0, since replaced by

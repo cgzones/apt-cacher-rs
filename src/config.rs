@@ -42,6 +42,7 @@ use ref_cast::{RefCastCustom, ref_cast_custom};
 use serde::{Deserialize, Deserializer};
 use tracing::level_filters::LevelFilter;
 
+use crate::cache_quota::QUOTA_BLOCK_SIZE;
 use crate::client_counter;
 use crate::fd_usage;
 use crate::humanfmt::HumanFmt;
@@ -638,6 +639,14 @@ impl IpNetOrAddr {
         match self {
             Self::Addr(ip) => ip.is_loopback(),
             Self::Net(net) => net.network().is_loopback() && net.broadcast().is_loopback(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn is_ipv4(&self) -> bool {
+        match self {
+            Self::Addr(ip) => ip.is_ipv4(),
+            Self::Net(net) => matches!(net, IpNet::V4(_)),
         }
     }
 
@@ -2057,12 +2066,29 @@ impl Config {
 
         if self.experimental_parallel_hack_enabled
             && let Some(minsize) = self.experimental_parallel_hack_minsize
-            && let Some(quota) = self.disk_quota
-            && minsize > quota
         {
-            warnings.push(format!(
-                "experimental_parallel_hack_minsize ({minsize}) is greater than disk_quota ({quota}); the hack will never trigger"
-            ));
+            // Quota admission rounds a size up to whole blocks, so the
+            // largest object a quota admits is the quota rounded down.
+            let tightest_bound = [
+                ("max_object_size", self.max_object_size.map(NonZero::get)),
+                (
+                    "disk_quota",
+                    self.disk_quota
+                        .map(|quota| quota.get() / QUOTA_BLOCK_SIZE * QUOTA_BLOCK_SIZE),
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(name, largest)| largest.map(|largest| (name, largest)))
+            .min_by_key(|&(_, largest)| largest);
+            if let Some((name, largest)) = tightest_bound
+                && minsize.get() >= largest
+            {
+                warnings.push(format!(
+                    "experimental_parallel_hack_minsize ({}) meets or exceeds the largest object {name} admits ({}), so no eligible object can trigger it. Lower experimental_parallel_hack_minsize to enable the nudge",
+                    HumanFmt::Size(minsize.get()),
+                    HumanFmt::Size(largest)
+                ));
+            }
         }
 
         if self.verify_checksums && self.verify_checksums_max_entries.get() < 10_000 {
@@ -3173,6 +3199,32 @@ mod test {
                 !warnings.iter().any(|w| w == NEEDLE),
                 "unexpected warning for `{toml_input}`: {warnings:?}"
             );
+        }
+    }
+
+    #[test]
+    fn parallel_hack_warns_when_no_object_can_exceed_its_threshold() {
+        let nudge = "experimental_parallel_hack_enabled = true\nexperimental_parallel_hack_minsize = '200Mi'";
+        let warns = |w: &String| w.starts_with("experimental_parallel_hack_minsize");
+        for (limit, expected) in [
+            ("max_object_size = '199Mi'", Some("max_object_size")),
+            ("max_object_size = '200Mi'", Some("max_object_size")),
+            ("disk_quota = '200Mi'", Some("disk_quota")),
+            // 200Mi plus 4095 bytes admits nothing above 200Mi.
+            ("disk_quota = '209719295'", Some("disk_quota")),
+            ("disk_quota = '209719296'", None),
+            ("max_object_size = '201Mi'\ndisk_quota = '201Mi'", None),
+            ("max_object_size = '0'\ndisk_quota = '0'", None),
+        ] {
+            let warnings = warnings_for(&format!("{nudge}\n{limit}"));
+            let warning = warnings.iter().find(|line| warns(line));
+            match expected {
+                Some(name) => assert!(
+                    warning.is_some_and(|line| line.contains(name)),
+                    "{limit}: {warnings:?}"
+                ),
+                None => assert!(warning.is_none(), "{limit}: {warnings:?}"),
+            }
         }
     }
 

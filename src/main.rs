@@ -431,6 +431,51 @@ fn init_splice_tls_client_config(tls_config: rustls::ClientConfig) {
 #[error("failed to initialise the native TLS client")]
 struct NativeTlsInitError(#[source] tokio_native_tls::native_tls::Error);
 
+#[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
+fn warn_about_native_ca_overrides() {
+    use nix::unistd::AccessFlags;
+    use openssl::ssl::{SslContextBuilder, SslMethod};
+
+    if let Some(file) = std::env::var_os("SSL_CERT_FILE").filter(|value| !value.is_empty()) {
+        let path = Path::new(&file);
+        let check = || -> std::io::Result<()> {
+            if !path.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected a regular CA bundle file"));
+            }
+            if path.to_str().is_none() {
+                return Err(std::io::Error::other(
+                    "the TLS library requires a UTF-8 CA file path",
+                ));
+            }
+            // Load the explicit PEM file the way the connector does. This
+            // also diagnoses malformed or empty files before the first dial.
+            SslContextBuilder::new(SslMethod::tls())
+                .and_then(|mut context| context.set_ca_file(path))
+                .map_err(std::io::Error::other)
+        };
+        if let Err(err) = check() {
+            warn!(
+                "SSL_CERT_FILE {} is unusable by native TLS. Certificate verification may fail for mirrors that rely on this CA bundle:  {}",
+                path.log_path(),
+                error::ErrorReport(&err)
+            );
+        }
+    }
+
+    if let Some(directories) = std::env::var_os("SSL_CERT_DIR") {
+        for path in std::env::split_paths(&directories).filter(|path| !path.as_os_str().is_empty())
+        {
+            if let Err(err) = task_setup::check_directory_access(&path, AccessFlags::X_OK) {
+                warn!(
+                    "SSL_CERT_DIR entry {} is unusable by native TLS. Certificate verification may fail for mirrors that rely on this CA directory:  {}",
+                    path.log_path(),
+                    error::ErrorReport(&err)
+                );
+            }
+        }
+    }
+}
+
 /// One connector for every backend: building it loads and parses the whole
 /// system CA bundle. Built at startup, so a TLS stack that refuses to
 /// initialise fails the start instead of panicking in hyper-tls or failing
@@ -438,6 +483,7 @@ struct NativeTlsInitError(#[source] tokio_native_tls::native_tls::Error);
 /// loaded: native-tls skips an unreadable CA file or directory.
 #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
 fn build_native_tls_connector() -> Result<tokio_native_tls::TlsConnector, NativeTlsInitError> {
+    warn_about_native_ca_overrides();
     tokio_native_tls::native_tls::TlsConnector::new()
         .map(tokio_native_tls::TlsConnector::from)
         .map_err(NativeTlsInitError)
@@ -547,7 +593,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     let output_log_level = args.log_level.unwrap_or(config.log_level);
 
     LOGSTORE
-        .set(logstore::LogStore::new(config.logstore_capacity))
+        .set(logstore::LogStore::try_new(config.logstore_capacity)?)
         .expect("Initial set in main() should succeed");
 
     let logstore = LOGSTORE.get().expect("initialized in main()");
@@ -730,21 +776,31 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         global_config().cache_directory.log_path()
     );
 
-    if let Some(path) = &exported_sqlite_tmpdir {
-        debug!("Using {path} for SQLite temporary files");
-    } else if let Some(inherited) = &inherited_sqlite_tmpdir {
-        debug!(
-            "Keeping the inherited SQLITE_TMPDIR {} for SQLite temporary files",
-            Path::new(inherited).log_path()
-        );
-    }
-
     let _cache_lock = task_setup::task_setup().inspect_err(|err| {
         error!(
             "Failed to prepare the cache directory; aborting startup:  {}",
             error::ErrorReport(err)
         );
     })?;
+
+    if let Some(path) = &exported_sqlite_tmpdir {
+        debug!("Using {path} for SQLite temporary files");
+    } else if let Some(inherited) = &inherited_sqlite_tmpdir {
+        use nix::unistd::AccessFlags;
+
+        let path = Path::new(inherited);
+        match task_setup::check_directory_access(path, AccessFlags::W_OK | AccessFlags::X_OK) {
+            Ok(()) => debug!(
+                "Keeping the inherited SQLITE_TMPDIR {} for SQLite temporary files",
+                path.log_path()
+            ),
+            Err(err) => warn!(
+                "SQLITE_TMPDIR {} is unavailable for temporary files after cache setup. SQLite will try its fallback directories:  {}",
+                path.log_path(),
+                error::ErrorReport(&err)
+            ),
+        }
+    }
 
     #[cfg(all(feature = "splice", feature = "tls_rustls", not(feature = "hyper")))]
     {

@@ -31,10 +31,10 @@
 //! [`normalize_uri_path`]: crate::deb_mirror::normalize_uri_path
 //! [`parse_request_path`]: crate::deb_mirror::parse_request_path
 
-use std::{cell::LazyCell, num::NonZero};
+use std::{cell::LazyCell, net::SocketAddr, num::NonZero};
 
 use http::{StatusCode, uri::Uri};
-use tracing::trace;
+use tracing::{trace, warn};
 
 use crate::{
     build_info::APP_VIA_PSEUDONYM,
@@ -182,6 +182,35 @@ impl<'a> ClientAcls<'a> {
 }
 
 impl ClientAcls<'_> {
+    /// An IPv6 wildcard listener accepts both families. A socket bound to a
+    /// specific native IPv6 address only accepts IPv6, even with V6ONLY off.
+    /// IPv4-mapped addresses are canonicalized the same way as client peers.
+    pub(crate) fn warn_if_unreachable(&self, listener: SocketAddr) {
+        let ip = listener.ip().to_canonical();
+        if ip.is_ipv6() && ip.is_unspecified() {
+            return;
+        }
+        let denies_family = |acl: &[IpNetOrAddr]| {
+            !acl.is_empty() && acl.iter().all(|entry| entry.is_ipv4() != ip.is_ipv4())
+        };
+
+        match (
+            denies_family(self.proxy_clients),
+            denies_family(self.webif_clients),
+        ) {
+            (true, true) => warn!(
+                "Neither allowed_proxy_clients nor the effective allowed_webif_clients admits any client on listener {listener}. Every connection will be closed without a response"
+            ),
+            (true, false) => warn!(
+                "allowed_proxy_clients admits no client on listener {listener}. The proxy will refuse all requests from this listener"
+            ),
+            (false, true) => warn!(
+                "The effective allowed_webif_clients admits no client on listener {listener}. The web interface will refuse all requests from this listener"
+            ),
+            (false, false) => {}
+        }
+    }
+
     /// Whether any request from `client` could be served: it passes the
     /// proxy-client or the web-interface list.  The accept loop closes a
     /// connection that passes neither before it takes a connection slot, so

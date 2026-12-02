@@ -60,6 +60,7 @@ use crate::{
     runtime_details,
     sqlite_error::SqlxErrorReport,
     task_cache_scan::{CacheScanError, scan_startup_cache},
+    task_setup::warn_about_cache_mounts,
     warn_once_or_debug, warn_once_or_info,
 };
 #[cfg(feature = "hyper")]
@@ -245,13 +246,15 @@ pub(crate) async fn main_loop(
         }
     }
 
+    let paths = CachePaths::new(&config.cache_directory);
+    warn_about_cache_mounts(paths, &mirrors).await;
+
     // Migration warning: the legacy flat layout cached flat-repo files
     // under `<cache>/<host>/<mirror_path>/flat/...`; lookups go to
     // `<cache>/<host>/flat/<mirror_path>/...`, so those directories are
     // unreachable disk waste.  Only warned about, never removed
     // automatically: a misconfigured alias change could otherwise wipe
     // live cache.
-    let paths = CachePaths::new(&config.cache_directory);
     for mirror in &mirrors {
         let legacy_flat = paths.legacy_flat_dir(mirror.site());
         match tokio::fs::symlink_metadata(&legacy_flat).await {
@@ -488,6 +491,7 @@ pub(crate) async fn main_loop(
     LISTEN_ADDR
         .set(addr)
         .expect("`main_loop` runs once per process");
+    ClientAcls::new(config, global_webif_hosts()).warn_if_unreachable(addr);
     info!("Ready and listening on http://{addr}");
 
     let drain_db_task = async move {

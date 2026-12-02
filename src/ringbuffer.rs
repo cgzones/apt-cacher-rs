@@ -7,7 +7,7 @@
 //! spills the window to the heap.
 
 use std::{
-    collections::VecDeque,
+    collections::{TryReserveError, VecDeque},
     num::NonZero,
     ops::{AddAssign, SubAssign},
 };
@@ -23,10 +23,13 @@ pub(crate) struct RingBuffer<T> {
 impl<T> RingBuffer<T> {
     #[must_use]
     pub(crate) fn new(capacity: NonZero<usize>) -> Self {
-        Self {
-            inner: VecDeque::with_capacity(capacity.get()),
-            capacity,
-        }
+        Self::try_new(capacity).expect("fixed ring capacity must fit")
+    }
+
+    pub(crate) fn try_new(capacity: NonZero<usize>) -> Result<Self, TryReserveError> {
+        let mut inner = VecDeque::new();
+        inner.try_reserve_exact(capacity.get())?;
+        Ok(Self { inner, capacity })
     }
 
     pub(crate) fn push(&mut self, item: T) {
