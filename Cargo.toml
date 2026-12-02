@@ -70,7 +70,7 @@ ipnet = "2.9.0"
 # shared memory statistics and result-code constants.
 libsqlite3-sys = { version = "0.40.0", default-features = false }
 log = "0.4.20"
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 memchr = "2.8"
 nix = { version = "0.32", features = ["fs", "hostname", "resource", "user"] }
 openssl = { version = "0.10", optional = true }
