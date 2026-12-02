@@ -14,17 +14,18 @@
 //! so cleanup's `tmp/` reap leaves the file alone for as long as the download
 //! may still use it.
 
-use std::{fmt, ops::Deref, path::Path};
+use std::{fmt, num::NonZero, ops::Deref, path::Path};
 
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    cache_layout::CachedFlavor,
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
     cache_paths::{CachePath, CachePaths},
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
     deb_mirror,
     error::ErrorReport,
-    fs_open::{CacheFile, count_cache_failure, nofollow_options},
+    fs_open::{CacheFile, count_cache_failure, nofollow_options, regular_metadata_blocking},
     global_cache_quota,
     guards::InitBarrier,
     http_etag::{ETag, StrongETag},
@@ -33,6 +34,7 @@ use crate::{
     metrics,
     partial_claim::PartialClaim,
     transfer_error::CacheError,
+    upstream_head::{FetchMode, ResumeState},
     warn_once_or_info, xattr_helpers,
 };
 
@@ -64,8 +66,8 @@ impl TargetMetadata {
 /// - `Fresh`: permanent cache flavor with no valid existing partial; the guard reserves
 ///   the deterministic partial path so a failed download can be resumed on the next attempt.
 /// - `Resumable`: permanent cache flavor with an existing valid partial whose file handle
-///   has been held open since the size/ETag check (avoiding TOCTOU); caller resumes from
-///   `file`'s current offset. `stored` holds the validators the first attempt persisted
+///   has been held open since the size/ETag check (avoiding TOCTOU). Acquiring the
+///   target seeks to the verified offset. `stored` holds the validators the first attempt persisted
 ///   on the partial (its `ETag` is always set: it is what made the partial resumable).
 ///
 /// Both guards are `OnDrop::Keep`: a partial survives a transient failure
@@ -84,7 +86,7 @@ pub(crate) struct ResumablePartial {
     file: std::fs::File,
     guard: TempPath,
     stored: UpstreamMetadata,
-    offset: std::num::NonZero<u64>,
+    offset: NonZero<u64>,
     expected_total: Option<u64>,
     validator: StrongETag,
 }
@@ -119,46 +121,22 @@ impl PartialDownload {
         }
     }
 
-    #[cfg(test)]
-    fn expected_total(&self) -> Option<u64> {
-        match self {
-            Self::Resumable(partial) => partial.expected_total,
-            Self::Fresh(_) | Self::Scratch => None,
-        }
-    }
-
-    pub(crate) fn resume_state(&self) -> Option<crate::upstream_head::ResumeState<'_>> {
-        match self {
-            Self::Resumable(partial) => Some(crate::upstream_head::ResumeState::new(
-                partial.offset,
-                partial.expected_total,
-                &partial.validator,
-            )),
-            Self::Fresh(_) | Self::Scratch => None,
-        }
-    }
-
     /// Select exactly one kind of upstream request. Scratch targets are also
     /// used for permanent files whose deterministic partial is still claimed.
     pub(crate) fn fetch_mode<C>(
         &self,
-        flavor: crate::cache_layout::CachedFlavor,
+        flavor: CachedFlavor,
         cached: Option<C>,
-    ) -> crate::upstream_head::FetchMode<'_, C> {
-        use crate::{cache_layout::CachedFlavor, upstream_head::FetchMode};
-        match flavor {
-            CachedFlavor::Permanent => self
-                .resume_state()
-                .map_or(FetchMode::Fresh(flavor), FetchMode::Resume),
-            CachedFlavor::Volatile => {
+    ) -> FetchMode<'_, C> {
+        match (flavor, self) {
+            (CachedFlavor::Permanent, Self::Resumable(partial)) => FetchMode::Resume(
+                ResumeState::new(partial.offset, partial.expected_total, &partial.validator),
+            ),
+            (CachedFlavor::Permanent, Self::Fresh(_) | Self::Scratch) => FetchMode::Fresh(flavor),
+            (CachedFlavor::Volatile, _) => {
                 cached.map_or(FetchMode::Fresh(flavor), FetchMode::Revalidate)
             }
         }
-    }
-
-    #[cfg(test)]
-    fn if_range(&self) -> Option<&str> {
-        self.resume_state().map(|state| state.if_range().as_ref())
     }
 
     /// The partial a quota reservation for this download accounts: `None`
@@ -221,10 +199,10 @@ impl PartialDownload {
             })
             .await
             .unwrap_or_else(|err| Err(job_failed("prepare partial resume", err))),
-            Self::Fresh(guard) => create_partial_file(guard, 0o640, initial).await,
+            Self::Fresh(guard) => create_partial_file(guard, initial).await,
             Self::Scratch => {
                 let path = CachePaths::global().scratch_file(filename);
-                create_scratch_file(path, 0o640, initial).await
+                create_scratch_file(path, initial).await
             }
         }
     }
@@ -255,7 +233,7 @@ pub(crate) async fn prepare_partial_resume(
     speaker: ResumeLog,
 ) -> Result<PartialDownload, PartialOpenFailure> {
     let path = partial_path_for_barrier(CachePaths::global(), ibarrier);
-    let quota = Some(global_cache_quota().clone());
+    let quota = global_cache_quota().clone();
     prepare_partial_resume_at(path, quota, ibarrier.debname(), ibarrier.mirror(), speaker).await
 }
 
@@ -297,7 +275,7 @@ impl ResumeLog {
 /// [`prepare_partial_resume`] free of the global lookups, for unit tests.
 async fn prepare_partial_resume_at(
     path: CachePath,
-    quota: Option<CacheQuota>,
+    quota: CacheQuota,
     debname: &str,
     mirror: &deb_mirror::Mirror,
     speaker: ResumeLog,
@@ -313,63 +291,60 @@ async fn prepare_partial_resume_at(
             return Ok(PartialDownload::Scratch);
         }
     };
-    match open_partial_file(claim, quota).await {
-        Ok((
-            OpenedPartial {
-                file,
-                size,
-                validators,
-            },
-            guard,
-        )) if size > 0 => {
-            if let Some(ResumeValidators {
-                if_range,
-                last_modified,
-                expected_total,
-            }) = validators
-            {
-                let stored = UpstreamMetadata {
-                    etag: Some(if_range.as_etag().clone()),
-                    last_modified,
-                };
-                if let Some(total) = expected_total {
-                    info!(
-                        "{} partial download ({} out of {}) for {debname} from mirror {mirror}, will attempt resume",
-                        speaker.lead("found"),
-                        HumanFmt::Size(size),
-                        HumanFmt::Size(total),
-                    );
-                } else {
-                    info!(
-                        "{} partial download ({}, total size unknown) for {debname} from mirror {mirror}, will attempt resume",
-                        speaker.lead("found"),
-                        HumanFmt::Size(size),
-                    );
-                }
-
-                Ok(PartialDownload::Resumable(ResumablePartial {
-                    file,
-                    guard,
-                    stored,
-                    offset: std::num::NonZero::new(size).expect("nonempty partial"),
-                    expected_total,
-                    validator: if_range,
-                }))
-            } else {
-                warn!(
-                    "{} download for {debname} from mirror {mirror} lacks a strong upstream ETag, discarding instead of resuming",
-                    speaker.lead("partial"),
+    let mut guard = TempPath::keeping(claim, quota);
+    // The job only inspects the file. Keeping the guard here lets a cancelled
+    // request release its claim even while inspection waits for a worker.
+    let path = CachePath::clone(&guard);
+    let inspection = tokio::task::spawn_blocking(move || inspect_partial_file(&path))
+        .await
+        .unwrap_or_else(|err| Err(job_failed("open partial file", err)));
+    match inspection {
+        Ok(PartialInspection::Resumable {
+            file,
+            offset,
+            validator,
+            last_modified,
+            expected_total,
+        }) => {
+            if let Some(total) = expected_total {
+                info!(
+                    "{} partial download ({} out of {}) for {debname} from mirror {mirror}, will attempt resume",
+                    speaker.lead("found"),
+                    HumanFmt::Size(offset.get()),
+                    HumanFmt::Size(total),
                 );
-                drop(file);
-                Ok(PartialDownload::Fresh(guard.renew().await))
+            } else {
+                info!(
+                    "{} partial download ({}, total size unknown) for {debname} from mirror {mirror}, will attempt resume",
+                    speaker.lead("found"),
+                    HumanFmt::Size(offset.get()),
+                );
             }
+            Ok(PartialDownload::Resumable(ResumablePartial {
+                file,
+                guard,
+                stored: UpstreamMetadata {
+                    etag: Some(validator.as_etag().clone()),
+                    last_modified,
+                },
+                offset,
+                expected_total,
+                validator,
+            }))
         }
-        Ok((_, guard)) | Err(PartialOpenError::NotFound(guard)) => {
+        Ok(PartialInspection::Missing) => {
+            guard.set_on_disk(false);
             Ok(PartialDownload::Fresh(guard))
         }
-        // Recoverable without touching the other names: unlinking ours
-        // removes one link, and the fresh download starts on a new inode.
-        Err(PartialOpenError::HardLinked { nlink, guard }) => {
+        Ok(PartialInspection::Empty) => Ok(PartialDownload::Fresh(guard)),
+        Ok(PartialInspection::NoStrongETag) => {
+            warn!(
+                "{} download for {debname} from mirror {mirror} lacks a strong upstream ETag, discarding instead of resuming",
+                speaker.lead("partial"),
+            );
+            Ok(PartialDownload::Fresh(guard.renew().await))
+        }
+        Ok(PartialInspection::HardLinked(nlink)) => {
             metrics::PARTIAL_HARDLINKED.increment();
             warn!(
                 "{} download {guard} for {debname} from mirror {mirror} has {nlink} hard links instead of one, discarding instead of resuming to leave the other links untouched",
@@ -377,26 +352,8 @@ async fn prepare_partial_resume_at(
             );
             Ok(PartialDownload::Fresh(guard.renew().await))
         }
-        Err(PartialOpenError::Failed { failure, guard }) => {
-            Err(PartialOpenFailure { failure, guard })
-        }
+        Err(failure) => Err(PartialOpenFailure { failure, guard }),
     }
-}
-
-/// Why `open_partial_file` did not hand back a resumable file.
-#[derive(Debug)]
-enum PartialOpenError {
-    /// The normal fresh-download case, not logged and not counted.
-    NotFound(TempPath),
-    /// A regular file whose link count is `nlink`, not one: resuming would
-    /// write an inode other names share.
-    HardLinked { nlink: u64, guard: TempPath },
-    /// Any other open/stat/seek failure, already counted, or a cancelled or
-    /// panicked open job ([`job_failed`]), which counts nowhere.
-    Failed {
-        failure: CacheError,
-        guard: TempPath,
-    },
 }
 
 /// [`prepare_partial_resume`] could not open the deterministic partial path.
@@ -414,7 +371,7 @@ enum OnDrop {
     /// on the path until it drops.
     Keep {
         claim: PartialClaim,
-        quota: Option<CacheQuota>,
+        quota: CacheQuota,
         /// Whether a file may sit at the path. A guard whose path was found
         /// empty or whose file it unlinked releases its claim without
         /// reporting a kept partial.
@@ -432,7 +389,7 @@ pub(crate) struct TempPath {
 }
 
 impl TempPath {
-    fn keeping(claim: PartialClaim, quota: Option<CacheQuota>) -> Self {
+    fn keeping(claim: PartialClaim, quota: CacheQuota) -> Self {
         Self {
             on_drop: OnDrop::Keep {
                 claim,
@@ -465,7 +422,7 @@ impl TempPath {
                 claim: _,
                 quota,
                 on_disk: _,
-            } => quota.as_ref(),
+            } => Some(quota),
             OnDrop::Remove(_) | OnDrop::Defused => None,
         }
     }
@@ -481,18 +438,6 @@ impl TempPath {
             } => *on_disk = present,
             OnDrop::Remove(_) | OnDrop::Defused => {}
         }
-    }
-
-    #[cfg(test)]
-    fn keeps_file(&self) -> bool {
-        matches!(
-            self.on_drop,
-            OnDrop::Keep {
-                claim: _,
-                quota: _,
-                on_disk: true,
-            }
-        )
     }
 
     pub(crate) fn defuse(mut self) {
@@ -574,12 +519,11 @@ impl fmt::Debug for TempPath {
         match &self.on_drop {
             OnDrop::Keep {
                 claim,
-                quota,
+                quota: _,
                 on_disk,
             } => f
                 .debug_struct("Keep")
                 .field("path", claim.path())
-                .field("accounted", &quota.is_some())
                 .field("on_disk", on_disk)
                 .finish(),
             OnDrop::Remove(path) => f.debug_tuple("Remove").field(path).finish(),
@@ -667,12 +611,14 @@ fn job_failed(operation: &'static str, err: tokio::task::JoinError) -> CacheErro
     CacheError::io(operation, std::io::Error::other(err))
 }
 
+/// The mode of every file a download writes into.
+const PARTIAL_FILE_MODE: u32 = 0o640;
+
 /// Create a readable/writable temporary file with a unique extension.
 /// Splice demotion duplicates this descriptor to read the growing file without
 /// reopening its pathname.
 pub(crate) async fn create_scratch_file(
     mut path: CachePath,
-    mode: u32,
     initial: Option<TargetMetadata>,
 ) -> Result<(CacheFile, TempPath), CacheError> {
     tokio::task::spawn_blocking(move || {
@@ -696,7 +642,7 @@ pub(crate) async fn create_scratch_file(
                 .create_new(true)
                 .read(true)
                 .write(true)
-                .mode(mode)
+                .mode(PARTIAL_FILE_MODE)
                 .open(&path)
             {
                 Ok(file) => {
@@ -738,116 +684,52 @@ fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> Ca
     paths.partial_file(ibarrier.layout(), ibarrier.site(), Path::new(&filename))
 }
 
-struct OpenedPartial {
-    file: std::fs::File,
-    size: u64,
-    validators: Option<ResumeValidators>,
+enum PartialInspection {
+    Missing,
+    Empty,
+    HardLinked(u64),
+    NoStrongETag,
+    Resumable {
+        file: std::fs::File,
+        offset: NonZero<u64>,
+        validator: StrongETag,
+        last_modified: Option<LastModified>,
+        expected_total: Option<u64>,
+    },
 }
 
-struct ResumeValidators {
-    if_range: StrongETag,
-    last_modified: Option<LastModified>,
-    expected_total: Option<u64>,
-}
+/// Inspect the claimed path, keeping the open inode only for a valid resume.
+fn inspect_partial_file(path: &CachePath) -> Result<PartialInspection, CacheError> {
+    use std::os::unix::fs::MetadataExt as _;
 
-impl ResumeValidators {
-    fn read(file: &std::fs::File, path: &Path) -> Option<Self> {
-        let if_range = xattr_helpers::read::<ETag>(file, path)?.into_strong()?;
-        Some(Self {
-            if_range,
-            last_modified: xattr_helpers::read::<LastModified>(file, path),
-            expected_total: xattr_helpers::read::<xattr_helpers::ExpectedSize>(file, path)
-                .map(|size| size.0),
-        })
-    }
-}
-
-/// Open the existing partial file at the claimed path for writing at the end,
-/// returning the file, its current size, and an `OnDrop::Keep` `TempPath`
-/// guard holding the claim.
-///
-/// Uses `write(true)` + seek instead of `append(true)` so that splice(2) can use explicit
-/// file offsets (`O_APPEND` is incompatible with splice's offset parameter).
-///
-/// A file whose link count is not one is not resumed
-/// ([`PartialOpenError::HardLinked`]): writing its inode would also change
-/// every other name of it, e.g. the copy a hard-link backup snapshot or a
-/// deduplication tool made. `O_NOFOLLOW` only rejects symlinks.
-async fn open_partial_file(
-    claim: PartialClaim,
-    quota: Option<CacheQuota>,
-) -> Result<(OpenedPartial, TempPath), PartialOpenError> {
-    use std::{io::Seek as _, os::unix::fs::MetadataExt as _};
-
-    enum FileOpsError {
-        NotFound,
-        HardLinked(u64),
-        Failed(CacheError),
-    }
-
-    fn file_ops(path: &CachePath) -> Result<OpenedPartial, FileOpsError> {
-        let mut file = nofollow_options()
-            .write(true)
-            .read(true)
-            .open(path)
-            .map_err(|err| {
-                if err.kind() == tokio::io::ErrorKind::NotFound {
-                    FileOpsError::NotFound
-                } else {
-                    FileOpsError::Failed(CacheError::counted_io("open partial file", path, err))
-                }
-            })?;
-
-        let mdata = file.metadata().map_err(|err| {
-            FileOpsError::Failed(CacheError::counted_io(
-                "get metadata of partial file",
-                path,
-                err,
-            ))
-        })?;
-        if !mdata.file_type().is_file() {
-            metrics::CACHE_NON_REGULAR.increment();
-            return Err(FileOpsError::Failed(CacheError::invalid(
-                "partial file metadata",
-                format!("{path} is not a regular file"),
-            )));
+    // Splice uses explicit offsets, which are incompatible with O_APPEND.
+    let file = match nofollow_options().write(true).read(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PartialInspection::Missing);
         }
-        if mdata.nlink() != 1 {
-            return Err(FileOpsError::HardLinked(mdata.nlink()));
-        }
-
-        let size = file.seek(std::io::SeekFrom::End(0)).map_err(|err| {
-            FileOpsError::Failed(CacheError::counted_io("seek partial file", path, err))
-        })?;
-
-        let validators = if size == 0 {
-            None
-        } else {
-            ResumeValidators::read(&file, path)
-        };
-        Ok(OpenedPartial {
-            file,
-            size,
-            validators,
-        })
+        Err(err) => return Err(CacheError::counted_io("open partial file", path, err)),
+    };
+    let metadata = regular_metadata_blocking(&file, path, "inspect partial file")?;
+    // A resumed write would also change every other name of a shared inode.
+    if metadata.nlink() != 1 {
+        return Ok(PartialInspection::HardLinked(metadata.nlink()));
     }
-
-    let mut guard = TempPath::keeping(claim, quota);
-    // The guard stays with the request: one cancelled while the open waits
-    // for a worker releases its claim at once, so a retry can resume.
-    let path = CachePath::clone(&guard);
-    let result = tokio::task::spawn_blocking(move || file_ops(&path))
-        .await
-        .unwrap_or_else(|err| Err(FileOpsError::Failed(job_failed("open partial file", err))));
-    match result {
-        Ok(opened) => Ok((opened, guard)),
-        Err(FileOpsError::NotFound) => {
-            guard.set_on_disk(false);
-            Err(PartialOpenError::NotFound(guard))
-        }
-        Err(FileOpsError::HardLinked(nlink)) => Err(PartialOpenError::HardLinked { nlink, guard }),
-        Err(FileOpsError::Failed(failure)) => Err(PartialOpenError::Failed { failure, guard }),
-    }
+    let Some(offset) = NonZero::new(metadata.len()) else {
+        return Ok(PartialInspection::Empty);
+    };
+    let Some(validator) = xattr_helpers::read::<ETag>(&file, path).and_then(ETag::into_strong)
+    else {
+        return Ok(PartialInspection::NoStrongETag);
+    };
+    Ok(PartialInspection::Resumable {
+        last_modified: xattr_helpers::read::<LastModified>(&file, path),
+        expected_total: xattr_helpers::read::<xattr_helpers::ExpectedSize>(&file, path)
+            .map(|size| size.0),
+        file,
+        offset,
+        validator,
+    })
 }
 
 /// A file already at the path (e.g. the empty partial an attempt that failed
@@ -857,22 +739,21 @@ async fn open_partial_file(
 /// reports -- and any xattrs it wrote.
 async fn create_partial_file(
     guard: TempPath,
-    mode: u32,
     initial: Option<TargetMetadata>,
 ) -> Result<(CacheFile, TempPath), CacheError> {
-    fn open(path: &Path, mode: u32) -> std::io::Result<std::fs::File> {
+    fn open(path: &Path) -> std::io::Result<std::fs::File> {
         nofollow_options()
             .create_new(true)
             .write(true)
             .read(true)
-            .mode(mode)
+            .mode(PARTIAL_FILE_MODE)
             .open(path)
     }
 
-    fn file_ops(guard: &mut TempPath, mode: u32) -> Result<std::fs::File, CacheError> {
+    fn file_ops(guard: &mut TempPath) -> Result<std::fs::File, CacheError> {
         // Open first: a missing parent or an existing leftover each allow one
         // recovery step before we retry exclusive creation.
-        match open(guard, mode) {
+        match open(guard) {
             Ok(file) => {
                 guard.set_on_disk(true);
                 return Ok(file);
@@ -904,7 +785,7 @@ async fn create_partial_file(
                 ));
             }
         }
-        let file = open(guard, mode)
+        let file = open(guard)
             .map_err(|err| CacheError::counted_io("create partial cache file", guard, err))?;
         guard.set_on_disk(true);
         Ok(file)
@@ -914,7 +795,7 @@ async fn create_partial_file(
     // across the leftover's unlink and the create.
     tokio::task::spawn_blocking(move || {
         let mut guard = guard;
-        let file = file_ops(&mut guard, mode)?;
+        let file = file_ops(&mut guard)?;
         if let Some(initial) = initial {
             initial.write(&file, &guard, TargetFile::New);
         }
@@ -926,13 +807,14 @@ async fn create_partial_file(
 
 #[cfg(test)]
 mod tests {
-    use std::{io::Write as _, path::PathBuf};
+    use std::path::PathBuf;
+    use tokio::io::AsyncWriteExt as _;
 
     use super::*;
-    use crate::cache_quota::QUOTA_BLOCK_SIZE;
+    use crate::cache_quota::{QUOTA_BLOCK_SIZE, accounted_size};
     use crate::partial_claim::is_claimed;
     use crate::{
-        test_support::{pause_blocking_pool, structured_mirror},
+        test_support::{events_during, pause_blocking_pool, structured_mirror},
         xattr_helpers::tests::plant_raw,
     };
 
@@ -945,9 +827,23 @@ mod tests {
         std::fs::write(path, bytes).expect("write");
     }
 
-    async fn prepare(
+    fn quota_for(path: &Path) -> CacheQuota {
+        CacheQuota::new(accounted_size(partial_len(path)), None)
+    }
+
+    fn reports_kept(guard: TempPath) -> bool {
+        events_during(|| drop(guard))
+            .iter()
+            .any(|(_, message)| message.starts_with("Keeping partial download file "))
+    }
+
+    async fn prepare(path: &Path) -> Result<PartialDownload, PartialOpenFailure> {
+        prepare_with_quota(path, quota_for(path)).await
+    }
+
+    async fn prepare_with_quota(
         path: &Path,
-        quota: Option<CacheQuota>,
+        quota: CacheQuota,
     ) -> Result<PartialDownload, PartialOpenFailure> {
         let mirror = structured_mirror("deb.example.org", "debian");
         prepare_partial_resume_at(
@@ -958,6 +854,15 @@ mod tests {
             ResumeLog::Unprefixed,
         )
         .await
+    }
+
+    fn assert_resume_request(resume: &PartialDownload, expected_total: Option<u64>) {
+        use crate::xattr_helpers::XattrValue as _;
+        let tag = ETag::parse("\"strong\"").unwrap().into_strong().unwrap();
+        assert_eq!(
+            resume.fetch_mode::<()>(CachedFlavor::Permanent, None),
+            FetchMode::Resume(ResumeState::new(crate::nonzero!(13), expected_total, &tag))
+        );
     }
 
     fn expect_fresh(partial: PartialDownload, why: &str) -> TempPath {
@@ -987,14 +892,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
 
-        let resume = prepare(&path, None)
+        let resume = prepare(&path)
             .await
             .expect("no partial is a fresh download");
         let reserved = resume.reserved_partial().expect("a kept partial");
         let guard = expect_fresh(resume, "no partial on disk");
-        assert!(!guard.keeps_file(), "an empty path reports no kept partial");
         assert!(is_claimed(&path), "claimed");
-        drop(guard);
+        assert!(
+            !reports_kept(guard),
+            "an empty path reports no kept partial"
+        );
         assert!(is_claimed(&path), "the reservation still measures the path");
         drop(reserved);
         assert!(!is_claimed(&path), "released");
@@ -1008,7 +915,7 @@ mod tests {
         let held = claim(&path);
 
         let before = metrics::PARTIAL_CLAIM_CONTENDED.get();
-        let resume = prepare(&path, None)
+        let resume = prepare(&path)
             .await
             .expect("a scratch download, not a failure");
         assert_eq!(resume.offset(), 0);
@@ -1046,24 +953,21 @@ mod tests {
 
     #[tokio::test]
     async fn into_target_rejects_a_size_mismatch_without_counting_io() {
-        use crate::xattr_helpers::XattrValue as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("x.partial");
-        tokio::fs::write(&path, b"12345").await.expect("seed");
-        let (OpenedPartial { file, .. }, guard) =
-            open_partial_file(claim(&path), None).await.expect("reopen");
+        seed(&path, b"1234");
+        let file = nofollow_options().write(true).open(&path).unwrap();
+        if !plant_raw::<ETag>(&file, b"\"strong\"") {
+            return;
+        }
+        let resume = prepare(&path).await.expect("inspect the four-byte partial");
+        file.set_len(5)
+            .expect("change the size before acquiring the target");
         let before = metrics::CACHE_IO_FAILURE.get();
-        let err = PartialDownload::Resumable(ResumablePartial {
-            file,
-            guard,
-            stored: UpstreamMetadata::from_upstream(Some("\"strong\""), None),
-            offset: crate::nonzero!(4),
-            expected_total: None,
-            validator: ETag::parse("\"strong\"").unwrap().into_strong().unwrap(),
-        })
-        .into_target(Path::new("x.deb"), None)
-        .await
-        .expect_err("5 != 4");
+        let err = resume
+            .into_target(Path::new("x.deb"), None)
+            .await
+            .expect_err("the inspected size must still match");
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before);
         assert!(
             err.to_string().contains("validate resumed partial size"),
@@ -1076,7 +980,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let base = dir.path().join("missing/volatile");
         let before = metrics::CACHE_IO_FAILURE.get();
-        let error = create_scratch_file(base.as_path().into(), 0o640, None)
+        let error = create_scratch_file(base.as_path().into(), None)
             .await
             .expect_err("missing parent");
         let report = ErrorReport(&error).to_string();
@@ -1109,7 +1013,7 @@ mod tests {
             .unwrap();
         let resume = pause_blocking_pool(&runtime);
         runtime.block_on(async {
-            let mut opening = Box::pin(create_scratch_file(path.as_path().into(), 0o640, None));
+            let mut opening = Box::pin(create_scratch_file(path.as_path().into(), None));
             assert!(
                 opening
                     .as_mut()
@@ -1133,7 +1037,7 @@ mod tests {
             .build()
             .expect("test runtime");
         let (removed, kept) = runtime.block_on(async {
-            let (file, guard) = create_scratch_file(base.as_path().into(), 0o640, None)
+            let (file, guard) = create_scratch_file(base.as_path().into(), None)
                 .await
                 .expect("tempfile");
             let removed = guard.to_path_buf();
@@ -1142,7 +1046,7 @@ mod tests {
             drop(file);
             drop(guard);
 
-            let (file, guard) = create_scratch_file(dir.path().join("keep").into(), 0o640, None)
+            let (file, guard) = create_scratch_file(dir.path().join("keep").into(), None)
                 .await
                 .expect("tempfile");
             let kept = guard.to_path_buf();
@@ -1165,40 +1069,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn partial_lifecycle_create_keep_reopen_remove() {
+    async fn a_fresh_partial_keeps_its_bytes_for_the_next_attempt() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
-
-        let guard = match open_partial_file(claim(&path), None).await {
-            Err(PartialOpenError::NotFound(guard)) => Some(guard),
-            Ok(_) | Err(PartialOpenError::HardLinked { .. } | PartialOpenError::Failed { .. }) => {
-                None
-            }
-        }
-        .expect("no partial exists yet");
-        assert_eq!(guard.as_ref(), path.as_path());
-
-        let (file, guard) = create_partial_file(guard, 0o640, None)
+        let fresh = prepare(&path).await.expect("inspect missing partial");
+        let (file, guard) = fresh
+            .into_target(Path::new("x.deb"), None)
             .await
             .expect("create partial");
-        let mut file = file.into_std();
-        file.write_all(b"hello").expect("write");
+        let mut file = file.into_tokio();
+        file.write_all(b"hello").await.expect("write");
+        file.flush().await.expect("flush");
         drop(file);
         drop(guard);
-        tokio::task::yield_now().await;
-        assert!(path.is_file(), "a partial survives its guard");
-
-        let (OpenedPartial { mut file, size, .. }, guard) = open_partial_file(claim(&path), None)
-            .await
-            .expect("partial reopens");
-        assert_eq!(size, 5);
-        std::io::Write::write_all(&mut file, b"!").expect("resume write");
-        assert_eq!(std::fs::read(&path).expect("read resumed file"), b"hello!");
-        drop(file);
-
-        guard.remove_blocking();
-        assert!(!path.exists(), "remove unlinks regardless of OnDrop");
-        assert!(!is_claimed(&path), "the removed guard's claim is released");
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+        assert!(!is_claimed(&path), "the next attempt can claim the partial");
     }
 
     #[test]
@@ -1213,7 +1098,7 @@ mod tests {
             .unwrap();
         let resume = pause_blocking_pool(&runtime);
         runtime.block_on(async {
-            let mut preparing = Box::pin(prepare(&path, None));
+            let mut preparing = Box::pin(prepare(&path));
             assert!(
                 preparing
                     .as_mut()
@@ -1243,8 +1128,8 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"leftover");
         runtime.block_on(async {
-            let guard = TempPath::keeping(claim(&path), None);
-            let mut create = Box::pin(create_partial_file(guard, 0o640, None));
+            let guard = TempPath::keeping(claim(&path), quota_for(&path));
+            let mut create = Box::pin(create_partial_file(guard, None));
 
             // Queue the one job (exclusive open, leftover unlink, retried
             // create) behind a paused worker, then cancel the request.
@@ -1281,22 +1166,16 @@ mod tests {
         let _context = handle.enter();
         let io_failure = metrics::CACHE_IO_FAILURE.get();
 
-        let scratch = create_scratch_file(dir.path().join("volatile").into(), 0o640, None);
+        let scratch = create_scratch_file(dir.path().join("volatile").into(), None);
         assert!(scratch.now_or_never().expect("cancelled").is_err());
-        assert!(matches!(
-            open_partial_file(claim(&path), None).now_or_never(),
-            Some(Err(PartialOpenError::Failed {
-                failure: _,
-                guard: _
-            }))
-        ));
-        let create = create_partial_file(TempPath::keeping(claim(&path), None), 0o640, None);
+        assert!(prepare(&path).now_or_never().expect("cancelled").is_err());
+        let create = create_partial_file(TempPath::keeping(claim(&path), quota_for(&path)), None);
         assert!(create.now_or_never().expect("cancelled").is_err());
         let resume = PartialDownload::Resumable(ResumablePartial {
             file: nofollow_options().read(true).open(&path).unwrap(),
-            guard: TempPath::keeping(claim(&path), None),
+            guard: TempPath::keeping(claim(&path), quota_for(&path)),
             stored: UpstreamMetadata::default(),
-            offset: std::num::NonZero::new(5).unwrap(),
+            offset: crate::nonzero!(5),
             expected_total: None,
             validator: ETag::parse("\"strong\"").unwrap().into_strong().unwrap(),
         })
@@ -1319,47 +1198,41 @@ mod tests {
         let planted = plant_raw::<ETag>(&leftover, b"\"old\"");
         let old_ino = leftover.metadata().expect("stat leftover").ino();
 
-        let (file, guard) = create_partial_file(TempPath::keeping(claim(&path), None), 0o640, None)
-            .await
-            .expect("create over a leftover");
-        let file = file.into_std();
+        let (file, guard) =
+            create_partial_file(TempPath::keeping(claim(&path), quota_for(&path)), None)
+                .await
+                .expect("create over a leftover");
+        let file = file.into_regular(&path).expect("stat new partial");
         assert_eq!(guard.as_ref(), path.as_path());
-        assert!(guard.keeps_file(), "the created partial is kept on failure");
         assert_ne!(
-            file.metadata().expect("stat new").ino(),
+            file.metadata().ino(),
             old_ino,
             "the download starts on a new inode"
         );
         if planted {
             assert!(
-                xattr_helpers::read::<ETag>(&file, &path).is_none(),
+                xattr_helpers::read::<ETag>(file.file(), &path).is_none(),
                 "the leftover's xattrs stay with the leftover"
             );
         }
+        assert!(reports_kept(guard), "the created partial is reported kept");
         drop(leftover);
     }
 
     #[tokio::test]
-    async fn open_partial_file_rejects_a_non_regular_file() {
+    async fn preparing_a_non_regular_partial_leaves_it_untouched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
 
         let before = metrics::CACHE_NON_REGULAR.get();
-        let guard = match open_partial_file(claim(&path), None).await {
-            Err(PartialOpenError::Failed { failure: _, guard }) => Some(guard),
-            Ok(_) | Err(PartialOpenError::NotFound(_) | PartialOpenError::HardLinked { .. }) => {
-                None
-            }
-        }
-        .expect("a FIFO is not a partial");
+        let failure = prepare(&path).await.err().expect("a FIFO is not a partial");
         assert!(
             metrics::CACHE_NON_REGULAR.get() > before,
             "the anomaly is counted"
         );
-        drop(guard);
-        tokio::task::yield_now().await;
+        drop(failure);
         assert!(path.exists(), "the guard keeps the path untouched");
     }
 
@@ -1376,24 +1249,23 @@ mod tests {
         std::fs::hard_link(&other, &path).expect("link the partial to it");
 
         let before = metrics::PARTIAL_HARDLINKED.get();
-        let resume = prepare(&path, None)
+        let resume = prepare(&path)
             .await
             .expect("a hardlinked partial is a fresh download");
         assert_eq!(metrics::PARTIAL_HARDLINKED.get() - before, 1, "counted");
         assert_eq!(resume.offset(), 0);
-        assert_eq!(resume.if_range(), None);
         let guard = expect_fresh(resume, "a shared inode is never resumed");
         assert!(!path.exists(), "the partial's own name is unlinked");
-        assert!(
-            !guard.keeps_file(),
-            "the unlinked partial is not reported kept"
-        );
         assert_eq!(
             guard.as_ref(),
             path.as_path(),
             "the guard still reserves the path"
         );
 
+        assert!(
+            !reports_kept(guard),
+            "the unlinked partial is not reported kept"
+        );
         let other_meta = std::fs::metadata(&other).expect("the other name stays");
         assert_eq!(other_meta.nlink(), 1, "only the partial's link is gone");
         assert_eq!(
@@ -1408,12 +1280,10 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"stale");
 
-        let resume = prepare(&path, None)
+        let resume = prepare(&path)
             .await
             .expect("a discarded partial is a fresh download");
         assert_eq!(resume.offset(), 0);
-        assert_eq!(resume.expected_total(), None);
-        assert_eq!(resume.if_range(), None);
         let guard = expect_fresh(resume, "no ETag means no resume");
         assert!(!path.exists(), "the stale partial is unlinked");
         assert_eq!(
@@ -1435,13 +1305,13 @@ mod tests {
         }
         drop(std_file);
 
-        let resume = prepare(&path, None)
+        let resume = prepare(&path)
             .await
             .expect("a discarded partial is a fresh download");
         assert_eq!(resume.offset(), 0);
         assert_eq!(
-            resume.if_range(),
-            None,
+            resume.fetch_mode::<()>(CachedFlavor::Permanent, None),
+            FetchMode::Fresh(CachedFlavor::Permanent),
             "a weak tag must never be sent as If-Range"
         );
         assert!(
@@ -1469,14 +1339,8 @@ mod tests {
         );
         drop(std_file);
 
-        let mut resume = prepare(&path, None).await.expect("the partial reopens");
-        assert_eq!(resume.offset(), 13);
-        assert_eq!(resume.expected_total(), None, "no expected-size xattr");
-        assert_eq!(resume.if_range(), Some("\"strong\""));
-        assert!(
-            matches!(resume, PartialDownload::Resumable(_)),
-            "a strong ETag makes the partial resumable"
-        );
+        let mut resume = prepare(&path).await.expect("the partial reopens");
+        assert_resume_request(&resume, None);
         assert_eq!(
             resume.resumed_validators(),
             Some(&UpstreamMetadata::from_upstream(
@@ -1489,7 +1353,6 @@ mod tests {
         // the same path.
         resume.discard_resume().await;
         assert_eq!(resume.offset(), 0);
-        assert_eq!(resume.expected_total(), None);
         assert!(
             matches!(resume, PartialDownload::Fresh(_)),
             "discard_resume yields Fresh"
@@ -1503,7 +1366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_partial_resume_reports_the_expected_total_from_xattr() {
+    async fn a_resumed_target_appends_at_the_offset_sent_upstream() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
         seed(&path, b"partial-bytes");
@@ -1519,14 +1382,21 @@ mod tests {
         );
         drop(std_file);
 
-        let resume = prepare(&path, None).await.expect("the partial reopens");
-        assert_eq!(resume.offset(), 13);
-        assert_eq!(
-            resume.expected_total(),
-            Some(4096),
-            "the stored total is what lets a resume detect an upstream size change"
-        );
-        assert_eq!(resume.if_range(), Some("\"strong\""));
+        let resume = prepare(&path).await.expect("the partial reopens");
+        assert_resume_request(&resume, Some(4096));
+        let (file, guard) = resume
+            .into_target(Path::new("x.deb"), None)
+            .await
+            .expect("acquire resume target");
+        let mut file = file.into_tokio();
+        file.write_all(b"!")
+            .await
+            .expect("append after the inspected prefix");
+        file.flush().await.expect("flush");
+        assert_eq!(std::fs::read(&path).unwrap(), b"partial-bytes!");
+        guard.remove_blocking();
+        assert!(!path.exists(), "explicit removal unlinks the partial");
+        assert!(!is_claimed(&path), "removal releases the claim");
     }
 
     #[tokio::test]
@@ -1539,14 +1409,14 @@ mod tests {
         let quota = CacheQuota::new(11 * QUOTA_BLOCK_SIZE, None);
 
         // Without an ETag the partial is discarded.
-        let resume = prepare(&path, Some(quota.clone()))
+        let resume = prepare_with_quota(&path, quota.clone())
             .await
             .expect("a discarded partial is a fresh download");
         assert_eq!(quota.current_size(), 10 * QUOTA_BLOCK_SIZE);
         let guard = expect_fresh(resume, "no ETag means no resume");
 
         std::fs::write(&path, b"leftover!").expect("plant leftover");
-        let (file, guard) = create_partial_file(guard, 0o640, None)
+        let (file, guard) = create_partial_file(guard, None)
             .await
             .expect("create over a leftover");
         assert_eq!(
@@ -1564,7 +1434,7 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"");
 
-        let resume = prepare(&path, None)
+        let resume = prepare(&path)
             .await
             .expect("an empty partial is a fresh download");
         assert_eq!(resume.offset(), 0);

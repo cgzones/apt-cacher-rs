@@ -59,6 +59,7 @@ use crate::guards::{Consequence, DownloadBarrier, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
 use crate::humanfmt::HumanFmt;
+use crate::index_parser::HashAlgo;
 use crate::integrity::{self, note_cached_index_touch, note_release_revalidated};
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
 use crate::partial_file::{self, TempPath};
@@ -97,9 +98,8 @@ use acquire::{
 };
 pub(crate) use body::DrainedCacheWriter;
 use body::{
-    BodyClient, BodyOutcome, BodyTransfer, CacheWriteMode, CacheWriter, ClientEnd,
-    SpliceRangeFilter, range_slice, shutdown_client_write, splice_proxy_body,
-    splice_proxy_body_tls,
+    BodyClient, BodyOutcome, BodyTransfer, CacheWriter, ClientEnd, SpliceRangeFilter, range_slice,
+    shutdown_client_write, splice_proxy_body, splice_proxy_body_tls,
 };
 use commit::{CompletionBytes, Served};
 use detached::DetachedDownload;
@@ -401,8 +401,9 @@ struct HeadValidators {
 /// new file -- `partial_file::create_partial_file` -- so its creation date
 /// does not become that download's synthesized `Last-Modified`).
 ///
-/// The caller selects the transport's write mode; the writer enables hashing
-/// only when it can cover the entire file, including the prefix.
+/// `stream_hash` is the digest to compute while writing, for a transport
+/// whose bytes pass through userspace; the writer hashes only when that can
+/// cover the entire file, including the prefix.
 #[expect(
     clippy::too_many_arguments,
     reason = "one call per download path; the arguments are the download's identity"
@@ -419,7 +420,7 @@ async fn prepare_cache_target(
     quota_phase: &'static str,
     client_range: RangeRequestHeaders<'_>,
     phase_416: &'static str,
-    mode: CacheWriteMode,
+    stream_hash: Option<HashAlgo>,
 ) -> Result<Option<(CacheTarget, ServeParams)>, SpliceProxyError> {
     // Not created here: `integrity::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. Everything below tolerates its absence:
@@ -522,20 +523,13 @@ async fn prepare_cache_target(
         )
         .await;
 
-    let (dbarrier, writer) = dbarrier
-        // Like the two `ibarrier.run`s above: this failure is
-        // `ReportedBeforeHeader`, so the backend still writes a 5xx.
-        .run(Consequence::Respond, async |barrier| {
-            CacheWriter::new(
-                tempfile,
-                resume_offset.try_into().expect("download size fits in i64"),
-                mode,
-                barrier,
-                &temppath,
-            )
-        })
-        .await
-        .map_err(|failed| SpliceProxyError::ReportedBeforeHeader(failed.into_reported()))?;
+    let writer = CacheWriter::new(
+        tempfile,
+        resume_offset.try_into().expect("download size fits in i64"),
+        stream_hash,
+        &dbarrier,
+        &temppath,
+    );
     let target = CacheTarget {
         writer,
         dbarrier,
@@ -1006,7 +1000,7 @@ async fn write_body_prefix_to_cache(
     consequence: Consequence,
 ) -> Result<CacheTarget, ReportedDownloadFailure> {
     land_in_cache(target, body_prefix.len(), consequence, async |writer| {
-        writer.write_prefix(body_prefix).await
+        writer.write_owned(&mut body_prefix.to_vec()).await
     })
     .await
 }
@@ -1153,18 +1147,28 @@ async fn transfer_body(
         },
     ) = target
         .run(consequence, async |writer, barrier| {
-            let xfer = BodyTransfer::new(
-                client,
-                writer,
-                barrier,
-                range_filter,
-                splice_count,
-                mirror_peak,
-                global_config(),
-            );
+            let config = global_config();
             if let Some(tcp) = upstream.zero_copy() {
+                let xfer = BodyTransfer::new(
+                    client,
+                    writer.install_pipes()?,
+                    barrier,
+                    range_filter,
+                    splice_count,
+                    mirror_peak,
+                    config,
+                );
                 splice_proxy_body(xfer, tcp).await
             } else {
+                let xfer = BodyTransfer::new(
+                    client,
+                    writer.install_buffer(splice_count)?,
+                    barrier,
+                    range_filter,
+                    splice_count,
+                    mirror_peak,
+                    config,
+                );
                 splice_proxy_body_tls(xfer, upstream).await
             }
         })
@@ -1436,18 +1440,19 @@ pub(crate) async fn splice_proxy(
         return Ok(SpliceProxyOutcome::Served);
     };
 
-    // Select the transport mode before creating the writer. The writer itself
-    // excludes resumed suffixes from whole-file hashing.
-    let mode = if upstream.zero_copy().is_some() {
-        CacheWriteMode::Kernel
+    // A zero-copy body never reaches userspace, so only the userspace loop
+    // can hash while writing. The writer itself excludes resumed suffixes
+    // from whole-file hashing.
+    let stream_hash = if upstream.zero_copy().is_some() {
+        None
     } else {
-        CacheWriteMode::Userspace(integrity::stream_hash_algo_for_download(
+        integrity::stream_hash_algo_for_download(
             conn_details.resource_kind,
             ibarrier.raw_uri_path(),
             &conn_details.debname,
             conn_details.mirror.format_authority(),
             conn_details.mirror.path(),
-        ))
+        )
     };
 
     let Some((target, range_plan)) = prepare_cache_target(
@@ -1462,7 +1467,7 @@ pub(crate) async fn splice_proxy(
         "quota 503",
         client_range,
         "416 response",
-        mode,
+        stream_hash,
     )
     .await?
     else {

@@ -1155,7 +1155,6 @@ async fn serve_joined(
             drop(status);
             // A caller-supplied snapshot (the stale-volatile revalidation
             // path) wins over what the status carried.
-            let meta = meta.filter(|_| prefetched_upstream_metadata.is_none());
             let borrowed = prefetched_upstream_metadata.or(meta.as_deref());
             serve_cached_file(conn_details, req, file, path, borrowed).await
         }
@@ -1847,11 +1846,10 @@ async fn serve_new_file_worker(
     }
 
     let prefetched_upstream_metadata = match &miss {
-        CacheMiss::StaleVolatile { reason: _, file } => {
-            let key = conn_details.key();
-
-            Some(cache_metadata::store().resolve(&key, file.file(), &cache_path))
-        }
+        CacheMiss::StaleVolatile {
+            reason: _,
+            file: cached,
+        } => Some(cache_metadata::store().resolve(&conn_details.key(), cached.file(), &cache_path)),
         CacheMiss::NotFound => None,
     };
     let revalidate = prefetched_upstream_metadata.as_deref();

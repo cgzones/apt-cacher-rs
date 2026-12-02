@@ -18,7 +18,7 @@
 //! - [`CommitTail::finish`]: the detached download, already off the
 //!   connection, runs the same steps in place.
 //!
-//! A demoted client (`body::PreparedFileServe::spawn`) is still writing this
+//! A demoted client (`body::spawn_file_serve`) is still writing this
 //! response through a duplicate of the connection's socket, so the connection
 //! must not read its next request before that task ends. The task parks in
 //! `receiver.changed()` with no timeout whenever it has drained the file but
@@ -523,8 +523,7 @@ mod tests {
         DeliveryFailure::Cancelled.conclude(None, format_args!("test delivery cancelled"))
     }
 
-    /// The demoted task's own epilogue, `serve_remaining_from_file`,
-    /// concludes the failure it ends with.
+    /// The demoted delivery task concludes the failure it ends with.
     fn demoted_abort(
         transferred: u64,
         failure: DeliveryFailure,

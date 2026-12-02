@@ -111,7 +111,7 @@ struct VerifyInput<'a> {
     /// (rewound first), which is safe because every other holder of this open
     /// file description -- the splice cache writer's `pwrite` and a demoted
     /// client's `sendfile` -- uses explicit offsets
-    /// (`splice/body.rs::prepare_file_serve`).
+    /// (`splice/body.rs::spawn_file_serve`).
     file: &'a std::fs::File,
     /// `file`'s `fstat`, taken by the commit job before verifying. Nothing
     /// moves the file's size or mtime after it (the writer has finished,

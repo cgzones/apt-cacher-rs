@@ -114,7 +114,7 @@ pub(super) async fn handle_volatile_buffered_download(
         "volatile quota 503",
         client_range,
         "volatile 416 response",
-        super::body::CacheWriteMode::Userspace(None),
+        None,
     )
     .await?
     else {

@@ -88,8 +88,8 @@ impl NoFollowOptions {
 ///
 /// Deliberately implements none of `Read`/`Write`/`Seek` and offers no
 /// borrow of the inner file, so no body I/O can run on a runtime worker by
-/// accident: such I/O goes through [`Self::into_tokio`]. A splice build can
-/// also consume the file inside a blocking job (`into_std`).
+/// accident. Use [`Self::into_tokio`] for async I/O. Splice can also consume
+/// the file inside a blocking job.
 ///
 /// Holding one permits no inline syscall by itself. Each operation on the
 /// descriptor states its own requirement: xattr access and
@@ -125,7 +125,7 @@ impl CacheFile {
     }
 
     /// For a blocking job only.
-    #[cfg(any(feature = "splice", test))]
+    #[cfg(feature = "splice")]
     #[must_use]
     pub(crate) fn into_std(self) -> std::fs::File {
         self.0
@@ -213,10 +213,19 @@ pub(crate) fn regular_file_metadata_typed(
     path: &Path,
     operation: &'static str,
 ) -> Result<std::fs::Metadata, CacheError> {
+    regular_metadata_blocking(&file.0, path, operation)
+}
+
+/// [`regular_file_metadata_typed`] for a blocking job's own file.
+pub(crate) fn regular_metadata_blocking(
+    file: &std::fs::File,
+    path: &Path,
+    operation: &'static str,
+) -> Result<std::fs::Metadata, CacheError> {
     // A signal delivered mid-`statx` is not a cache anomaly: retry it here so
     // no caller has to carry an EINTR arm of its own.
     let metadata = loop {
-        match file.0.metadata() {
+        match file.metadata() {
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
             other => break other,
         }
