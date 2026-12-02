@@ -58,7 +58,7 @@ impl DetachedDownload {
 
     async fn run(self) {
         let Self {
-            mut upstream,
+            upstream,
             body_prefix,
             target,
             conn_details,
@@ -87,6 +87,7 @@ impl DetachedDownload {
             Err(_reported) => return,
         };
 
+        let mut upstream = Some(upstream);
         let target = match transfer_body(
             &mut upstream,
             BodyClient::Absent,
@@ -111,7 +112,7 @@ impl DetachedDownload {
             }
         };
 
-        upstream.complete();
+        upstream.expect("successful body transfer").complete();
 
         // Upstream side only: no client was ever served, so there is no
         // `SERVED_*` / `BYTES_SERVED_SPLICE` bump and no `Delivery` row.

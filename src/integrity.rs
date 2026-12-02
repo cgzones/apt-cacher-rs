@@ -50,6 +50,7 @@ use crate::fs_open::{count_cache_failure, hint_sequential_read, nofollow_nonbloc
 use crate::ingest_ledger::{Claim, IngestLedger, Outcome, Unclaimed};
 use crate::limits::{self, PackagesCompression};
 use crate::mem_usage::{ARC_HEADER, Footprint, buffer_bytes};
+use crate::xattr_helpers;
 use crate::{
     cache_layout::{
         ByHashContent, CacheEntryKey, CacheLayout, ConnectionDetails, ResourceKind, dists_debname,
@@ -1435,11 +1436,13 @@ pub(crate) async fn verify_and_rename(
                 guard.remove_blocking();
                 return Err(CommitError::Flush(err));
             }
-            drop(file);
             renaming.store(true, Ordering::Relaxed);
             if let Err(err) = check_path_names_file(&guard, &verified_meta)
                 .and_then(|()| rename_into_cache(&guard, &dest_path))
             {
+                if let Some(path) = guard.kept_path() {
+                    xattr_helpers::write(&file, path, &xattr_helpers::SyncedSize(bytes_received));
+                }
                 report_rename_failure(&guard, &dest_path, &err);
                 lease.discard();
                 return Err(CommitError::Rename(err));

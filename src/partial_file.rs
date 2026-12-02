@@ -13,6 +13,10 @@
 //! (`partial_claim`), and every guard over a kept partial carries that claim,
 //! so cleanup's `tmp/` reap leaves the file alone for as long as the download
 //! may still use it.
+//!
+//! An interrupted writer syncs its partial before recording its length. A retry requires that length and a
+//! strong upstream `ETag`. Appending beyond the recorded length makes the file
+//! ineligible until its writer syncs again.
 
 use std::{fmt, num::NonZero, ops::Deref, path::Path};
 
@@ -38,7 +42,8 @@ use crate::{
     partial_claim::PartialClaim,
     transfer_error::CacheError,
     upstream_head::{FetchMode, ResumeState},
-    warn_once_or_info, xattr_helpers,
+    warn_once_or_info,
+    xattr_helpers::{self, SyncedSize},
 };
 
 /// Validators to persist when Hyper acquires its output file. Splice waits
@@ -149,10 +154,12 @@ impl PartialDownload {
     pub(crate) fn reserved_partial(&self) -> Option<ReservedPartial> {
         match self {
             Self::Scratch => None,
-            Self::Fresh(guard) => guard.claim().map(|claim| ReservedPartial::new(claim, 0)),
+            Self::Fresh(guard) => guard
+                .claim()
+                .map(|claim| ReservedPartial::new(claim.clone(), 0)),
             Self::Resumable(ResumablePartial { guard, offset, .. }) => guard
                 .claim()
-                .map(|claim| ReservedPartial::new(claim, offset.get())),
+                .map(|claim| ReservedPartial::new(claim.clone(), offset.get())),
         }
     }
 
@@ -362,6 +369,13 @@ async fn prepare_partial_resume_at(
             );
             guard.renew().await.map(PartialDownload::Fresh)
         }
+        PartialInspection::Unsynced => {
+            info!(
+                "{} download {guard} for {debname} from mirror {mirror} has no synced length matching its size; downloading again from the start",
+                speaker.lead("partial")
+            );
+            guard.renew().await.map(PartialDownload::Fresh)
+        }
         PartialInspection::HardLinked(nlink) => {
             metrics::PARTIAL_HARDLINKED.increment();
             warn!(
@@ -398,6 +412,11 @@ pub(crate) struct TempPath {
 }
 
 impl TempPath {
+    /// The deterministic path on which a later request can resume.
+    pub(crate) fn kept_path(&self) -> Option<&CachePath> {
+        self.claim().map(PartialClaim::path)
+    }
+
     /// The guard of a kept partial, which stays on disk when dropped.
     pub(crate) fn keeping(claim: PartialClaim, quota: CacheQuota) -> Self {
         Self {
@@ -415,13 +434,13 @@ impl TempPath {
         }
     }
 
-    fn claim(&self) -> Option<PartialClaim> {
+    fn claim(&self) -> Option<&PartialClaim> {
         match &self.on_drop {
             OnDrop::Keep {
                 claim,
                 quota: _,
                 on_disk: _,
-            } => Some(claim.clone()),
+            } => Some(claim),
             OnDrop::Remove(_) | OnDrop::Defused => None,
         }
     }
@@ -559,7 +578,7 @@ impl Drop for TempPath {
                 on_disk: true,
             } => {
                 debug!(
-                    "Keeping partial download file {} for future resumption",
+                    "Keeping partial download file {} for inspection on retry",
                     claim.path()
                 );
             }
@@ -727,6 +746,7 @@ enum PartialInspection {
     Empty,
     HardLinked(u64),
     NoStrongETag,
+    Unsynced,
     Resumable {
         file: std::fs::File,
         offset: NonZero<u64>,
@@ -734,6 +754,30 @@ enum PartialInspection {
         last_modified: Option<LastModified>,
         expected_total: Option<u64>,
     },
+}
+
+/// Record a resume offset only after the original writer has synced its data.
+/// A later open can miss a writeback error recorded on this description.
+/// Resumes only append, so any further write invalidates the stored length.
+pub(crate) fn sync_for_resume(file: &std::fs::File, path: &CachePath) -> Result<(), CacheError> {
+    sync_for_resume_with(file, path, std::fs::File::sync_data)
+}
+
+fn sync_for_resume_with(
+    file: &std::fs::File,
+    path: &CachePath,
+    sync_data: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> Result<(), CacheError> {
+    if xattr_helpers::read::<ETag>(file, path).is_some_and(|tag| tag.is_strong()) {
+        let len = regular_metadata_blocking(file, path, "stat partial download for resume")?.len();
+        if len != 0 {
+            sync_data(file).map_err(|err| {
+                CacheError::counted_io("sync partial download for resume", path, err)
+            })?;
+            xattr_helpers::write(file, path, &SyncedSize(len));
+        }
+    }
+    Ok(())
 }
 
 /// Inspect the claimed path, keeping the open inode only for a valid resume.
@@ -764,6 +808,9 @@ fn inspect_partial_file(path: &CachePath) -> Result<PartialInspection, CacheErro
     else {
         return Ok(PartialInspection::NoStrongETag);
     };
+    if xattr_helpers::read::<SyncedSize>(&file, path) != Some(SyncedSize(offset.get())) {
+        return Ok(PartialInspection::Unsynced);
+    }
     Ok(PartialInspection::Resumable {
         last_modified: xattr_helpers::read::<LastModified>(&file, path),
         expected_total: xattr_helpers::read::<xattr_helpers::ExpectedSize>(&file, path)
@@ -867,6 +914,15 @@ mod tests {
     fn seed(path: &Path, bytes: &[u8]) {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, bytes).expect("write");
+    }
+
+    fn plant_resumable(file: &std::fs::File) -> bool {
+        if !plant_raw::<ETag>(file, b"\"strong\"") {
+            return false;
+        }
+        let len = file.metadata().unwrap().len().to_string();
+        assert!(plant_raw::<SyncedSize>(file, len.as_bytes()));
+        true
     }
 
     fn quota_for(path: &Path) -> CacheQuota {
@@ -999,7 +1055,7 @@ mod tests {
         let path = dir.path().join("x.partial");
         seed(&path, b"1234");
         let file = nofollow_options().write(true).open(&path).unwrap();
-        if !plant_raw::<ETag>(&file, b"\"strong\"") {
+        if !plant_resumable(&file) {
             return;
         }
         let resume = prepare(&path).await.expect("inspect the four-byte partial");
@@ -1027,7 +1083,7 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"partial-bytes");
         let std_file = std::fs::File::open(&path).expect("open");
-        if !plant_raw::<ETag>(&std_file, b"\"strong\"") {
+        if !plant_resumable(&std_file) {
             return;
         }
         drop(std_file);
@@ -1429,7 +1485,7 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"partial-bytes");
         let std_file = std::fs::File::open(&path).expect("open");
-        if !plant_raw::<ETag>(&std_file, b"\"strong\"") {
+        if !plant_resumable(&std_file) {
             return;
         }
         drop(std_file);
@@ -1567,12 +1623,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resume_requires_the_current_length_to_have_been_synced() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path: CachePath = partial_path(&dir).into();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut writer = nofollow_options()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"first").unwrap();
+        if !plant_raw::<ETag>(&writer, b"\"strong\"") {
+            return;
+        }
+
+        assert!(matches!(
+            inspect_partial_file(&path).unwrap(),
+            PartialInspection::Unsynced
+        ));
+        sync_for_resume(&writer, &path).unwrap();
+        assert_eq!(prepare(&path).await.unwrap().offset(), 5);
+
+        // A cancelled or failed append leaves the previous sync marker behind.
+        writer.write_all(b" tail").unwrap();
+        let failures = metrics::CACHE_IO_FAILURE.get();
+        let failed = sync_for_resume_with(&writer, &path, |_file| {
+            Err(std::io::ErrorKind::StorageFull.into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), failures + 1);
+        assert_eq!(
+            xattr_helpers::read::<SyncedSize>(&writer, &path),
+            Some(SyncedSize(5))
+        );
+        drop(writer);
+        let quota = quota_for(&path);
+        let next = prepare_with_quota(&path, quota.clone()).await.unwrap();
+        drop(expect_fresh(
+            next,
+            "the stored length only covers the first write",
+        ));
+        assert!(!path.exists());
+        assert_eq!(quota.current_size(), 0);
+    }
+
+    #[tokio::test]
     async fn prepare_partial_resume_resumes_a_partial_with_etag() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = partial_path(&dir);
         seed(&path, b"partial-bytes");
         let std_file = std::fs::File::open(&path).expect("open");
-        if !plant_raw::<ETag>(&std_file, b"\"strong\"") {
+        if !plant_resumable(&std_file) {
             // Filesystem without user xattrs: the resume branch cannot be
             // exercised here.
             return;
@@ -1616,7 +1719,7 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"partial-bytes");
         let std_file = std::fs::File::open(&path).expect("open");
-        if !plant_raw::<ETag>(&std_file, b"\"strong\"") {
+        if !plant_resumable(&std_file) {
             // Filesystem without user xattrs: the resume branch cannot be
             // exercised here.
             return;

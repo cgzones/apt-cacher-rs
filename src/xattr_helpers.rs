@@ -224,6 +224,30 @@ impl XattrValue for ExpectedSize {
     }
 }
 
+/// The length the partial's writer successfully synced before giving it up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SyncedSize(pub(crate) u64);
+
+impl XattrValue for SyncedSize {
+    const KEY: &'static str = "user.apt_cacher_rs.synced_size";
+    const LABEL: &'static str = "synced_size";
+    const WRITE_FAILURE_CONSEQUENCE: &'static str =
+        "the next download may have to fetch the partial again";
+
+    fn discard_gate() -> &'static AtomicBool {
+        static GATE: AtomicBool = AtomicBool::new(false);
+        &GATE
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        raw.parse().ok().map(Self)
+    }
+
+    fn render(&self) -> Cow<'_, str> {
+        Cow::Owned(self.0.to_string())
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

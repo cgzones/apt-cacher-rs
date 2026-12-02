@@ -308,9 +308,8 @@ impl CacheTarget {
     /// which owns the barrier while `work` borrows it and the writer. A
     /// failure is concluded by the runner first; only then are the bytes
     /// already received but not yet in the file salvaged
-    /// ([`CacheWriter::salvage`], a no-op before a body loop installed its
-    /// batch), and the failed download publishes it. The target is gone with
-    /// the failure.
+    /// ([`CacheWriter::salvage`]). The failed download publishes the failure
+    /// and hands any resumable prefix to a background sync.
     async fn run<T>(
         self,
         consequence: Consequence,
@@ -337,7 +336,7 @@ impl CacheTarget {
                 },
                 value,
             )),
-            Err(failed) => Err(failed.salvage(async || writer.salvage().await).await),
+            Err(failed) => Err(failed.salvage(writer.salvage()).await),
         }
     }
 }
@@ -1059,7 +1058,7 @@ struct BodyTransferred {
     reason = "the drive's per-download state, each owned elsewhere"
 )]
 async fn transfer_body(
-    upstream: &mut ResponseBody,
+    upstream: &mut Option<ResponseBody>,
     client: BodyClient<'_>,
     target: CacheTarget,
     splice_count: u64,
@@ -1089,10 +1088,8 @@ async fn transfer_body(
         send: client_send,
     };
 
-    // The runner owns the barrier while workers borrow writer and progress.
-    // A failure is concluded before the first salvage await, including TLS
-    // bytes consumed into the writer's batch but not yet appended to the
-    // partial.
+    // Close a failed upstream response before the runner salvages the
+    // partial and releases the upstream slot.
     let (
         target,
         BodyOutcome {
@@ -1101,30 +1098,35 @@ async fn transfer_body(
         },
     ) = target
         .run(consequence, async |writer, barrier| {
-            let config = global_config();
-            if let Some(tcp) = upstream.zero_copy() {
-                let xfer = BodyTransfer::new(
-                    client,
-                    writer.install_pipes()?,
-                    barrier,
-                    range_filter,
-                    splice_count,
-                    mirror_peak,
-                    config,
-                );
-                splice_proxy_body(xfer, tcp).await
-            } else {
-                let xfer = BodyTransfer::new(
-                    client,
-                    writer.install_buffer(splice_count)?,
-                    barrier,
-                    range_filter,
-                    splice_count,
-                    mirror_peak,
-                    config,
-                );
-                splice_proxy_body_tls(xfer, upstream).await
+            async {
+                let upstream = upstream.as_mut().expect("response for this body transfer");
+                let config = global_config();
+                if let Some(tcp) = upstream.zero_copy() {
+                    let xfer = BodyTransfer::new(
+                        client,
+                        writer.install_pipes()?,
+                        barrier,
+                        range_filter,
+                        splice_count,
+                        mirror_peak,
+                        config,
+                    );
+                    splice_proxy_body(xfer, tcp).await
+                } else {
+                    let xfer = BodyTransfer::new(
+                        client,
+                        writer.install_buffer(splice_count)?,
+                        barrier,
+                        range_filter,
+                        splice_count,
+                        mirror_peak,
+                        config,
+                    );
+                    splice_proxy_body_tls(xfer, upstream).await
+                }
             }
+            .await
+            .inspect_err(|_| drop(upstream.take()))
         })
         .await?;
     // Every body byte is on disk now (the loops' final `cache.flush`); the
@@ -1245,7 +1247,7 @@ pub(crate) async fn splice_proxy(
     let conn_label = exchange.label();
     let head_timing = exchange.head_timing();
     let UpstreamExchange {
-        conn: mut upstream,
+        conn: upstream,
         response: upstream_resp,
         header_buf,
         header_end,
@@ -1539,6 +1541,7 @@ pub(crate) async fn splice_proxy(
     .await?;
     rates.t_client_done = PreciseInstant::now();
 
+    let mut upstream = Some(upstream);
     let BodyTransferred {
         target,
         client: client_end,
@@ -1564,7 +1567,7 @@ pub(crate) async fn splice_proxy(
     drop(cork);
 
     // Only successful body completion can return this connection to the pool.
-    upstream.complete();
+    upstream.expect("successful body transfer").complete();
 
     // End the download on this task; `commit`'s module docs say why here.
     let tail = target

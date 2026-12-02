@@ -33,7 +33,6 @@ use crate::fs_open::{CacheFile, hint_sequential_read};
 use crate::guards::{DownloadBarrier, DownloadWriteLease};
 use crate::humanfmt::HumanFmt;
 use crate::index_parser::{HashAlgo, StreamHasher, StreamedDigest};
-use crate::log_once::Logged;
 use crate::rate_checker::{InsufficientRate, RateChecker};
 use crate::sendfile_conn::{
     async_sendfile_unfinished, raw_socket_io, wait_readable_rated, wait_writable_rated,
@@ -411,11 +410,10 @@ impl CacheWriter {
     /// Join the final write and consume the writer before handing its file to commit.
     pub(super) async fn finish(mut self) -> Result<DrainedCacheWriter, DownloadFailure> {
         self.sink.flush(&mut self.core).await?;
-        let _lease = self.core.write_lease.ok_or_else(unfinished_write)?;
-        let file = Arc::into_inner(self.core.file).ok_or_else(unfinished_write)?;
+        let digest = self.core.hasher.take().map(StreamHasher::finalize);
         Ok(DrainedCacheWriter {
-            file,
-            digest: self.core.hasher.map(StreamHasher::finalize),
+            file: self.core.into_file()?,
+            digest,
         })
     }
 
@@ -429,28 +427,25 @@ impl CacheWriter {
     /// unwritten tail. The writer needs its own write lease for this; one
     /// that lost it to a failed or cancelled write lands nothing more. The
     /// barrier is not pinged (the guarded runner publishes the retained
-    /// failure after salvage, or on cancellation) and nothing is counted (the
-    /// bytes were counted as downloaded when they arrived). A failed salvage
-    /// is reported here and does not replace the transfer's own error.
-    pub(super) async fn salvage(&mut self) {
-        let landed = match std::mem::replace(&mut self.sink, CacheSink::Direct) {
-            CacheSink::Direct => Ok(()),
-            CacheSink::Pipes(pipes) => pipes.salvage_into(&mut self.core).await,
-            CacheSink::Buffer(mut batch) => land_buffer(&mut self.core, &mut batch)
-                .await
-                .map_err(Into::into),
-        };
-        if let Err(err) = landed {
-            let _logged = Logged::error(format_args!(
-                "splice proxy: failed to land the last received bytes of {} in the partial file; a later attempt resumes from a shorter partial:  {}",
-                self.path,
-                ErrorReport(&err)
-            ));
+    /// failure after draining, or on cancellation) and nothing is counted (the
+    /// bytes were counted as downloaded when they arrived).
+    pub(super) async fn salvage(mut self) -> Result<std::fs::File, DownloadFailure> {
+        match self.sink {
+            CacheSink::Direct => {}
+            CacheSink::Pipes(pipes) => pipes.salvage_into(&mut self.core).await?,
+            CacheSink::Buffer(mut batch) => land_buffer(&mut self.core, &mut batch).await?,
         }
+        Ok(self.core.into_file()?.into_std())
     }
 }
 
 impl CacheWriterCore {
+    /// Only a writer whose final blocking write returned still owns both.
+    fn into_file(self) -> Result<CacheFile, CacheError> {
+        let _lease = self.write_lease.ok_or_else(unfinished_write)?;
+        Arc::into_inner(self.file).ok_or_else(unfinished_write)
+    }
+
     /// Borrow the owned descriptor for explicit-offset reads of the cached prefix.
     pub(super) fn file(&self) -> &CacheFile {
         &self.file
@@ -2617,7 +2612,8 @@ mod tests {
             .expect_err("read-only cache descriptor rejects writes");
         assert!(matches!(failure.failure(), DownloadFailure::Cache(_)));
         let primary = ErrorReport(failure.failure()).to_string();
-        let _reported = failure.salvage(async || writer.salvage().await).await;
+        assert!(writer.finish().await.is_err());
+        let _reported = failure.into_reported();
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_write + 1);
         assert!(
             receiver.changed().await.is_err(),
@@ -2652,7 +2648,6 @@ mod tests {
             lease.upgrade().is_none(),
             "the failed write has released its lease"
         );
-        assert!(writer.finish().await.is_err());
         assert_eq!(scratch.contents(), [] as [u8; 0]);
     }
 

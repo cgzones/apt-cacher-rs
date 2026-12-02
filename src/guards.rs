@@ -14,9 +14,10 @@
 //!   worker must return the [`Settled`] proof of a sink, and splice's
 //!   `InitBarrier::run` publishes a failing worker's concluded cause itself.
 //! - [`DownloadBarrier`] (bytes flowing, readers ping-woken): a failure
-//!   turns it into a [`FailedDownload`], which can be salvaged (skipped when
-//!   the cache write is what failed) but never run again or renamed, and
-//!   whose drop publishes the concluded cause.
+//!   turns it into a [`FailedDownload`]. After draining any received bytes,
+//!   its drop publishes the concluded cause and releases the upstream slot.
+//!   The write lease can keep the partial claimed through a background sync.
+//!   A cache write failure skips salvage.
 //! - [`DownloadBarrier::begin_rename`] drops the `max_upstream_downloads`
 //!   slot and the watch sender before verification starts. Nothing else
 //!   releases the slot of a live download; a barrier that ends any other way
@@ -46,7 +47,7 @@ use std::{
 };
 
 use hashbrown::Equivalent as _;
-use tracing::{error, info};
+use tracing::{error, info, trace};
 
 use crate::{
     active_downloads::{
@@ -57,13 +58,14 @@ use crate::{
     cache_paths::{CachePath, MirrorSite},
     cache_quota::QuotaReservation,
     deb_mirror::Mirror,
+    error::ErrorReport,
     fs_open::SharedCacheFile,
     global_verify_throttle,
     humanfmt::HumanFmt,
     integrity::{self, CommitError, RenamePlan},
     metrics,
     mirror_health::{self, MirrorFault},
-    partial_file::TempPath,
+    partial_file::{self, TempPath},
     sticky,
     transfer_error::{DownloadFailure, ReportedDownloadFailure},
     upstream_head::ContentLength,
@@ -145,9 +147,10 @@ pub(crate) struct Settled(());
 /// its last writer has stopped touching the partial. Notifying readers of an
 /// abort cannot admit a replacement writer during salvage or a blocking write.
 ///
-/// It owns the partial's guard and the quota reservation, so neither can
-/// outlive the entry: a retry admitted while one still claimed the partial
-/// would download to a scratch file instead of resuming.
+/// It owns the partial's guard and the quota reservation. After the writer
+/// drains, it can release the reservation while keeping the guard through
+/// the sync. The claim must end before the entry retires so the next request
+/// can inspect the partial.
 ///
 /// Its drop retires the entry and first publishes `Cancelled` if nothing
 /// terminal was published, so no entry is retired while its status still
@@ -155,16 +158,21 @@ pub(crate) struct Settled(());
 /// ran; the barriers publish on their own, at once, since readers must learn
 /// of a failure while a blocking write still holds the lease.
 pub(crate) struct DownloadWriteLease {
-    // The commit job takes both when it starts. Otherwise the last holder
-    // drops them before admitting another writer: the guard, then the
-    // reservation, which measures the kept partial.
-    partial: parking_lot::Mutex<Option<(TempPath, QuotaReservation)>>,
+    partial: parking_lot::Mutex<Option<DownloadPartial>>,
     status: Arc<StatusCell>,
     /// The window [`Self::reject_checksum`] armed, reported once the entry
     /// is retired.
     throttled: parking_lot::Mutex<Option<(std::time::Duration, u32)>>,
     active_downloads: ActiveDownloads,
     key: Arc<CacheEntryKey>,
+}
+
+struct DownloadPartial {
+    guard: TempPath,
+    /// Taken when the last write has drained and the partial only needs a
+    /// sync. Otherwise the commit job takes both fields, or the lease drops
+    /// them in order before admitting a replacement writer.
+    reservation: Option<QuotaReservation>,
 }
 
 impl DownloadWriteLease {
@@ -178,16 +186,44 @@ impl DownloadWriteLease {
         tokio::task::spawn_blocking(move || operation(&self))
     }
 
+    /// Roll back the reservation once the writer has drained. The kept
+    /// partial's bytes still count and its guard stays in the lease.
+    fn prepare_partial_sync(&self) -> Option<CachePath> {
+        let mut state = self.partial.lock();
+        let partial = state.as_mut()?;
+        let path = partial.guard.kept_path()?.clone();
+        let reservation = partial.reservation.take();
+        drop(state);
+        drop(reservation);
+        Some(path)
+    }
+
+    /// Sync the prefix on the original writer in the background. The job
+    /// holds the claim until it finishes recording the length.
+    fn sync_for_resume(self: Arc<Self>, file: std::fs::File, path: CachePath) {
+        drop(self.spawn_blocking(move |_lease| {
+            if let Err(err) = partial_file::sync_for_resume(&file, &path) {
+                error!(
+                    "Failed to save partial download {path} for resume; the next request will check its last synced length:  {}",
+                    ErrorReport(&err)
+                );
+            }
+        }));
+    }
+
     /// The partial's path, for the report of whoever does not hold its guard.
     pub(crate) fn partial_path(&self) -> Option<CachePath> {
         let partial = self.partial.lock();
-        partial.as_ref().map(|(guard, _)| CachePath::clone(guard))
+        partial
+            .as_ref()
+            .map(|partial| CachePath::clone(&partial.guard))
     }
 
     /// For the commit job, once it runs. A job the runtime never ran leaves
     /// both here, where `Drop` releases them ahead of the retirement.
     pub(crate) fn take_partial(&self) -> Option<(TempPath, QuotaReservation)> {
-        self.partial.lock().take()
+        let DownloadPartial { guard, reservation } = self.partial.lock().take()?;
+        Some((guard, reservation.expect("commit owns a live reservation")))
     }
 
     /// A successful rename changes the bytes even if the async commit owner
@@ -255,8 +291,19 @@ impl DownloadWriteLease {
 impl Drop for DownloadWriteLease {
     fn drop(&mut self) {
         publish_abort(&self.status, Arc::clone(&CANCELLED_DOWNLOAD));
-        drop(self.partial.get_mut().take());
+        let partial = self.partial.get_mut().take();
+        let salvaged = partial
+            .as_ref()
+            .is_some_and(|partial| partial.reservation.is_none());
+        drop(partial);
         self.active_downloads.remove(self.key.as_ref().as_ref());
+        if salvaged {
+            // Resume tests wait for this line before starting a new request.
+            trace!(
+                "Retired failed download of {} from mirror {} after partial salvage",
+                self.key.debname, self.key.mirror
+            );
+        }
         if let Some((window, failures)) = self.throttled.get_mut().take() {
             // Integration tests use this line as the "throttle is
             // observable" sync point: it must stay after the entry removal
@@ -413,7 +460,10 @@ impl InitBarrier {
             data: Some(DownloadBarrierData {
                 status: Arc::clone(&data.status),
                 lease: Arc::new(DownloadWriteLease {
-                    partial: parking_lot::Mutex::new(Some((guard, quota_reservation))),
+                    partial: parking_lot::Mutex::new(Some(DownloadPartial {
+                        guard,
+                        reservation: Some(quota_reservation),
+                    })),
                     status: Arc::clone(&data.status),
                     throttled: parking_lot::Mutex::new(None),
                     active_downloads: data.active_downloads,
@@ -487,8 +537,8 @@ impl Drop for InitBarrier {
 struct DownloadBarrierData {
     status: Arc<StatusCell>,
     lease: Arc<DownloadWriteLease>,
-    /// Held until [`DownloadBarrier::begin_rename`], where every backend has
-    /// finished reading the upstream body; never reaches the `RenameBarrier`.
+    /// Held until [`DownloadBarrier::begin_rename`] or until the failure is
+    /// published and the state drops.
     slot: UpstreamSlot,
     resource_kind: ResourceKind,
     raw_uri_path: String,
@@ -645,10 +695,10 @@ impl Drop for DownloadBarrier {
 }
 
 /// A download whose runner concluded a terminal failure. It still owns the
-/// barrier state -- the registry entry, the write lease, the progress sender
-/// and the upstream slot -- so readers keep waiting and no replacement writer
-/// is admitted while the partial is salvaged; dropping it (after salvage, or
-/// on cancellation of it) publishes the concluded cause, never `Cancelled`.
+/// progress sender and upstream slot while any remaining bytes are drained.
+/// Dropping it publishes the concluded cause, including on cancellation of
+/// the drain. The write lease keeps the registry entry and the partial claim
+/// until the last write or sync finishes.
 #[must_use = "dropping a failed download publishes its failure; salvage it first"]
 pub(crate) struct FailedDownload {
     data: DownloadBarrierData,
@@ -660,13 +710,36 @@ impl FailedDownload {
         self.reported.failure()
     }
 
-    /// Land what the transfer already received so a later request can resume
-    /// from it, then publish the failure. Skipped when the cache itself is what
-    /// failed: re-attempting the write that just failed would repeat it, count
-    /// `CACHE_IO_FAILURE` twice and log a second error for one condition.
-    pub(crate) async fn salvage(self, salvage: impl AsyncFnOnce()) -> ReportedDownloadFailure {
+    /// Once the upstream exchange is closed, drain received bytes, release
+    /// unused quota for a kept partial, and publish the primary failure.
+    /// The write lease then owns the sync. A cache write failure skips
+    /// salvage and leaves the prior sync marker in place.
+    pub(crate) async fn salvage(
+        self,
+        drain: impl Future<Output = Result<std::fs::File, DownloadFailure>>,
+    ) -> ReportedDownloadFailure {
         if !matches!(self.failure(), DownloadFailure::Cache(_)) {
-            salvage().await;
+            match drain.await {
+                Ok(file) => {
+                    let lease = Arc::clone(&self.data.lease);
+                    let sync_path = lease.prepare_partial_sync();
+                    // Release the slot and wake the readers while the lease
+                    // still prevents a retry from opening the partial.
+                    let reported = self.into_reported();
+                    if let Some(path) = sync_path {
+                        lease.sync_for_resume(file, path);
+                    }
+                    return reported;
+                }
+                Err(err) => {
+                    error!(
+                        "Failed to salvage download {} from mirror {}; the next request will check the partial's last synced length:  {}",
+                        self.data.lease.key.debname,
+                        self.data.lease.key.mirror,
+                        ErrorReport(&err)
+                    );
+                }
+            }
         }
         self.into_reported()
     }
@@ -899,8 +972,13 @@ mod tests {
                 .await
                 .expect_err("worker failed");
             let mut ran = false;
-            let reported = failed.salvage(async || ran = true).await;
-            // Published (and counted) once the salvage settled the failure.
+            let reported = failed
+                .salvage(async {
+                    ran = true;
+                    Ok(tempfile::tempfile().unwrap())
+                })
+                .await;
+            // Publishing the primary failure counts it once.
             assert!(metrics::DOWNLOADS_ABORTED.get() > aborted);
             assert!(cause.get() > caused, "the abort names its cause");
             assert_eq!(ran, salvages, "{:?}", reported.failure());
@@ -908,6 +986,107 @@ mod tests {
                 ActiveDownloadStatus::Aborted(AbortReason::Failed(published))
                     if Arc::ptr_eq(published, &reported.shared())));
         }
+    }
+
+    #[test]
+    fn pending_partial_sync_releases_the_upstream_slot_and_unused_quota() {
+        use crate::{
+            cache_quota::accounted_size,
+            fs_open::nofollow_options,
+            http_etag::ETag,
+            nonzero,
+            test_support::{download_barrier, kept_partial, pause_blocking_pool},
+            transfer_error::UpstreamError,
+            xattr_helpers::{self, SyncedSize},
+        };
+        use futures_util::FutureExt as _;
+        use std::io::Write as _;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = CachePath::from(dir.path().join("download.partial"));
+            let prefix = [b'p'; 4095];
+            let appended = b"received tail";
+            let adopted = prefix.len() as u64;
+            let received = adopted + appended.len() as u64;
+            let mut file = nofollow_options()
+                .create_new(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&prefix).unwrap();
+            let has_xattrs = xattr_helpers::tests::plant_raw::<ETag>(&file, b"\"example\"");
+            if has_xattrs {
+                partial_file::sync_for_resume(&file, &path).unwrap();
+            }
+            let quota = CacheQuota::new(accounted_size(adopted), Some(nonzero!(1024 * 1024)));
+            let (guard, reserved) = kept_partial(&path, &quota, adopted);
+            let key = key("syncing.deb");
+            let details = details_for(&key);
+            let (active, barrier) = download_barrier(&details, guard, &quota, Some(reserved)).await;
+            assert_eq!(quota.current_size(), 1024 * 1024);
+            file.write_all(appended).unwrap();
+            let data = barrier.data.as_ref().unwrap();
+            let status = Arc::clone(&data.status);
+            let mut progress = data.tx.subscribe();
+            let failed = barrier
+                .run(Consequence::Abandon, async |_barrier| {
+                    Err::<(), DownloadFailure>(UpstreamError::protocol("short body").into())
+                })
+                .await
+                .unwrap_err();
+
+            let resume = pause_blocking_pool(&runtime);
+            let reported = failed
+                .salvage(async { Ok(file) })
+                .now_or_never()
+                .expect("the download ends while the sync is queued");
+            assert_eq!(active.upstream_slots(), 0);
+            assert!(progress.changed().now_or_never().unwrap().is_err());
+            assert!(matches!(&status.snapshot(),
+                ActiveDownloadStatus::Aborted(AbortReason::Failed(published))
+                    if Arc::ptr_eq(published, &reported.shared())));
+            assert!(is_claimed(&path));
+            assert!(Arc::ptr_eq(&active.insert_uncapped(key.as_ref()), &status));
+            assert_eq!(quota.current_size(), accounted_size(received));
+            if has_xattrs {
+                let file = nofollow_options().read(true).open(&path).unwrap();
+                assert_eq!(
+                    xattr_helpers::read::<SyncedSize>(&file, &path),
+                    Some(SyncedSize(adopted))
+                );
+            }
+            let other = quota
+                .acquire(
+                    &details.client,
+                    ContentLength::Exact(nonzero!(64 * 1024)),
+                    0,
+                    None,
+                    "other.deb",
+                )
+                .await
+                .expect("an unrelated download can reserve the released quota");
+            drop(other);
+
+            resume.send(()).unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            if has_xattrs {
+                let file = nofollow_options().read(true).open(&path).unwrap();
+                assert_eq!(
+                    xattr_helpers::read::<SyncedSize>(&file, &path),
+                    Some(SyncedSize(received))
+                );
+            }
+            assert!(!is_claimed(&path));
+            assert_eq!(quota.current_size(), accounted_size(received));
+            assert_eq!(active.len(), 0);
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1372,6 +1551,8 @@ mod tests {
     /// disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_download_that_cannot_be_renamed_is_kept_for_a_resume() {
+        use crate::xattr_helpers::{self, SyncedSize};
+
         crate::test_support::install_runtime_details();
         let PendingCommit {
             dir: _dir,
@@ -1400,6 +1581,13 @@ mod tests {
         ));
         assert!(destination.is_dir(), "nothing was renamed into the cache");
         assert_eq!(std::fs::read(&partial).unwrap(), b"the package");
+        if xattr_helpers::tests::supports_user_xattrs(&partial) {
+            let file = std::fs::File::open(&partial).unwrap();
+            assert_eq!(
+                xattr_helpers::read::<SyncedSize>(&file, &partial),
+                Some(SyncedSize(11))
+            );
+        }
         assert!(!is_claimed(&partial), "the next download can resume it");
         assert_eq!(active.len(), 0);
         assert_eq!(metrics::DOWNLOADS_ABORTED_CACHE.get(), cache_aborts + 1);

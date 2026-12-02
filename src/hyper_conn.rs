@@ -1331,9 +1331,9 @@ impl<'a> DownloadWriter<'a> {
         Ok(())
     }
 
-    async fn finish(&mut self) -> Result<FinishedCacheFile, CacheError> {
+    async fn drain(&mut self) -> Result<std::fs::File, DownloadFailure> {
         self.flush().await?;
-        Ok(FinishedCacheFile::from_flushed(self.take_target()?.0))
+        Ok(self.take_target()?.0)
     }
 }
 
@@ -1390,19 +1390,10 @@ async fn download_file_worker(
         ContentLength::Exact(_) | ContentLength::Unknown(_) => {}
     }
     let upstream_done = PreciseInstant::now();
-    Ok((upstream_done, writer.finish().await?))
-}
-
-/// Land the buffered tail after a failed download so a later request can
-/// resume from it. [`crate::guards::FailedDownload::salvage`] runs it only when the cache is
-/// not what failed.
-async fn salvage_partial(writer: &mut DownloadWriter<'_>) {
-    if let Err(error) = writer.flush().await {
-        error!(
-            "Failed to flush partial data after download failure; leaving the partial for resume:  {}",
-            ErrorReport(&error)
-        );
-    }
+    Ok((
+        upstream_done,
+        FinishedCacheFile::from_flushed(writer.drain().await?),
+    ))
 }
 
 async fn download_file(
@@ -1438,11 +1429,8 @@ async fn download_file(
     let (dbarrier, (t_upstream_done, outfile)) = match result {
         Ok(done) => done,
         Err(failed) => {
-            // run concluded the primary cause; the failed download publishes
-            // it once salvaged, or on cancellation of the salvage.
-            let _reported = failed
-                .salvage(async || salvage_partial(&mut writer).await)
-                .await;
+            drop(body);
+            let _reported = failed.salvage(writer.drain()).await;
             return;
         }
     };
