@@ -466,10 +466,9 @@ impl JoinFailure {
 ///
 /// Nothing is opened: the status holds the download's own file beside the
 /// validators that describe it, so a joiner cannot get another download's
-/// partial or a replaced destination. Nor a file whose rejection was
-/// published before the joiner had its stat: an aborted status holds none,
-/// and a complete file is returned only if the status is not aborted once
-/// the stat is done.
+/// partial or a replaced destination. Nor a file whose download was aborted
+/// before the joiner had its stat: an aborted status holds none, and a file
+/// is returned only if the status is not aborted once the stat is done.
 pub(crate) async fn await_serveable(
     status: &StatusCell,
     conn_details: &ConnectionDetails,
@@ -482,6 +481,14 @@ pub(crate) async fn await_serveable(
     ) -> Result<RegularCacheFile, JoinFailure> {
         RegularCacheFile::shared(file, path)
             .map_err(|CacheAccessFailure(_)| JoinFailure::CacheAccess)
+    }
+
+    /// The second look after [`regular`]: the stat is a syscall, and an abort
+    /// published during it must still turn this joiner away. One published
+    /// after this read finds an attached reader, which drains a discarded
+    /// file and fails on a failed download.
+    fn aborted_meanwhile(status: &StatusCell) -> bool {
+        status.read(|status| matches!(status, ActiveDownloadStatus::Aborted(_)))
     }
 
     let mut init_waited = false;
@@ -517,8 +524,12 @@ pub(crate) async fn await_serveable(
                 rx,
                 meta,
             } => {
+                let file = regular(file, &path)?;
+                if aborted_meanwhile(status) {
+                    continue;
+                }
                 return Ok(Serveable::InProgress {
-                    file: regular(file, &path)?,
+                    file,
                     path,
                     content_length,
                     rx,
@@ -528,10 +539,7 @@ pub(crate) async fn await_serveable(
             ActiveDownloadStatus::Verifying { file, path, meta }
             | ActiveDownloadStatus::Finished { file, path, meta } => {
                 let file = regular(file, &path)?;
-                // The stat is a syscall: a rejection published during it
-                // must still turn this joiner away. One published after this
-                // read finds an attached reader, which drains the file.
-                if status.read(|status| matches!(status, ActiveDownloadStatus::Aborted(_))) {
+                if aborted_meanwhile(status) {
                     continue;
                 }
                 return Ok(Serveable::Complete { file, path, meta });
@@ -975,6 +983,7 @@ mod tests {
     use super::*;
     use crate::deb_mirror::Mirror;
     use crate::test_support::{structured_mirror, structured_pool_key as key};
+    use crate::transfer_error::UpstreamError;
 
     fn test_mirror() -> Mirror {
         structured_mirror("deb.debian.org", "")
@@ -1072,6 +1081,121 @@ mod tests {
             assert_eq!(Arc::strong_count(&file), 1);
             assert!(await_serveable(&status, &conn).await.is_err());
         }
+    }
+
+    /// Races `reason` against a joiner's stat until an abort lands between
+    /// the snapshot and the post-stat status check. A second thread aborts
+    /// as soon as the snapshot shows in the file's reference count. When it
+    /// misses that window, `served` checks the file view the joiner gets.
+    async fn race_an_abort_against_the_joiners_stat(
+        status: fn(Arc<SharedCacheFile>) -> ActiveDownloadStatus,
+        reason: AbortReason,
+        served: fn(&Serveable) -> bool,
+    ) -> JoinFailure {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Only a failing run takes this long: a round is under a microsecond.
+        const BUDGET_SECS: u64 = 30;
+
+        crate::test_support::install_runtime_details();
+        let conn = crate::test_support::connection_details("raced.deb");
+        let file = crate::test_support::shared_cache_file(b"raced");
+        let round = Arc::new(parking_lot::Mutex::new(None::<Arc<StatusCell>>));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let aborter = std::thread::spawn({
+            let (file, round, stop) = (Arc::clone(&file), Arc::clone(&round), Arc::clone(&stop));
+            move || {
+                // This thread's handle, the test's and the round's status;
+                // the joiner's snapshot is the next one.
+                const WITHOUT_A_JOINER: usize = 3;
+                while !stop.load(Ordering::Relaxed) {
+                    // Under the round's lock, so never a status whose joiner
+                    // has yet to take its snapshot.
+                    if let Some(status) = round.lock().as_ref()
+                        && Arc::strong_count(&file) > WITHOUT_A_JOINER
+                    {
+                        status.abort_once(reason.clone());
+                    }
+                    std::hint::spin_loop();
+                }
+            }
+        });
+
+        let started = coarsetime::Instant::now();
+        let mut rounds = 0_u64;
+        let failure = loop {
+            rounds += 1;
+            let status = StatusCell::new(status(Arc::clone(&file)));
+            *round.lock() = Some(Arc::clone(&status));
+            let joined = await_serveable(&status, &conn).await;
+            // Before the joiner's handle and the status go, which the next
+            // round's count must not include.
+            *round.lock() = None;
+            match joined {
+                // Only the second look can have observed the abort.
+                Err(failure) => break Some(failure),
+                Ok(serveable) => assert!(served(&serveable)),
+            }
+            if started.elapsed().as_secs() >= BUDGET_SECS {
+                break None;
+            }
+        };
+        stop.store(true, Ordering::Relaxed);
+        aborter.join().unwrap();
+
+        assert!(
+            failure.is_some(),
+            "no abort landed between a joiner's snapshot and its post-stat check in {rounds} rounds"
+        );
+        failure.expect("asserted above")
+    }
+
+    #[tokio::test]
+    async fn a_rejection_published_during_the_joiners_stat_turns_it_away() {
+        let failure = race_an_abort_against_the_joiners_stat(
+            |file| ActiveDownloadStatus::Verifying {
+                file,
+                path: "raced.deb.partial".into(),
+                meta: Arc::default(),
+            },
+            AbortReason::Discarded {
+                checksum_mismatch: true,
+            },
+            |served| matches!(served, Serveable::Complete { .. }),
+        )
+        .await;
+        assert!(
+            matches!(failure, JoinFailure::Discarded),
+            "expected a discarded download, got {failure:?}"
+        );
+    }
+
+    /// An in-progress joiner that missed the abort would answer 200 and then
+    /// break off the body.
+    #[tokio::test]
+    async fn a_failure_published_during_the_in_progress_joiners_stat_turns_it_away() {
+        let upstream_failure = Arc::new(UpstreamError::protocol("short body").into());
+        let failure = race_an_abort_against_the_joiners_stat(
+            |file| ActiveDownloadStatus::Download {
+                file,
+                path: "raced.deb.partial".into(),
+                content_length: ContentLength::Exact(crate::nonzero!(5)),
+                rx: tokio::sync::watch::channel(()).1,
+                meta: Arc::default(),
+            },
+            AbortReason::Failed(Arc::clone(&upstream_failure)),
+            |served| matches!(served, Serveable::InProgress { .. }),
+        )
+        .await;
+        assert!(
+            matches!(&failure, JoinFailure::Aborted(actual) if Arc::ptr_eq(actual, &upstream_failure)),
+            "expected the published upstream failure, got {failure:?}"
+        );
+        assert_eq!(
+            failure.response_parts(),
+            (StatusCode::BAD_GATEWAY, "Upstream Error")
+        );
     }
 
     #[test]

@@ -1365,6 +1365,48 @@ mod tests {
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failures + 1);
     }
 
+    /// A file that cannot be renamed into the cache is discarded for this
+    /// request but kept for a resume: the job publishes the discard, the
+    /// partial loses its claim and the entry is retired. The directory at
+    /// the destination is only the means: it stands for a full or read-only
+    /// disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_download_that_cannot_be_renamed_is_kept_for_a_resume() {
+        crate::test_support::install_runtime_details();
+        let PendingCommit {
+            dir: _dir,
+            partial,
+            destination,
+            active,
+            status,
+            rename,
+            finished,
+        } = pending_commit().await;
+        std::fs::create_dir(&destination).unwrap();
+        let cache_aborts = metrics::DOWNLOADS_ABORTED_CACHE.get();
+        let non_regular = metrics::CACHE_NON_REGULAR.get();
+
+        let outcome = rename.commit(finished, destination.clone()).await;
+
+        assert!(
+            matches!(outcome, Err(CommitError::Rename(_))),
+            "{outcome:?}"
+        );
+        assert!(matches!(
+            status.snapshot(),
+            ActiveDownloadStatus::Aborted(AbortReason::Discarded {
+                checksum_mismatch: false
+            })
+        ));
+        assert!(destination.is_dir(), "nothing was renamed into the cache");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"the package");
+        assert!(!is_claimed(&partial), "the next download can resume it");
+        assert_eq!(active.len(), 0);
+        assert_eq!(metrics::DOWNLOADS_ABORTED_CACHE.get(), cache_aborts + 1);
+        // `EISDIR` counts as a non-regular entry (`report_rename_failure`).
+        assert_eq!(metrics::CACHE_NON_REGULAR.get(), non_regular + 1);
+    }
+
     /// A commit job the runtime never ran publishes nothing itself. Its
     /// lease does when the job is dropped, and releases the partial before
     /// it retires the entry.
