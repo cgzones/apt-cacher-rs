@@ -125,8 +125,8 @@ pub(crate) async fn cleanup_index_fetch(
     cleanup_upstream_fetch(conn_details, uri, max_bytes).await
 }
 
-/// Refuse an upstream response like the serving path's planner does: counted,
-/// logged, and a 502 that ends cleanup's format cascade.
+/// Refuse an upstream response as the serving paths do: counted, logged, and
+/// a 502 that ends cleanup's format cascade.
 fn reject_upstream_response(
     reason: RejectReason,
     conn_details: &ConnectionDetails,
@@ -185,6 +185,13 @@ async fn cleanup_upstream_fetch(
             return Err(upstream_failure(reported.get()));
         }
     };
+
+    // A 1xx head is no answer: the final response is still on the socket,
+    // so the exchange is dropped, which closes the connection.
+    let prefix_len = (exchange.header_buf.len() - exchange.header_end) as u64;
+    if let Err(reason) = exchange.response.check_relayable(prefix_len) {
+        return Ok(reject_upstream_response(reason, conn_details));
+    }
 
     let status = exchange.response.status_code;
 

@@ -83,7 +83,8 @@ impl UpstreamExchange {
     /// only if its body can be drained within a small byte and total-time
     /// budget.
     ///
-    /// Close-delimited and explicitly closing responses are dropped at once.
+    /// Close-delimited and explicitly closing responses are dropped at once,
+    /// and so is a 1xx head, whose final response is still to come.
     /// Timeout/error cancellation drops the response owner, so a partial drain
     /// can never make the connection reusable.
     pub(super) async fn dispose(self, log_prefix: &str) {
@@ -97,7 +98,10 @@ impl UpstreamExchange {
             reused: _,
             attempt_started: _,
         } = self;
-        if !conn.permits_reuse() || response.framing == BodyFraming::CloseDelimited {
+        if !conn.permits_reuse()
+            || response.framing == BodyFraming::CloseDelimited
+            || response.status_code.is_informational()
+        {
             return;
         }
 
@@ -601,4 +605,57 @@ pub(super) async fn discard_partial_and_retry(
         .await?;
     }
     Ok(exchange)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt as _;
+
+    use crate::test_support::{connected_tcp_pair, install_runtime_details};
+
+    use super::*;
+
+    /// Whether `dispose` pools the keep-alive connection an exchange with
+    /// response `head` arrived on.
+    async fn pooled_after_dispose(name: &str, head: &[u8]) -> bool {
+        install_runtime_details();
+        let host = ClientHost::new(name).unwrap();
+        // The peer stays open: a pooled connection must check out live.
+        let (conn, mut peer) = connected_tcp_pair().await;
+        peer.write_all(head).await.unwrap();
+        let mut conn = UpstreamConn::Tcp(conn);
+        let head = send_and_read_headers(&mut conn, UpstreamRequest::plain(name, "/file"))
+            .await
+            .unwrap();
+        let endpoint = UpstreamEndpoint {
+            host: &host,
+            port: None,
+        };
+        UpstreamExchange::new(conn, endpoint, 80, head, (false, PreciseInstant::now()))
+            .dispose("test:")
+            .await;
+        matches!(pool_checkout(&host, 80, false), PoolCheckout::Live(_))
+    }
+
+    /// An interim head leaves its final response unread on the socket, so
+    /// the connection must not be pooled although it is keep-alive and its
+    /// forced zero-length framing drains at once.
+    #[tokio::test]
+    async fn dispose_never_pools_a_connection_after_an_interim_response() {
+        assert!(
+            pooled_after_dispose(
+                "dispose-final.invalid",
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+            )
+            .await,
+            "a drained final response is pooled"
+        );
+        assert!(
+            !pooled_after_dispose(
+                "dispose-interim.invalid",
+                b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n"
+            )
+            .await
+        );
+    }
 }
