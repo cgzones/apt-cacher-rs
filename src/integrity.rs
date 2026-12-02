@@ -5148,9 +5148,9 @@ mod tests {
     fn a_commit_cancelled_by_shutdown_is_no_disk_failure() {
         use crate::{
             cache_quota::CacheQuota,
-            partial_file::create_scratch_file,
             test_support::{
-                connection_details, download_barrier, install_runtime_details, shut_down_runtime,
+                connection_details, download_barrier, install_runtime_details, kept_partial,
+                shut_down_runtime,
             },
         };
         use futures_util::FutureExt as _;
@@ -5158,21 +5158,17 @@ mod tests {
         install_runtime_details();
         let dir = tempfile::tempdir().expect("create tempdir");
         let destination = dir.path().join("test.deb");
-        let (rename, file, guard) = tokio::runtime::Builder::new_current_thread()
+        let path = CachePath::from(dir.path().join("test.partial"));
+        let file = std::fs::File::create(&path).expect("create the partial");
+        let rename = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("test runtime")
             .block_on(async {
-                let (file, guard) = create_scratch_file(dir.path().join("test").into(), None)
-                    .await
-                    .expect("create scratch file");
-                let (_active, barrier) = download_barrier(
-                    &connection_details("test.deb"),
-                    &guard,
-                    &CacheQuota::new(0, None),
-                    None,
-                )
-                .await;
-                (barrier.begin_rename().await, file.into_std(), guard)
+                let quota = CacheQuota::new(0, None);
+                let (guard, _unaccounted) = kept_partial(&path, &quota, 0);
+                let (_active, barrier) =
+                    download_barrier(&connection_details("test.deb"), guard, &quota, None).await;
+                barrier.begin_rename().await
             });
         let finished = FinishedCacheFile {
             file,
@@ -5185,7 +5181,7 @@ mod tests {
 
         let events = events_during(|| {
             let committed = rename
-                .commit(finished, guard, destination.clone().into())
+                .commit(finished, destination.clone().into())
                 .now_or_never();
             assert!(matches!(
                 committed.expect("cancelled"),

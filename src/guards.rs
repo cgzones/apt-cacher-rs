@@ -7,7 +7,8 @@
 //! - [`InitBarrier`] (registered, nothing fetched) ends at one sink:
 //!   [`InitBarrier::finished`] (the file on disk stays valid),
 //!   [`InitBarrier::decline`] (joiners answer what the originator answered)
-//!   or [`InitBarrier::download`] (takes the `QuotaReservation` by value).
+//!   or [`InitBarrier::download`] (takes the partial's guard and the
+//!   `QuotaReservation` by value; the write lease owns both from then on).
 //!   One merely dropped publishes `Cancelled`, which joiners report as a
 //!   failure of unknown cause -- so hyper's `InitBarrier::run_settled`
 //!   worker must return the [`Settled`] proof of a sink, and splice's
@@ -140,10 +141,15 @@ pub(crate) struct Settled(());
 /// the lease with the barrier so a failed download stays registered until
 /// its last writer has stopped touching the partial. Notifying readers of an
 /// abort cannot admit a replacement writer during salvage or a blocking write.
+///
+/// It owns the partial's guard and the quota reservation, so neither can
+/// outlive the entry: a retry admitted while one still claimed the partial
+/// would download to a scratch file instead of resuming.
 pub(crate) struct DownloadWriteLease {
-    // The last writer measures the kept partial before admitting another writer.
-    // Commit hands the reservation to the job that performs the rename.
-    quota_reservation: parking_lot::Mutex<Option<QuotaReservation>>,
+    // Commit hands both to the job that performs the rename. Otherwise the
+    // last writer drops them before admitting another writer: the guard, then
+    // the reservation, which measures the kept partial.
+    partial: parking_lot::Mutex<Option<(TempPath, QuotaReservation)>>,
     active_downloads: ActiveDownloads,
     key: Arc<CacheEntryKey>,
 }
@@ -169,7 +175,7 @@ impl DownloadWriteLease {
 
 impl Drop for DownloadWriteLease {
     fn drop(&mut self) {
-        drop(self.quota_reservation.get_mut().take());
+        drop(self.partial.get_mut().take());
         self.active_downloads.remove(self.key.as_ref().as_ref());
     }
 }
@@ -300,9 +306,10 @@ impl InitBarrier {
         Settled(())
     }
 
+    /// Takes over the partial's guard: from here on the write lease owns it.
     pub(crate) async fn download(
         &mut self,
-        path: CachePath,
+        guard: TempPath,
         content_length: ContentLength,
         quota_reservation: QuotaReservation,
         meta: Arc<UpstreamMetadata>,
@@ -313,7 +320,7 @@ impl InitBarrier {
         let (tx, rx) = tokio::sync::watch::channel(());
 
         *state = ActiveDownloadStatus::Download {
-            path,
+            path: CachePath::clone(&guard),
             content_length,
             rx,
             meta,
@@ -324,7 +331,7 @@ impl InitBarrier {
             data: Some(DownloadBarrierData {
                 status: Arc::clone(&data.status),
                 lease: Arc::new(DownloadWriteLease {
-                    quota_reservation: parking_lot::Mutex::new(Some(quota_reservation)),
+                    partial: parking_lot::Mutex::new(Some((guard, quota_reservation))),
                     active_downloads: data.active_downloads,
                     key: Arc::clone(&self.key),
                 }),
@@ -670,14 +677,13 @@ impl RenameBarrier {
     /// xattrs the store is the validators' only carrier.
     ///
     /// `finished` must be idle (every write flushed). On success the
-    /// `temp_path` guard is defused, on a checksum mismatch the file is
+    /// partial's guard is defused, on a checksum mismatch the file is
     /// unlinked, and on a transient verify/rename failure the guard's
     /// `OnDrop::Keep` keeps it for resumption. Every failure is logged by
     /// `verify_and_rename`, which also counts the disk failures.
     pub(crate) async fn commit(
         mut self,
         finished: integrity::FinishedCacheFile,
-        temp_path: TempPath,
         dest_path: CachePath,
     ) -> Result<(), CommitError> {
         let data = self.data_mut();
@@ -687,9 +693,9 @@ impl RenameBarrier {
             key: Arc::clone(&data.lease.key),
             raw_uri_path: std::mem::take(&mut data.raw_uri_path),
         };
-        let reservation = data
+        let (temp_path, reservation) = data
             .lease
-            .quota_reservation
+            .partial
             .lock()
             .take()
             .expect("commit runs once per barrier");
@@ -800,7 +806,14 @@ mod tests {
     use super::*;
     #[cfg(feature = "splice")]
     use crate::test_support::pause_blocking_pool;
-    use crate::{config::ClientHost, deb_mirror::MirrorKind, test_support::levels_during};
+    use crate::{
+        cache_quota::CacheQuota,
+        config::ClientHost,
+        deb_mirror::MirrorKind,
+        partial_claim::{PartialClaim, is_claimed},
+        test_support::{levels_during, probed_events_during},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn key(debname: &str) -> CacheEntryKey {
         key_on("guards.test", debname)
@@ -912,12 +925,12 @@ mod tests {
             let held = status.write().await;
             if download {
                 let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
-                let quota = crate::cache_quota::CacheQuota::new(0, None)
+                let quota = CacheQuota::new(0, None)
                     .acquire(&details.client, length, 0, None, &key.debname)
                     .await
                     .expect("unlimited quota");
                 let mut transition = Box::pin(barrier.download(
-                    CachePath::from("test.partial"),
+                    partial_guard(),
                     length,
                     quota,
                     Arc::new(UpstreamMetadata::default()),
@@ -1161,9 +1174,17 @@ mod tests {
     }
 
     async fn downloading(active: &ActiveDownloads, key: &CacheEntryKey) -> DownloadBarrier {
+        downloading_into(active, key, partial_guard()).await
+    }
+
+    async fn downloading_into(
+        active: &ActiveDownloads,
+        key: &CacheEntryKey,
+        guard: TempPath,
+    ) -> DownloadBarrier {
         let details = details_for(key);
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
-        let quota = crate::cache_quota::CacheQuota::new(0, None)
+        let quota = CacheQuota::new(0, None)
             .acquire(&details.client, length, 0, None, &key.debname)
             .await
             .expect("unlimited quota");
@@ -1173,14 +1194,48 @@ mod tests {
             &details,
             "/debian/pool/test.deb",
         )
-        .download(
-            CachePath::from("test.partial"),
-            length,
-            quota,
-            Arc::new(UpstreamMetadata::default()),
-        )
+        .download(guard, length, quota, Arc::new(UpstreamMetadata::default()))
         .await
         .1
+    }
+
+    /// The guard of a kept partial that need not exist. Each call claims a
+    /// path of its own: claims are process-wide, and tests may share a process.
+    fn partial_guard() -> TempPath {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = format!("test-{}.partial", NEXT.fetch_add(1, Ordering::Relaxed));
+        let claim = PartialClaim::acquire(path.into()).expect("unclaimed test path");
+        TempPath::keeping(claim, CacheQuota::new(0, None))
+    }
+
+    /// No caller can hold the guard, so the claim on the partial ends with
+    /// the last lease -- and before that lease retires the entry, or a retry
+    /// admitted in between would find the partial still claimed. The
+    /// reservation, dropped after the guard, logs one line in between.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_last_lease_releases_the_partial_before_it_retires_the_entry() {
+        let active = ActiveDownloads::new();
+        let guard = partial_guard();
+        let path = CachePath::clone(&guard);
+        let barrier = downloading_into(&active, &key("claimed.deb"), guard).await;
+        let writer = barrier.write_lease();
+
+        drop(barrier);
+        assert!(is_claimed(&path));
+        assert_eq!(active.len(), 1);
+
+        let state = {
+            let (active, path) = (active.clone(), path.clone());
+            move || (is_claimed(&path), active.len())
+        };
+        let events = probed_events_during(state, || drop(writer));
+        let (_, _, at_revert) = events
+            .iter()
+            .find(|(_, message, _)| message.starts_with("Reverting quota reservation"))
+            .expect("the reservation logs its revert");
+        assert_eq!(*at_revert, (false, 1), "{events:?}");
+        assert!(!is_claimed(&path));
+        assert_eq!(active.len(), 0);
     }
 
     #[cfg(feature = "splice")]
@@ -1244,7 +1299,7 @@ mod tests {
             data: Some(RenameBarrierData {
                 status,
                 lease: Arc::new(DownloadWriteLease {
-                    quota_reservation: parking_lot::Mutex::new(None),
+                    partial: parking_lot::Mutex::new(None),
                     active_downloads,
                     key: Arc::new(key.clone()),
                 }),
@@ -1275,7 +1330,7 @@ mod tests {
             .expect("unlimited quota");
         let (_settled, download) = init
             .download(
-                CachePath::from("test.partial"),
+                partial_guard(),
                 length,
                 quota,
                 Arc::new(UpstreamMetadata::default()),

@@ -2240,7 +2240,7 @@ fn drain_pipe_to_file(src: &OwnedFd, file: &CacheFile, mut offset: i64) -> std::
 mod tests {
     use crate::test_support::{
         connected_tcp_pair, connection_details, download_barrier, install_runtime_details,
-        local_client,
+        kept_partial, local_client,
     };
     use std::task::{Context, Waker};
 
@@ -2476,12 +2476,13 @@ mod tests {
             .worker_threads(1)
             .build()
             .unwrap();
-        let scratch = ScratchFile::new();
+        // Each writer claims its own partial.
+        let (scratch, pipe_scratch) = (ScratchFile::new(), ScratchFile::new());
         let (mut writer, mut pipe_writer, pipe) = runtime.block_on(async {
             let (_, rx) = create_pipe().unwrap();
             (
                 scratch_writer(&scratch).await,
-                scratch_writer(&scratch).await,
+                scratch_writer(&pipe_scratch).await,
                 owned_fd(&rx),
             )
         });
@@ -2506,21 +2507,18 @@ mod tests {
 
     #[test]
     fn cancelled_download_accounts_for_a_write_that_finishes_after_abort() {
-        use crate::{
-            cache_quota::{CacheQuota, ReservedPartial},
-            partial_claim::PartialClaim,
-        };
+        use crate::cache_quota::CacheQuota;
 
         let (runtime, resume) = paused_blocking_runtime();
         runtime.block_on(async {
             let scratch = ScratchFile::new();
             let quota = CacheQuota::new(0, None);
-            let claim = PartialClaim::acquire(scratch.path.clone()).unwrap();
+            let (guard, reserved) = kept_partial(&scratch.path, &quota, 0);
             let (_, barrier) = download_barrier(
                 &connection_details("writer.deb"),
-                &scratch.path,
+                guard,
                 &quota,
-                Some(ReservedPartial::new(claim, 0)),
+                Some(reserved),
             )
             .await;
             let reserved = quota.current_size();
@@ -2585,14 +2583,11 @@ mod tests {
     async fn cache_barrier(path: &CachePath) -> DownloadBarrier {
         use crate::cache_quota::CacheQuota;
 
-        download_barrier(
-            &connection_details("writer.deb"),
-            path,
-            &CacheQuota::new(0, None),
-            None,
-        )
-        .await
-        .1
+        let quota = CacheQuota::new(0, None);
+        let (guard, _unaccounted) = kept_partial(path, &quota, 0);
+        download_barrier(&connection_details("writer.deb"), guard, &quota, None)
+            .await
+            .1
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

@@ -44,7 +44,6 @@ use crate::error::ErrorReport;
 use crate::guards::{Consequence, FailedDownload, RenameBarrier};
 use crate::humanfmt::HumanFmt;
 use crate::integrity::FinishedCacheFile;
-use crate::partial_file::TempPath;
 use crate::precise_instant::PreciseInstant;
 use crate::transfer_error::ReportedDownloadFailure;
 use crate::{cache_paths::CachePath, log_value::LogPathExt as _, metrics, mirror_perf, rate_log};
@@ -113,7 +112,6 @@ impl CacheTarget {
         let Self {
             writer,
             dbarrier,
-            temppath,
             dest_path,
             validators: _,
         } = self;
@@ -125,7 +123,6 @@ impl CacheTarget {
         let rbarrier = dbarrier.begin_rename().await;
         Ok(CommitTail {
             tempfile,
-            temppath,
             dest_path,
             rbarrier,
             conn_details,
@@ -141,7 +138,6 @@ impl CacheTarget {
 #[must_use = "the download is only committed once the tail is spawned, finished or committed"]
 pub(super) struct CommitTail {
     tempfile: FinishedCacheFile,
-    temppath: TempPath,
     dest_path: CachePath,
     rbarrier: RenameBarrier,
     conn_details: ConnectionDetails,
@@ -297,7 +293,6 @@ impl CommitTail {
     async fn commit(self) -> Option<Committed> {
         let Self {
             tempfile,
-            temppath,
             dest_path,
             rbarrier,
             conn_details,
@@ -305,7 +300,7 @@ impl CommitTail {
             bytes,
             start,
         } = self;
-        let committed = rbarrier.commit(tempfile, temppath, dest_path).await;
+        let committed = rbarrier.commit(tempfile, dest_path).await;
         let elapsed = start.elapsed();
         if committed.is_err() {
             return None;

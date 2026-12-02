@@ -11,6 +11,8 @@ use crate::{
     config::ClientHost,
     deb_mirror::{Mirror, MirrorKind},
     guards::DownloadBarrier,
+    partial_claim::PartialClaim,
+    partial_file::TempPath,
     precise_instant::PreciseInstant,
 };
 
@@ -69,6 +71,14 @@ pub(crate) fn levels_during(f: impl FnOnce()) -> Vec<tracing::Level> {
         .collect()
 }
 
+/// Collect the level and message of every event emitted while `f` runs.
+pub(crate) fn events_during(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
+    probed_events_during(|| (), f)
+        .into_iter()
+        .map(|(level, message, ())| (level, message))
+        .collect()
+}
+
 struct Message(String);
 impl tracing::field::Visit for Message {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
@@ -78,16 +88,22 @@ impl tracing::field::Visit for Message {
     }
 }
 
-/// Records the level and message of every event.
-struct Events(parking_lot::Mutex<Vec<(tracing::Level, String)>>);
+/// Records every event with a sample of `probe`.
+struct Events<P, T> {
+    probe: P,
+    seen: parking_lot::Mutex<Vec<(tracing::Level, String, T)>>,
+}
 
-impl Events {
-    fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self(parking_lot::Mutex::new(Vec::new())))
+impl<P, T> Events<P, T> {
+    fn new(probe: P) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            probe,
+            seen: parking_lot::Mutex::new(Vec::new()),
+        })
     }
 }
 
-impl tracing::Subscriber for Events {
+impl<P: Fn() -> T + Send + Sync + 'static, T: Send + 'static> tracing::Subscriber for Events<P, T> {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -99,30 +115,41 @@ impl tracing::Subscriber for Events {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut message = Message(String::new());
         event.record(&mut message);
-        self.0.lock().push((*event.metadata().level(), message.0));
+        let sample = (self.probe)();
+        self.seen
+            .lock()
+            .push((*event.metadata().level(), message.0, sample));
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Collect the level and message of every event emitted while `f` runs.
-pub(crate) fn events_during(f: impl FnOnce()) -> Vec<(tracing::Level, String)> {
-    let events = Events::new();
+/// [`events_during`], with `probe` sampled as each event is emitted: the
+/// state in the middle of the operation that logs it.
+pub(crate) fn probed_events_during<T: Clone + Send + 'static>(
+    probe: impl Fn() -> T + Send + Sync + 'static,
+    f: impl FnOnce(),
+) -> Vec<(tracing::Level, String, T)> {
+    let events = Events::new(probe);
     let guard = tracing::subscriber::set_default(std::sync::Arc::clone(&events));
     f();
     drop(guard);
-    events.0.lock().clone()
+    events.seen.lock().clone()
 }
 
 /// Collects the events of threads [`events_during`] cannot reach, such as a
 /// runtime's blocking workers: [`Self::install`] it once on each
 /// (`Builder::on_thread_start`).
 #[derive(Clone)]
-pub(crate) struct ThreadEvents(std::sync::Arc<Events>);
+pub(crate) struct ThreadEvents {
+    events: std::sync::Arc<Events<fn(), ()>>,
+}
 
 impl ThreadEvents {
     pub(crate) fn new() -> Self {
-        Self(Events::new())
+        Self {
+            events: Events::new(|| ()),
+        }
     }
 
     /// Collect the calling thread's events until it exits.
@@ -131,19 +158,36 @@ impl ThreadEvents {
             static INSTALLED: std::cell::RefCell<Option<tracing::subscriber::DefaultGuard>> =
                 const { std::cell::RefCell::new(None) };
         }
-        let guard = tracing::subscriber::set_default(std::sync::Arc::clone(&self.0));
+        let guard = tracing::subscriber::set_default(std::sync::Arc::clone(&self.events));
         INSTALLED.with(|slot| *slot.borrow_mut() = Some(guard));
     }
 
     pub(crate) fn seen(&self) -> Vec<(tracing::Level, String)> {
-        self.0.0.lock().clone()
+        let seen = self.events.seen.lock();
+        seen.iter()
+            .map(|(level, message, ())| (*level, message.clone()))
+            .collect()
     }
+}
+
+/// Claim `path` as a kept partial of `adopted` bytes: its guard, and what a
+/// reservation takes to account it.
+pub(crate) fn kept_partial(
+    path: &CachePath,
+    quota: &CacheQuota,
+    adopted: u64,
+) -> (TempPath, ReservedPartial) {
+    let claim = PartialClaim::acquire(path.clone()).expect("unclaimed test path");
+    (
+        TempPath::keeping(claim.clone(), quota.clone()),
+        ReservedPartial::new(claim, adopted),
+    )
 }
 
 /// Register a cache writer with a 1 MiB reservation for cancellation tests.
 pub(crate) async fn download_barrier(
     details: &ConnectionDetails,
-    path: &CachePath,
+    guard: TempPath,
     quota: &CacheQuota,
     partial: Option<ReservedPartial>,
 ) -> (ActiveDownloads, DownloadBarrier) {
@@ -159,7 +203,7 @@ pub(crate) async fn download_barrier(
     let origination = active.originate_uncapped(details.key());
     let (_, barrier) = InitBarrier::new(origination, active.clone(), details, "/debian/download")
         .download(
-            path.clone(),
+            guard,
             length,
             reservation,
             std::sync::Arc::new(UpstreamMetadata::default()),

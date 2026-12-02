@@ -381,7 +381,8 @@ pub(crate) struct TempPath {
 }
 
 impl TempPath {
-    fn keeping(claim: PartialClaim, quota: CacheQuota) -> Self {
+    /// The guard of a kept partial, which stays on disk when dropped.
+    pub(crate) fn keeping(claim: PartialClaim, quota: CacheQuota) -> Self {
         Self {
             on_drop: OnDrop::Keep {
                 claim,
@@ -546,6 +547,10 @@ impl Drop for TempPath {
                 );
             }
             OnDrop::Remove(path) => {
+                // A runtime that is shutting down discards this job, so the
+                // scratch file of a write still running then stays on disk.
+                // Accepted: nothing reads it, and the next start purges the
+                // scratch directory (`task_setup`).
                 tokio::task::spawn_blocking(move || {
                     if let Err(err) = std::fs::remove_file(&path) {
                         // A scratch file gone already is a concurrent removal,
@@ -1211,12 +1216,12 @@ mod tests {
             let partial = prepare_with_quota(&path, quota.clone()).await.unwrap();
             let mut details = connection_details(&"00".repeat(32));
             details.resource_kind = ResourceKind::ByHash(HashAlgo::Sha256, ByHashContent::Other);
-            let (active, barrier) =
-                download_barrier(&details, &path, &quota, partial.reserved_partial()).await;
+            let reserved = partial.reserved_partial();
             let (file, guard) = partial
                 .into_target(Path::new(&details.debname), None)
                 .await
                 .unwrap();
+            let (active, barrier) = download_barrier(&details, guard, &quota, reserved).await;
             let mut file = file.into_std();
             file.write_all(&vec![42; 1024 * 1024]).unwrap();
             let rename = barrier.begin_rename().await;
@@ -1224,7 +1229,6 @@ mod tests {
             let resume = pause_blocking_pool(&runtime);
             let mut commit = Box::pin(rename.commit(
                 FinishedCacheFile::from_flushed(file),
-                guard,
                 destination.clone().into(),
             ));
             assert!(commit.as_mut().now_or_never().is_none());

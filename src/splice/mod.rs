@@ -63,7 +63,7 @@ use crate::humanfmt::HumanFmt;
 use crate::index_parser::HashAlgo;
 use crate::integrity::{self, note_cached_index_touch, note_release_revalidated};
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
-use crate::partial_file::{self, TempPath};
+use crate::partial_file;
 use crate::passthrough_limiter;
 use crate::precise_instant::PreciseInstant;
 use crate::rate_checker::RateChecker;
@@ -306,13 +306,12 @@ async fn write_client_bytes(
     delivered
 }
 
-/// Everything a download writes into: the open temp/partial file with its
-/// path guard, the final cache path, and the barrier the download reports
-/// progress on.
+/// Everything a download writes into: the open temp/partial file, the final
+/// cache path, and the barrier the download reports progress on, whose write
+/// lease owns the file's path guard.
 struct CacheTarget {
     writer: CacheWriter,
     dbarrier: DownloadBarrier,
-    temppath: TempPath,
     dest_path: CachePath,
     /// The validators the response head carries and a client `If-Range` is
     /// resolved against.
@@ -335,7 +334,6 @@ impl CacheTarget {
         let Self {
             mut writer,
             dbarrier,
-            temppath,
             dest_path,
             validators,
         } = self;
@@ -349,7 +347,6 @@ impl CacheTarget {
                 Self {
                     writer,
                     dbarrier,
-                    temppath,
                     dest_path,
                     validators,
                 },
@@ -515,9 +512,10 @@ async fn prepare_cache_target(
         expected_size,
         target_file,
     );
+    let temp_path = CachePath::clone(&temppath);
     let (_settled, dbarrier) = ibarrier
         .download(
-            temppath.clone(),
+            temppath,
             ContentLength::Exact(total_content_length),
             reservation,
             Arc::new(download_meta),
@@ -529,12 +527,11 @@ async fn prepare_cache_target(
         resume_offset.try_into().expect("download size fits in i64"),
         stream_hash,
         &dbarrier,
-        &temppath,
+        &temp_path,
     );
     let target = CacheTarget {
         writer,
         dbarrier,
-        temppath,
         dest_path,
         validators,
     };

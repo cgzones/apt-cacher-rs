@@ -21,11 +21,12 @@
 //!   bytes of that `lstat`. A claim taken meanwhile waits for at most that
 //!   unlink.
 //!
-//! The active-downloads registry serialises originators per cache entry, but
-//! it retires an entry before a failed or declined download has dropped its
-//! partial guard and reservation, so a new originator can still find the
-//! path claimed by the previous one's tail. It then downloads into a scratch
-//! file instead of resuming.
+//! The active-downloads registry serialises originators per cache entry.
+//! Once a download writes (`InitBarrier::download`), its write lease owns the
+//! guard and the reservation and drops both before it retires the entry. A
+//! download declined or failed before that retires the entry first, so a new
+//! originator can still find the path claimed by the previous one's tail. It
+//! then downloads into a scratch file instead of resuming.
 
 use std::{
     fs::Metadata,

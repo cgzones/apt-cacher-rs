@@ -86,7 +86,7 @@ use crate::{
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
-    partial_file::{self, TargetMetadata, TempPath},
+    partial_file::{self, TargetMetadata},
     passthrough_limiter,
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
@@ -1422,7 +1422,7 @@ async fn download_file(
     conn_details: &ConnectionDetails,
     warn_on_override: bool,
     (body, content_length): (Incoming, ContentLength),
-    (outfile, outpath): (CacheFile, TempPath),
+    (outfile, outpath): (CacheFile, CachePath),
     dbarrier: DownloadBarrier,
     resume_offset: u64,
     // When the answering request went out (the rate log's window), and when
@@ -1499,11 +1499,7 @@ async fn download_file(
 
         // No streamed digest and no prepare step: the commit re-reads and
         // hashes the finished file.
-        if rbarrier
-            .commit(outfile, outpath, dest_file_path)
-            .await
-            .is_err()
-        {
+        if rbarrier.commit(outfile, dest_file_path).await.is_err() {
             // commit() logged the failure and dropped the barrier (abort
             // path). A mismatching file is removed; any other failure keeps
             // a permanent partial for a later resume. The client was already
@@ -2261,7 +2257,7 @@ async fn serve_new_file_worker(
         (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
         (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
     };
-    let (outfile, outpath) = partial
+    let (outfile, guard) = partial
         .into_target(
             filename,
             Some(TargetMetadata {
@@ -2286,9 +2282,10 @@ async fn serve_new_file_worker(
         );
     }
 
+    let outpath = CachePath::clone(&guard);
     let (settled, dbarrier) = ibarrier
         .download(
-            outpath.clone(),
+            guard,
             total_content_length,
             reservation,
             Arc::clone(&upstream_metadata),
@@ -3226,9 +3223,10 @@ mod tests {
     fn cancelled_write_keeps_quota_and_registry_until_it_lands() {
         use super::{CacheFile, CachePath, DownloadWriter};
         use crate::{
-            cache_quota::{CacheQuota, ReservedPartial},
-            partial_claim::PartialClaim,
-            test_support::{connection_details, download_barrier, pause_blocking_pool},
+            cache_quota::CacheQuota,
+            test_support::{
+                connection_details, download_barrier, kept_partial, pause_blocking_pool,
+            },
         };
         use futures_util::FutureExt as _;
 
@@ -3243,12 +3241,12 @@ mod tests {
             let path = CachePath::from(dir.path().join("download.partial"));
             let file = CacheFile::from(std::fs::File::create(&path).unwrap());
             let quota = CacheQuota::new(0, None);
-            let claim = PartialClaim::acquire(path.clone()).unwrap();
+            let (guard, reserved) = kept_partial(&path, &quota, 0);
             let (active, barrier) = download_barrier(
                 &connection_details("writer.deb"),
-                &path,
+                guard,
                 &quota,
-                Some(ReservedPartial::new(claim, 0)),
+                Some(reserved),
             )
             .await;
             let reserved = quota.current_size();
