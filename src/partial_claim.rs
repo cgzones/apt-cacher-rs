@@ -214,6 +214,9 @@ mod tests {
         assert!(PartialClaim::acquire(contended).is_ok(), "released on drop");
     }
 
+    /// Protection beyond `docs/threat-model.md`: the daemon never replaces
+    /// an unclaimed partial itself, so only an outside change gets here.
+    /// Pins the inode comparison while the code has it, and goes with it.
     #[test]
     fn a_replaced_file_is_not_reaped() {
         let dir = tempfile::tempdir().expect("tempdir");

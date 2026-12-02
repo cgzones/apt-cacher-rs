@@ -2734,6 +2734,9 @@ mod tests {
             nix::unistd::lseek(&scratch.file, 3, nix::unistd::Whence::SeekSet).unwrap();
             let barrier = cache_barrier(&scratch.path).await;
             let writer = CacheWriter::new(scratch.file, 6, None, &barrier, &scratch.path);
+            // No promise about outside changes: a path that is gone, or
+            // names another file, is how this shows that the prefix comes
+            // from the download's descriptor and no path is resolved.
             std::fs::remove_file(&scratch.path).unwrap();
             if replace {
                 std::fs::write(&scratch.path, b"replacement").unwrap();
