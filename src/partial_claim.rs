@@ -23,10 +23,11 @@
 //!
 //! The active-downloads registry serialises originators per cache entry.
 //! Once a download writes (`InitBarrier::download`), its write lease owns the
-//! guard and the reservation and drops both before it retires the entry. A
-//! download declined or failed before that retires the entry first, so a new
-//! originator can still find the path claimed by the previous one's tail. It
-//! then downloads into a scratch file instead of resuming.
+//! guard and the reservation and drops both before it retires the entry.
+//! Before that they are the backend's, which drops them ahead of each
+//! decline and inside the setup step that fails. A new originator finding
+//! the path still claimed by the previous one's tail would download into a
+//! scratch file instead of resuming.
 
 use std::{
     fs::Metadata,

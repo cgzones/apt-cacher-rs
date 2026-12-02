@@ -187,27 +187,18 @@ async fn serve_volatile_304_via_sendfile(
     }
 }
 
-/// Resolve the client's `Range` against the object's `total` size, answering
-/// the 416 on the client's behalf when it cannot be satisfied (`Ok(None)`;
-/// `phase_416` tags a failed 416 write) after declining the download, which
-/// then fetches nothing. `cache_time` and `etag` are what an `If-Range` is
-/// compared against. A malformed `Range` is served in full, as RFC 9110
-/// allows, with a once-gated warn since a client expecting a resume then gets
-/// everything.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the barrier, the client and the validators the Range is resolved against"
-)]
-async fn resolve_client_range(
-    ibarrier: &mut InitBarrier,
-    client: ClientConn<'_>,
+/// Resolve the client's `Range` against the object's `total` size; `None`
+/// when it cannot be satisfied, which the caller answers with a 416.
+/// `cache_time` and `etag` are what an `If-Range` is compared against. A
+/// malformed `Range` is served in full, as RFC 9110 allows, with a once-gated
+/// warn since a client expecting a resume then gets everything.
+fn resolve_client_range(
     conn_details: &ConnectionDetails,
-    client_range: RangeRequestHeaders<'_>,
+    client_range: &RangeRequestHeaders<'_>,
     total: u64,
     cache_time: HttpDate,
     etag: Option<&str>,
-    phase_416: &'static str,
-) -> Result<Option<ServeParams>, SpliceProxyError> {
+) -> Option<ServeParams> {
     let parsed = client_range.range.map(|range| {
         let parsed = http_parse_range(range, client_range.if_range, total, cache_time, etag);
         if matches!(parsed, ParsedRange::Invalid) {
@@ -219,15 +210,7 @@ async fn resolve_client_range(
         }
         parsed
     });
-    if let Ok(plan) = ServeParams::from_parsed(parsed, total) {
-        return Ok(Some(plan));
-    }
-    let _settled = ibarrier.decline(Declined::RangeNotSatisfiable).await;
-    ResponseHead::range_not_satisfiable(total)
-        .write_to(client, WireBody::None)
-        .await
-        .map_err(SpliceProxyError::client(phase_416))?;
-    Ok(None)
+    ServeParams::from_parsed(parsed, total).ok()
 }
 
 /// The `200 OK` / `206 Partial Content` head of a splice-served body: the
@@ -437,6 +420,8 @@ async fn prepare_cache_target(
     {
         Ok(reservation) => reservation,
         Err(_err @ QuotaExceeded) => {
+            // The claim on the partial goes before the entry.
+            drop(partial);
             client
                 .decline(&mut ibarrier, Declined::QuotaExceeded, quota_phase)
                 .await?;
@@ -456,8 +441,11 @@ async fn prepare_cache_target(
     )
     .inherit_resumed(partial.resumed_validators());
     let target_file = partial.target_file();
-    let (mut ibarrier, (tempfile, temppath, last_modified, cache_time)) = ibarrier
+    let (mut ibarrier, (tempfile, temppath, reservation, last_modified, cache_time)) = ibarrier
         .run(async |_barrier| {
+            // Owned by this step: a failure drops it, and with it the claim
+            // on the partial, before the entry is retired.
+            let reservation = reservation;
             let (tempfile, temppath) = partial.into_target(filename, None).await?;
             let (last_modified, cache_time): (LastModified, HttpDate) = if let Some(value) =
                 download_meta.last_modified.as_ref()
@@ -474,7 +462,7 @@ async fn prepare_cache_target(
                 let file_date = cache_file_http_date(&mdata);
                 (LastModified::from_date(file_date), file_date)
             };
-            Ok((tempfile, temppath, last_modified, cache_time))
+            Ok((tempfile, temppath, reservation, last_modified, cache_time))
         })
         .await
         .map_err(SpliceProxyError::ReportedBeforeHeader)?;
@@ -483,17 +471,20 @@ async fn prepare_cache_target(
         last_modified,
     };
     let Some(range_plan) = resolve_client_range(
-        &mut ibarrier,
-        client,
         conn_details,
-        client_range,
+        &client_range,
         total_content_length.get(),
         cache_time,
         validators.etag.as_deref(),
-        phase_416,
-    )
-    .await?
-    else {
+    ) else {
+        // The download fetches nothing. Its claim on the partial goes before
+        // the entry, as in `splice_proxy`'s passthrough arm.
+        drop((temppath, reservation));
+        let _settled = ibarrier.decline(Declined::RangeNotSatisfiable).await;
+        ResponseHead::range_not_satisfiable(total_content_length.get())
+            .write_to(client, WireBody::None)
+            .await
+            .map_err(SpliceProxyError::client(phase_416))?;
         return Ok(None);
     };
     // Persist the validators and the expected total early, so they survive
@@ -864,30 +855,23 @@ async fn reject_upstream_response(
 }
 
 /// The bytes the splice loop has to move once the body prefix that arrived
-/// with the headers is subtracted from the declared body length. `Ok(None)`
-/// means the prefix exceeds that length -- the same condition
-/// [`UpstreamResponse::check_relayable`] refuses on the relay paths, so it
-/// takes the same [`RejectReason::InconsistentBodyFraming`] 502 rather than
-/// a wording and a body of its own, and declines the download before any
-/// cache file exists.
-async fn splice_body_count(
-    ibarrier: &mut InitBarrier,
-    client: ClientConn<'_>,
-    conn_details: &ConnectionDetails,
+/// with the headers is subtracted from the declared body length. A prefix
+/// beyond that length is the condition [`UpstreamResponse::check_relayable`]
+/// refuses on the relay paths, so it takes the same
+/// [`RejectReason::InconsistentBodyFraming`] rather than a wording and a body
+/// of its own.
+fn splice_body_count(
     body_content_length: NonZero<u64>,
     body_prefix: &[u8],
-) -> Result<Option<u64>, SpliceProxyError> {
+) -> Result<u64, RejectReason> {
     let prefix_len = body_prefix.len() as u64;
-    if let Some(splice_count) = body_content_length.get().checked_sub(prefix_len) {
-        return Ok(Some(splice_count));
-    }
-    let reason = RejectReason::InconsistentBodyFraming {
-        content_length: body_content_length.get(),
-        prefix_len,
-    };
-    let _settled = ibarrier.decline(Declined::Rejected(reason)).await;
-    reject_upstream_response(client, conn_details, reason).await?;
-    Ok(None)
+    body_content_length
+        .get()
+        .checked_sub(prefix_len)
+        .ok_or_else(|| RejectReason::InconsistentBodyFraming {
+            content_length: body_content_length.get(),
+            prefix_len,
+        })
 }
 
 /// The debug line opening a download; a `nudged` one (`detached`) names the
@@ -1303,6 +1287,10 @@ pub(crate) async fn splice_proxy(
             .await;
         }
         DownloadPlan::Passthrough => {
+            // Released before the entry is retired: a request arriving during
+            // the relay would find the partial still claimed and download to
+            // a scratch file.
+            drop(resume);
             // `decline` gives back the upstream-download slot before the body
             // is relayed, so the relay holds a slot of its own until it ends.
             // Admitted before `decline`, so joiners learn the 503 a refusal
@@ -1339,6 +1327,8 @@ pub(crate) async fn splice_proxy(
             });
         }
         DownloadPlan::Reject(reason) => {
+            // As for a passthrough: the claim goes before the entry.
+            drop(resume);
             let _settled = ibarrier.decline(Declined::Rejected(reason)).await;
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
@@ -1382,16 +1372,15 @@ pub(crate) async fn splice_proxy(
         }
     };
 
-    let Some(splice_count) = splice_body_count(
-        &mut ibarrier,
-        client,
-        conn_details,
-        body_content_length,
-        &header_buf[header_end..],
-    )
-    .await?
-    else {
-        return Ok(SpliceProxyOutcome::Served);
+    let splice_count = match splice_body_count(body_content_length, &header_buf[header_end..]) {
+        Ok(splice_count) => splice_count,
+        // Declined before any cache file exists.
+        Err(reason) => {
+            drop(resume);
+            let _settled = ibarrier.decline(Declined::Rejected(reason)).await;
+            reject_upstream_response(client, conn_details, reason).await?;
+            return Ok(SpliceProxyOutcome::Served);
+        }
     };
 
     // A zero-copy body never reaches userspace, so only the userspace loop

@@ -2094,6 +2094,10 @@ async fn serve_new_file_worker(
             ));
         }
         DownloadPlan::Passthrough => {
+            // Released before the entry is retired: a request arriving in
+            // between would find the partial still claimed and download to a
+            // scratch file.
+            drop(partial);
             let cleanup_probe = conn_details.client.is_cleanup_synthetic();
             // The relay streams after this function returns, and `decline`
             // gives back the upstream-download slot before that, so the body
@@ -2174,6 +2178,8 @@ async fn serve_new_file_worker(
                     reason.detail()
                 ),
             );
+            // As for a passthrough: the claim goes before the entry.
+            drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)).await);
         }
         DownloadPlan::Download {
@@ -2222,6 +2228,8 @@ async fn serve_new_file_worker(
     {
         Ok(reservation) => reservation,
         Err(_err @ QuotaExceeded) => {
+            // The claim on the partial goes before the entry.
+            drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::QuotaExceeded).await);
         }
     };
