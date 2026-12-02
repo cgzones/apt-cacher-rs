@@ -205,9 +205,13 @@ impl ActiveDownloadStatus {
 /// `.await`. The former async lock deadlocked shutdown of a one-worker
 /// runtime: that worker waited in the writer's `Drop` for a read guard a
 /// joiner held across its file open, which only dropping the joiner on the
-/// same worker would have released. A closure must not touch the cell again
-/// or drop a barrier, and hands a replaced status out instead of dropping
-/// it: that can close the download's file.
+/// same worker would have released.
+///
+/// It changes only through the transitions below. Each one checks the state
+/// it leaves, and `Finished` and `Aborted` are terminal: whatever published
+/// first stands. Nothing is called with the cell locked, and a replaced
+/// status is dropped after the lock is released, since that can close the
+/// download's file.
 #[derive(Debug)]
 pub(crate) struct StatusCell(parking_lot::RwLock<ActiveDownloadStatus>);
 
@@ -221,15 +225,113 @@ impl StatusCell {
         f(&self.0.read())
     }
 
-    /// Swap in the status `next` derives from the current one, if any, and
-    /// hand the replaced one out to be dropped by the caller, unlocked.
-    pub(crate) fn replace(
+    /// Swap in the status `next` derives from the current one; whether it
+    /// did.
+    fn transition(
         &self,
         next: impl FnOnce(&ActiveDownloadStatus) -> Option<ActiveDownloadStatus>,
-    ) -> Option<ActiveDownloadStatus> {
+    ) -> bool {
         let mut status = self.0.write();
-        let next = next(&status)?;
-        Some(std::mem::replace(&mut *status, next))
+        let Some(next) = next(&status) else {
+            return false;
+        };
+        let replaced = std::mem::replace(&mut *status, next);
+        drop(status);
+        drop(replaced);
+        true
+    }
+
+    fn leave_init(&self, next: ActiveDownloadStatus) -> bool {
+        self.transition(|status| matches!(status, ActiveDownloadStatus::Init(_)).then_some(next))
+    }
+
+    /// `Init -> Download`.
+    pub(crate) fn start_download(
+        &self,
+        file: Arc<SharedCacheFile>,
+        path: CachePath,
+        content_length: ContentLength,
+        rx: tokio::sync::watch::Receiver<()>,
+        meta: Arc<UpstreamMetadata>,
+    ) -> bool {
+        self.leave_init(ActiveDownloadStatus::Download {
+            file,
+            path,
+            content_length,
+            rx,
+            meta,
+        })
+    }
+
+    /// `Download -> Verifying`.
+    pub(crate) fn begin_verify(&self) -> bool {
+        self.transition(|status| match status {
+            ActiveDownloadStatus::Download {
+                file,
+                path,
+                content_length: _,
+                rx: _,
+                meta,
+            } => Some(ActiveDownloadStatus::Verifying {
+                file: Arc::clone(file),
+                path: path.clone(),
+                meta: Arc::clone(meta),
+            }),
+            ActiveDownloadStatus::Init(_)
+            | ActiveDownloadStatus::Verifying { .. }
+            | ActiveDownloadStatus::Finished { .. }
+            | ActiveDownloadStatus::Aborted(_) => None,
+        })
+    }
+
+    /// `Verifying -> Finished` at `path`, the download's file renamed there;
+    /// its validators if the status was `Verifying`.
+    pub(crate) fn finish_committed(&self, path: CachePath) -> Option<Arc<UpstreamMetadata>> {
+        let mut validators = None;
+        self.transition(|status| match status {
+            ActiveDownloadStatus::Verifying {
+                file,
+                path: _,
+                meta,
+            } => {
+                validators = Some(Arc::clone(meta));
+                Some(ActiveDownloadStatus::Finished {
+                    file: Arc::clone(file),
+                    path,
+                    meta: Arc::clone(meta),
+                })
+            }
+            ActiveDownloadStatus::Init(_)
+            | ActiveDownloadStatus::Download { .. }
+            | ActiveDownloadStatus::Finished { .. }
+            | ActiveDownloadStatus::Aborted(_) => None,
+        });
+        validators
+    }
+
+    /// `Init -> Finished`: the cached `file` an upstream 304 confirmed.
+    pub(crate) fn finish_revalidated(
+        &self,
+        file: Arc<SharedCacheFile>,
+        path: CachePath,
+        meta: Arc<UpstreamMetadata>,
+    ) -> bool {
+        self.leave_init(ActiveDownloadStatus::Finished { file, path, meta })
+    }
+
+    /// `Init -> Aborted(Declined)`.
+    pub(crate) fn decline(&self, why: Declined) -> bool {
+        self.leave_init(ActiveDownloadStatus::Aborted(AbortReason::Declined(why)))
+    }
+
+    /// Any nonterminal status `-> Aborted(reason)`.
+    pub(crate) fn abort_once(&self, reason: AbortReason) -> bool {
+        self.transition(|status| match status {
+            ActiveDownloadStatus::Init(_)
+            | ActiveDownloadStatus::Download { .. }
+            | ActiveDownloadStatus::Verifying { .. } => Some(ActiveDownloadStatus::Aborted(reason)),
+            ActiveDownloadStatus::Finished { .. } | ActiveDownloadStatus::Aborted(_) => None,
+        })
     }
 
     /// An owned copy: its paths and handles are cheap to clone.
@@ -492,9 +594,9 @@ pub(crate) async fn await_serveable(
 }
 
 /// A joiner of a download the commit discarded. The writer armed the throttle
-/// before publishing this status (same status update), so a joiner landing here
-/// gets the answer it would get from the pre-upstream gate a moment later;
-/// cleanup's synthetic client is exempt there and stays exempt here.
+/// before publishing this status, so a joiner landing here gets the answer it
+/// would get from the pre-upstream gate a moment later; cleanup's synthetic
+/// client is exempt there and stays exempt here.
 fn discarded_join(checksum_mismatch: bool, conn_details: &ConnectionDetails) -> JoinFailure {
     if checksum_mismatch && let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
         return JoinFailure::Declined(why);
@@ -966,9 +1068,7 @@ mod tests {
                 path: "rejected.deb.partial".into(),
                 meta: Arc::default(),
             });
-            let replaced = status.replace(|_| Some(ActiveDownloadStatus::Aborted(reason)));
-            assert_eq!(Arc::strong_count(&file), 2, "handed out, not dropped");
-            drop(replaced);
+            assert!(status.abort_once(reason));
             assert_eq!(Arc::strong_count(&file), 1);
             assert!(await_serveable(&status, &conn).await.is_err());
         }

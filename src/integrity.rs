@@ -55,7 +55,6 @@ use crate::{
         ByHashContent, CacheEntryKey, CacheLayout, ConnectionDetails, ResourceKind, dists_debname,
     },
     cache_paths::{CachePath, CachePaths},
-    cache_quota::QuotaReservation,
     cleanup::{Verdict, verify_cache_file},
     config::Config,
     database::{Database, OriginEntry},
@@ -67,7 +66,6 @@ use crate::{
     log_value::LogPathExt as _,
     metrics,
     mirror_indexes::{self, SuiteIndex},
-    partial_file::TempPath,
     permitted_host_cache::cache_permitted,
     sqlite_error::SqlxErrorReport,
     verified_marker::{self, FileIdentity},
@@ -1296,24 +1294,23 @@ impl FinishedCacheFile {
 /// never a reopen of the path), [`check_path_names_file`], then the
 /// `rename(2)`.
 ///
-/// `reservation` is finalised inside that job, right after the `rename(2)`
-/// succeeds: a `spawn_blocking` closure runs to completion even when the
-/// awaiting future is dropped, so a cancelled commit can never leave the
-/// file in the cache with its reservation reverted, nor a verified download
-/// behind as a `.partial`. A cancellation skips only the async tail: the
-/// rename-failure report and the post-commit ingest scheduling.
+/// The quota reservation is finalised inside that job, right after the
+/// `rename(2)` succeeds: a `spawn_blocking` closure runs to completion even
+/// when the awaiting future is dropped, so a cancelled commit can never
+/// leave the file in the cache with its reservation reverted, nor a verified
+/// download behind as a `.partial`.
 ///
-/// The job owns the registry lease: cancelling the commit cannot permit a
-/// retry to modify the file while it is read, or to replace the partial
-/// before the queued rename runs.
+/// The job owns the registry lease and the outcome. It publishes, counts and
+/// reports whatever it reaches through the lease, so cancelling the commit
+/// changes neither what joiners see nor what an operator reads, and cannot
+/// permit a retry to modify the file while it is read or to replace the
+/// partial before the queued rename runs. A cancellation skips only the
+/// post-commit ingest scheduling. A job the runtime never ran leaves the
+/// partial's guard and the reservation in the lease, whose drop releases
+/// them, publishes `Cancelled` and retires the entry.
 pub(crate) async fn verify_and_rename(
     plan: &RenamePlan,
     finished: FinishedCacheFile,
-    // Owned by the job, not the awaiting future, so a cancelled commit cannot
-    // race the job's `rename(2)` with a scratch guard's unlink. The job
-    // defuses it after the rename and removes known-bad bytes on a mismatch.
-    guard: TempPath,
-    reservation: QuotaReservation,
     lease: Arc<DownloadWriteLease>,
 ) -> Result<(), CommitError> {
     let verify_enabled = global_config().verify_checksums;
@@ -1342,7 +1339,7 @@ pub(crate) async fn verify_and_rename(
         prepare,
     } = finished;
     // For the rename-failure line of a job that died with the guard.
-    let temp_path = guard.clone();
+    let temp_path = lease.partial_path().expect("commit runs once per barrier");
 
     // Set just before the rename, so a job that dies is attributed to the
     // step it died in: the two keep their distinct messages and variants.
@@ -1352,6 +1349,11 @@ pub(crate) async fn verify_and_rename(
         let key = Arc::clone(&plan.key);
         let renaming = Arc::clone(&renaming);
         move |lease: &DownloadWriteLease| -> Result<(), CommitError> {
+            // Taken only now, and by the job, not the awaiting future: a
+            // cancelled commit cannot race the job's `rename(2)` with a
+            // scratch guard's unlink. The job defuses the guard after the
+            // rename and removes known-bad bytes on a mismatch.
+            let (guard, reservation) = lease.take_partial().expect("commit runs once per barrier");
             if let Some(prepare) = prepare {
                 prepare(&file, &guard);
             }
@@ -1365,6 +1367,7 @@ pub(crate) async fn verify_and_rename(
                         "Failed to stat temp file {guard} before rename; discarding the download, not caching:  {}",
                         ErrorReport(&err)
                     );
+                    lease.discard();
                     return Err(CommitError::VerifyIo(err));
                 }
             };
@@ -1377,9 +1380,8 @@ pub(crate) async fn verify_and_rename(
                 streamed,
             }) {
                 if matches!(err, CommitError::ChecksumMismatch) {
-                    // Rejected and reported here, so a cancelled commit can
-                    // skip neither, and before the unlink, so no joiner
-                    // opens a file already known to be bad.
+                    // Rejected before the unlink, so no joiner is handed a
+                    // file already known to be bad.
                     lease.reject_checksum();
                     warn!(
                         "Checksum mismatch for {} from host {} mirror {}; discarding the download, not caching",
@@ -1391,13 +1393,20 @@ pub(crate) async fn verify_and_rename(
                     // that measurement, under the same lease as verification.
                     drop(reservation);
                     guard.remove_blocking();
+                } else {
+                    lease.discard();
                 }
                 return Err(err);
             }
             drop(file);
             renaming.store(true, Ordering::Relaxed);
-            check_path_names_file(&guard, &verified_meta).map_err(CommitError::Rename)?;
-            rename_into_cache(&guard, &dest_path).map_err(CommitError::Rename)?;
+            if let Err(err) = check_path_names_file(&guard, &verified_meta)
+                .and_then(|()| rename_into_cache(&guard, &dest_path))
+            {
+                report_rename_failure(&guard, &dest_path, &err);
+                lease.discard();
+                return Err(CommitError::Rename(err));
+            }
             // The file no longer exists under its old name.
             guard.defuse();
             reservation.finalize(bytes_received);
@@ -1406,21 +1415,27 @@ pub(crate) async fn verify_and_rename(
             if verify_enabled {
                 INGEST_LEDGER.invalidate(&dest_path);
             }
+            lease.finish(dest_path);
             Ok(())
         }
     };
 
-    let error = match lease.spawn_blocking(job).await {
+    match lease.spawn_blocking(job).await {
         Ok(Ok(())) => {
             // Post-commit, best-effort: ingest index files into the registry
             // so future downloads are verifiable. Detached so the client
             // connection is never delayed by decompression/parsing.
             let _queued = schedule_ingest(&IndexFile::from(plan));
-            return Ok(());
+            Ok(())
         }
-        Ok(Err(error)) => error,
+        // Published, counted and reported by the job.
+        Ok(Err(error)) => Err(error),
+        // The job died, or the runtime never ran it: dropping its lease
+        // published `Cancelled`.
         Err(join_err) if renaming.load(Ordering::Relaxed) => {
-            CommitError::Rename(std::io::Error::other(join_err))
+            let err = std::io::Error::other(join_err);
+            report_rename_failure(&temp_path, &plan.dest_path, &err);
+            Err(CommitError::Rename(err))
         }
         // Runtime shutdown cancelled the job. Intentionally does not bump
         // `CACHE_IO_FAILURE`: no file operation failed.
@@ -1431,26 +1446,20 @@ pub(crate) async fn verify_and_rename(
                 mirror.host(),
                 ErrorReport(&join_err),
             );
-            CommitError::VerifyIo(std::io::Error::other(join_err))
+            Err(CommitError::VerifyIo(std::io::Error::other(join_err)))
         }
-    };
-    match &error {
-        CommitError::Rename(io_err) => {
-            // A directory planted at the destination fails the rename with
-            // `EISDIR`: a non-regular entry, not a failed syscall. The
-            // inode-mismatch and dead-job errors carry no errno and stay
-            // `CACHE_IO_FAILURE`.
-            count_cache_failure(io_err);
-            error!(
-                "Failed to rename temp file {temp_path} to {}; leaving the download uncached:  {}",
-                plan.dest_path,
-                ErrorReport(io_err)
-            );
-        }
-        // Reported where it arose.
-        CommitError::ChecksumMismatch | CommitError::VerifyIo(_) => {}
     }
-    Err(error)
+}
+
+/// A directory planted at the destination fails the rename with `EISDIR`: a
+/// non-regular entry, not a failed syscall. The inode-mismatch and dead-job
+/// errors carry no errno and stay `CACHE_IO_FAILURE`.
+fn report_rename_failure(temp_path: &CachePath, dest_path: &CachePath, err: &std::io::Error) {
+    count_cache_failure(err);
+    error!(
+        "Failed to rename temp file {temp_path} to {dest_path}; leaving the download uncached:  {}",
+        ErrorReport(err)
+    );
 }
 
 /// How many `Packages` ingests decode at once. An upstream serving many

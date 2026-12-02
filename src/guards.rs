@@ -23,8 +23,15 @@
 //!   drops it with its state.
 //! - [`RenameBarrier::commit`] is the only way a download finishes and the
 //!   only constructor of an `integrity::RenamePlan`, so a new plan field is a
-//!   compile error there and nowhere else. It clears `verify_throttle`;
-//!   its blocking job arms it ([`DownloadWriteLease::reject_checksum`]).
+//!   compile error there and nowhere else. Its blocking job owns the
+//!   outcome: it publishes the terminal status through the write lease and
+//!   arms or clears `verify_throttle` ([`DownloadWriteLease::finish`],
+//!   [`DownloadWriteLease::reject_checksum`]), so cancelling the commit
+//!   future changes nothing.
+//!
+//! The status changes only through `StatusCell`'s transitions, and its
+//! terminal states are never overwritten. The write lease's drop retires the
+//! entry and publishes `Cancelled` first if nothing terminal was published.
 //!
 //! No backend commits on its connection task, so a completed response never
 //! proves the cache file exists: hyper spawns `download_file`, splice spawns
@@ -43,8 +50,7 @@ use tracing::{error, info};
 
 use crate::{
     active_downloads::{
-        AbortReason, ActiveDownloadStatus, ActiveDownloads, Declined, Origination, StatusCell,
-        UpstreamSlot,
+        AbortReason, ActiveDownloads, Declined, Origination, StatusCell, UpstreamSlot,
     },
     cache_layout::{CacheEntryKey, CacheEntryKeyRef, CacheLayout, ConnectionDetails, ResourceKind},
     cache_metadata::{self, UpstreamMetadata},
@@ -89,10 +95,7 @@ pub(crate) enum Consequence {
 /// Registry retirement is separate: a download's write lease can outlive its
 /// failure notification.
 ///
-/// An abort already published stands, uncounted a second time: the commit's
-/// blocking job publishes a checksum verdict
-/// ([`DownloadWriteLease::reject_checksum`]) that a later cancellation of
-/// the commit must not replace.
+/// A terminal status already published stands, uncounted a second time.
 fn publish_abort(status: &StatusCell, failure: Arc<DownloadFailure>) {
     let cause = match failure.as_ref() {
         DownloadFailure::Upstream(_) => &metrics::DOWNLOADS_ABORTED_UPSTREAM,
@@ -100,19 +103,9 @@ fn publish_abort(status: &StatusCell, failure: Arc<DownloadFailure>) {
         DownloadFailure::Internal(_) => &metrics::DOWNLOADS_ABORTED_INTERNAL,
         DownloadFailure::Cancelled => &metrics::DOWNLOADS_ABORTED_CANCELLED,
     };
-    if abort_once(status, AbortReason::Failed(failure)) {
+    if status.abort_once(AbortReason::Failed(failure)) {
         count_abort(cause);
     }
-}
-
-/// Publish `reason` unless an abort already stands; whether it was published.
-fn abort_once(status: &StatusCell, reason: AbortReason) -> bool {
-    status
-        .replace(|status| {
-            (!matches!(status, ActiveDownloadStatus::Aborted(_)))
-                .then(|| ActiveDownloadStatus::Aborted(reason))
-        })
-        .is_some()
 }
 
 /// Bumps `DOWNLOADS_ABORTED` with its cause, so the causes sum to the total.
@@ -155,10 +148,16 @@ pub(crate) struct Settled(());
 /// It owns the partial's guard and the quota reservation, so neither can
 /// outlive the entry: a retry admitted while one still claimed the partial
 /// would download to a scratch file instead of resuming.
+///
+/// Its drop retires the entry and first publishes `Cancelled` if nothing
+/// terminal was published, so no entry is retired while its status still
+/// promises bytes. That is the backstop for a commit job the runtime never
+/// ran; the barriers publish on their own, at once, since readers must learn
+/// of a failure while a blocking write still holds the lease.
 pub(crate) struct DownloadWriteLease {
-    // Commit hands both to the job that performs the rename. Otherwise the
-    // last writer drops them before admitting another writer: the guard, then
-    // the reservation, which measures the kept partial.
+    // The commit job takes both when it starts. Otherwise the last holder
+    // drops them before admitting another writer: the guard, then the
+    // reservation, which measures the kept partial.
     partial: parking_lot::Mutex<Option<(TempPath, QuotaReservation)>>,
     status: Arc<StatusCell>,
     /// The window [`Self::reject_checksum`] armed, reported once the entry
@@ -179,6 +178,18 @@ impl DownloadWriteLease {
         tokio::task::spawn_blocking(move || operation(&self))
     }
 
+    /// The partial's path, for the report of whoever does not hold its guard.
+    pub(crate) fn partial_path(&self) -> Option<CachePath> {
+        let partial = self.partial.lock();
+        partial.as_ref().map(|(guard, _)| CachePath::clone(guard))
+    }
+
+    /// For the commit job, once it runs. A job the runtime never ran leaves
+    /// both here, where `Drop` releases them ahead of the retirement.
+    pub(crate) fn take_partial(&self) -> Option<(TempPath, QuotaReservation)> {
+        self.partial.lock().take()
+    }
+
     /// A successful rename changes the bytes even if the async commit owner
     /// has been cancelled. Invalidate old validators before releasing its
     /// registry entry so the next request reloads the new inode's metadata.
@@ -186,33 +197,55 @@ impl DownloadWriteLease {
         cache_metadata::store().invalidate(&self.key.as_ref().as_ref());
     }
 
+    /// The commit job renamed the download's file to `dest_path`: publish
+    /// `Finished`, memoize its validators and clear the re-download throttle.
+    /// Called by the job, so cancelling the commit cannot undo a success.
+    pub(crate) fn finish(&self, dest_path: CachePath) {
+        let key = self.key.as_ref().as_ref();
+        if let Some(meta) = self.status.finish_committed(dest_path) {
+            cache_metadata::store().set(&key, meta);
+        } else {
+            // Nothing to memoize: the job already dropped the previous
+            // version's validators.
+            error!(
+                "Commit of {} from mirror {} found a non-Verifying status; leaving it untouched and publishing no cache metadata: {:?}",
+                self.key.debname,
+                self.key.mirror,
+                self.status.snapshot()
+            );
+        }
+        global_verify_throttle().record_success(key);
+    }
+
+    /// The commit job could not read back or rename the finished file: this
+    /// disk's fault, transient. `Discarded`, not a failure: every byte is on
+    /// disk, so readers that already hold the file drain it instead of
+    /// truncating the body.
+    pub(crate) fn discard(&self) {
+        if self.status.abort_once(AbortReason::Discarded {
+            checksum_mismatch: false,
+        }) {
+            count_abort(&metrics::DOWNLOADS_ABORTED_CACHE);
+        }
+    }
+
     /// The commit job's verdict on a file whose digest does not match,
     /// called before the job unlinks it: no joiner may be handed a file
-    /// already known to be bad, and cancelling the commit cannot skip the
-    /// verdict.
+    /// already known to be bad.
     ///
-    /// Arms the re-download throttle and publishes `Aborted(Discarded)` in
-    /// one status update, so a joiner reading that status finds the throttle
-    /// its answer comes from. A commit cancelled before the job reached its
-    /// verdict has published `Cancelled` already, which stands; the throttle
-    /// and the mirror's fault are recorded all the same.
+    /// The re-download throttle is armed first, so a joiner that reads
+    /// `Aborted(Discarded)` finds the throttle its answer comes from. A
+    /// terminal status already published stands; the throttle and the
+    /// mirror's fault are recorded all the same.
     pub(crate) fn reject_checksum(&self) {
         self.reject_checksum_with(global_verify_throttle());
     }
 
     fn reject_checksum_with(&self, throttle: &VerifyThrottle) {
-        let replaced = self.status.replace(|status| {
-            *self.throttled.lock() = throttle.record_failure(self.key.as_ref().as_ref());
-            // `Discarded`, not a failure: every byte is on disk, so readers
-            // that already hold the file drain it instead of truncating the
-            // body.
-            (!matches!(status, ActiveDownloadStatus::Aborted(_))).then_some(
-                ActiveDownloadStatus::Aborted(AbortReason::Discarded {
-                    checksum_mismatch: true,
-                }),
-            )
-        });
-        if replaced.is_some() {
+        *self.throttled.lock() = throttle.record_failure(self.key.as_ref().as_ref());
+        if self.status.abort_once(AbortReason::Discarded {
+            checksum_mismatch: true,
+        }) {
             count_abort(&metrics::DOWNLOADS_ABORTED_CHECKSUM);
         }
         mirror_health::record(&self.key.mirror, MirrorFault::Checksum);
@@ -221,6 +254,7 @@ impl DownloadWriteLease {
 
 impl Drop for DownloadWriteLease {
     fn drop(&mut self) {
+        publish_abort(&self.status, Arc::clone(&CANCELLED_DOWNLOAD));
         drop(self.partial.get_mut().take());
         self.active_downloads.remove(self.key.as_ref().as_ref());
         if let Some((window, failures)) = self.throttled.get_mut().take() {
@@ -335,22 +369,23 @@ impl InitBarrier {
         path: CachePath,
         meta: Arc<UpstreamMetadata>,
     ) -> Settled {
-        self.settle(ActiveDownloadStatus::Finished { file, path, meta })
+        self.settle(|status| status.finish_revalidated(file, path, meta))
     }
 
     /// End the entry without a download: the upstream answered with nothing
     /// to cache, or this proxy refused to fetch it. Joiners answer from
     /// `why` what the originator answered.
     pub(crate) fn decline(&mut self, why: Declined) -> Settled {
-        let settled = self.settle(ActiveDownloadStatus::Aborted(AbortReason::Declined(why)));
+        let settled = self.settle(|status| status.decline(why));
         metrics::DOWNLOADS_DECLINED.increment();
         settled
     }
 
     /// Publish a final status and retire the entry.
-    fn settle(&mut self, final_status: ActiveDownloadStatus) -> Settled {
+    fn settle(&mut self, publish: impl FnOnce(&StatusCell) -> bool) -> Settled {
         let data = self.data.take().expect("every sink consumes the instance");
-        drop(data.status.replace(|_| Some(final_status)));
+        let published = publish(&data.status);
+        debug_assert!(published, "an init barrier owns an `Init` status");
         data.active_downloads.remove(self.key.as_ref().as_ref());
         Settled(())
     }
@@ -369,15 +404,10 @@ impl InitBarrier {
         let data = self.data.take().expect("every sink consumes the instance");
         let (tx, rx) = tokio::sync::watch::channel(());
         let path = CachePath::clone(&guard);
-        drop(data.status.replace(|_| {
-            Some(ActiveDownloadStatus::Download {
-                file: reader,
-                path,
-                content_length,
-                rx,
-                meta,
-            })
-        }));
+        let published = data
+            .status
+            .start_download(reader, path, content_length, rx, meta);
+        debug_assert!(published, "an init barrier owns an `Init` status");
 
         let download = DownloadBarrier {
             data: Some(DownloadBarrierData {
@@ -553,24 +583,7 @@ impl DownloadBarrier {
         // re-reads `status` and so sees `Verifying`, `Finished` or `Aborted`,
         // never a stale `Download`.
         data.flush_batched_ping();
-        let replaced = data.status.replace(|status| match status {
-            ActiveDownloadStatus::Download {
-                file,
-                path,
-                content_length: _,
-                rx: _,
-                meta,
-            } => Some(ActiveDownloadStatus::Verifying {
-                file: Arc::clone(file),
-                path: path.clone(),
-                meta: Arc::clone(meta),
-            }),
-            ActiveDownloadStatus::Init(_)
-            | ActiveDownloadStatus::Verifying { .. }
-            | ActiveDownloadStatus::Finished { .. }
-            | ActiveDownloadStatus::Aborted(_) => None,
-        });
-        if replaced.is_none() {
+        if !data.status.begin_verify() {
             error!(
                 "Download barrier begin_rename reached with non-Download status for {} from mirror {}; leaving the status untouched: {:?}",
                 data.lease.key.debname,
@@ -693,133 +706,51 @@ pub(crate) struct RenameBarrier {
 }
 
 impl RenameBarrier {
-    fn data(&self) -> &RenameBarrierData {
-        self.data
-            .as_ref()
-            .expect("every sink consumes the instance")
-    }
-
-    fn data_mut(&mut self) -> &mut RenameBarrierData {
-        self.data
-            .as_mut()
-            .expect("every sink consumes the instance")
-    }
-
-    /// Verify the finished temp file, rename it into the cache, flip the
-    /// status to `Finished`, publish upstream metadata and retire the entry.
-    /// On any `CommitError` the status becomes `Aborted`; on a checksum
-    /// mismatch the blocking job arms the re-download throttle, publishes
-    /// the verdict and only then removes the bad partial
-    /// ([`DownloadWriteLease::reject_checksum`]).
+    /// Verify the finished temp file, rename it into the cache, publish
+    /// `Finished` with its validators and retire the entry.
     ///
-    /// All disk work -- `prepare` (splice's `fsync`; hyper passes none), the
-    /// `fstat` that sizes the quota finalisation, verification and the
-    /// `rename(2)`, or the unlink of a mismatching file -- is one blocking
-    /// job (`verify_and_rename`).
+    /// All of it is one blocking job (`integrity::verify_and_rename`), which
+    /// holds the registry lease and publishes whatever it reaches through
+    /// it: `prepare` (splice's `fsync`; hyper passes none), the `fstat` that
+    /// sizes the quota finalisation, verification, then the `rename(2)` and
+    /// `Finished`, or the rejection and unlink of a mismatching file
+    /// ([`DownloadWriteLease::reject_checksum`]), or `Aborted(Discarded)`
+    /// for a failed read or rename.
     ///
-    /// Cancellation: once spawned, that job runs to completion and holds its
-    /// own registry lease, so a dropped `commit` future still ends with a
-    /// verified file renamed into the cache (or a mismatching one rejected
-    /// and unlinked) and the quota settled. Only the steps after the job are
-    /// lost, such as the `Verifying -> Finished` flip; `Drop` publishes
-    /// `Cancelled` instead, unless the job's verdict is out already. Only
-    /// runtime shutdown cancels a commit today: every caller awaits it on a
-    /// detached task that nothing aborts.
+    /// Cancellation: once spawned, the job runs to completion, so a dropped
+    /// `commit` future changes nothing about the outcome or what joiners
+    /// see. A job the runtime never ran (shutdown) drops the lease, which
+    /// publishes `Cancelled`. Only runtime shutdown cancels a commit today:
+    /// every caller awaits it on a detached task that nothing aborts.
     ///
     /// On a re-download the metadata store still holds the previous
     /// version's validators, and `resolve` answers from it without stat'ing
-    /// the file, so the blocking job invalidates the entry after the rename,
-    /// before it releases its lease. Aborts before the rename invalidate
-    /// nothing: the cached file is untouched, and on a filesystem without
-    /// xattrs the store is the validators' only carrier.
+    /// the file, so the job invalidates the entry after the rename. Aborts
+    /// before the rename invalidate nothing: the cached file is untouched,
+    /// and on a filesystem without xattrs the store is the validators' only
+    /// carrier.
     ///
     /// `finished` must be idle (every write flushed). On success the
     /// partial's guard is defused, on a checksum mismatch the file is
     /// unlinked, and on a transient verify/rename failure the guard's
-    /// `OnDrop::Keep` keeps it for resumption. Every failure is logged by
-    /// `verify_and_rename`, which also counts the disk failures.
+    /// `OnDrop::Keep` keeps it for resumption. Every failure is logged and
+    /// counted by the job.
     pub(crate) async fn commit(
         mut self,
         finished: integrity::FinishedCacheFile,
         dest_path: CachePath,
     ) -> Result<(), CommitError> {
-        let data = self.data_mut();
+        // The job owns the outcome from here: it publishes whatever it
+        // reaches, and one the runtime never ran leaves its lease to publish
+        // `Cancelled`. Nothing is left for `Drop`.
+        let data = self.data.take().expect("every sink consumes the instance");
         let plan = RenamePlan {
             dest_path,
             resource_kind: data.resource_kind,
             key: Arc::clone(&data.lease.key),
-            raw_uri_path: std::mem::take(&mut data.raw_uri_path),
+            raw_uri_path: data.raw_uri_path,
         };
-        let (temp_path, reservation) = data
-            .lease
-            .partial
-            .lock()
-            .take()
-            .expect("commit runs once per barrier");
-        let lease = Arc::clone(&data.lease);
-        if let Err(err) =
-            integrity::verify_and_rename(&plan, finished, temp_path, reservation, lease).await
-        {
-            // A mismatch is the mirror's content, and the job that found it
-            // published and counted it. A verify read or rename failure is
-            // this disk's, transient, and published here. `Discarded`, not
-            // a failure: every byte is on disk, so readers that already
-            // hold the file drain it instead of truncating the body.
-            if !matches!(err, CommitError::ChecksumMismatch) {
-                drop(self.data().status.replace(|_| {
-                    Some(ActiveDownloadStatus::Aborted(AbortReason::Discarded {
-                        checksum_mismatch: false,
-                    }))
-                }));
-                // Also a job lost to runtime shutdown, where no file
-                // operation failed: the counter ends with the process.
-                count_abort(&metrics::DOWNLOADS_ABORTED_CACHE);
-            }
-            // Publication is complete, so Drop has nothing to publish.
-            drop(self.data.take());
-            return Err(err);
-        }
-
-        // No await is left: a commit polled once more after its job cannot
-        // be cancelled back from `Finished` into an `Aborted` entry.
-        let data = self.data.take().expect("every sink consumes the instance");
-        let mut meta_for_status = None;
-        let replaced = data.status.replace(|status| match status {
-            ActiveDownloadStatus::Verifying {
-                file,
-                path: _,
-                meta,
-            } => {
-                meta_for_status = Some(Arc::clone(meta));
-                Some(ActiveDownloadStatus::Finished {
-                    file: Arc::clone(file),
-                    path: plan.dest_path,
-                    meta: Arc::clone(meta),
-                })
-            }
-            ActiveDownloadStatus::Init(_)
-            | ActiveDownloadStatus::Download { .. }
-            | ActiveDownloadStatus::Finished { .. }
-            | ActiveDownloadStatus::Aborted(_) => None,
-        });
-        if replaced.is_none() {
-            // Nothing to publish; the rename job already dropped the
-            // previous version's validators.
-            error!(
-                "RenameBarrier::commit reached with non-Verifying status for {} from mirror {}; leaving the status untouched and publishing no cache metadata: {:?}",
-                data.lease.key.debname,
-                data.lease.key.mirror,
-                data.status.snapshot()
-            );
-        }
-        drop(replaced);
-        if let Some(meta) = meta_for_status {
-            cache_metadata::store().set(&data.lease.key.as_ref().as_ref(), meta);
-        }
-        global_verify_throttle().record_success(data.lease.key.as_ref().as_ref());
-        drop(data.lease);
-
-        Ok(())
+        integrity::verify_and_rename(&plan, finished, data.lease).await
     }
 }
 
@@ -840,6 +771,7 @@ mod tests {
     #[cfg(feature = "splice")]
     use crate::test_support::pause_blocking_pool;
     use crate::{
+        active_downloads::ActiveDownloadStatus,
         cache_quota::CacheQuota,
         config::ClientHost,
         deb_mirror::MirrorKind,
@@ -1274,8 +1206,8 @@ mod tests {
         assert_eq!(active.len(), 0);
     }
 
-    /// A commit cancelled before its job reached the verdict has published
-    /// `Cancelled`, which stands. The verdict still arms the throttle, and
+    /// A barrier dropped without a commit has published `Cancelled`, which
+    /// stands. A verdict reached afterwards still arms the throttle, and
     /// reports it once the entry is retired.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_checksum_verdict_after_cancellation_still_throttles() {
@@ -1306,6 +1238,133 @@ mod tests {
             }),
             "reported once the entry is retired: {events:?}"
         );
+    }
+
+    /// A commit that could verify nothing against a digest, up to its
+    /// spawned-but-unpolled future, for the two cancellation tests below.
+    struct PendingCommit {
+        dir: tempfile::TempDir,
+        partial: CachePath,
+        destination: CachePath,
+        active: ActiveDownloads,
+        status: Arc<StatusCell>,
+        rename: RenameBarrier,
+        finished: integrity::FinishedCacheFile,
+    }
+
+    async fn pending_commit() -> PendingCommit {
+        use crate::test_support::{connection_details, download_barrier, kept_partial};
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = CachePath::from(dir.path().join("pkg.partial"));
+        let destination = CachePath::from(dir.path().join("pkg.deb"));
+        let quota = CacheQuota::new(0, None);
+        let details = connection_details("pkg.deb");
+        let (guard, reserved) = kept_partial(&partial, &quota, 0);
+        std::fs::write(&partial, b"the package").unwrap();
+        let file = std::fs::File::open(&partial).unwrap();
+        let (active, barrier) = download_barrier(&details, guard, &quota, Some(reserved)).await;
+        let status = Arc::clone(&barrier.data.as_ref().expect("live barrier").status);
+        PendingCommit {
+            dir,
+            partial,
+            destination,
+            active,
+            status,
+            rename: barrier.begin_rename(),
+            finished: integrity::FinishedCacheFile::from_flushed(file),
+        }
+    }
+
+    /// The job owns the outcome: a commit future dropped while its job is
+    /// still queued changes nothing about what the job then publishes.
+    #[test]
+    fn a_cancelled_commit_whose_job_succeeds_ends_finished() {
+        use crate::test_support::{install_runtime_details, pause_blocking_pool};
+        use futures_util::FutureExt as _;
+
+        install_runtime_details();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let PendingCommit {
+                dir: _dir,
+                partial,
+                destination,
+                active,
+                status,
+                rename,
+                finished,
+            } = pending_commit().await;
+            let aborted = metrics::DOWNLOADS_ABORTED.get();
+            let resume = pause_blocking_pool(&runtime);
+            let mut commit = Box::pin(rename.commit(finished, destination.clone()));
+            assert!(commit.as_mut().now_or_never().is_none());
+            drop(commit);
+            assert!(matches!(
+                status.snapshot(),
+                ActiveDownloadStatus::Verifying { .. }
+            ));
+            resume.send(()).unwrap();
+            // The sole blocking worker runs this after the commit job.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            assert!(
+                matches!(status.snapshot(), ActiveDownloadStatus::Finished { file: _, path, meta: _ }
+                    if path == destination),
+                "{:?}",
+                status.snapshot()
+            );
+            assert_eq!(std::fs::read(&destination).unwrap(), b"the package");
+            assert!(!partial.exists());
+            assert_eq!(active.len(), 0);
+            assert_eq!(metrics::DOWNLOADS_ABORTED.get(), aborted);
+        });
+    }
+
+    /// A commit job the runtime never ran publishes nothing itself. Its
+    /// lease does when the job is dropped, and releases the partial before
+    /// it retires the entry.
+    #[test]
+    fn a_commit_job_that_never_ran_ends_cancelled() {
+        use crate::test_support::{install_runtime_details, shut_down_runtime};
+        use futures_util::FutureExt as _;
+
+        install_runtime_details();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let PendingCommit {
+            dir: _dir,
+            partial,
+            destination,
+            active,
+            status,
+            rename,
+            finished,
+        } = runtime.block_on(pending_commit());
+        let cancelled = metrics::DOWNLOADS_ABORTED_CANCELLED.get();
+
+        let handle = shut_down_runtime();
+        let context = handle.enter();
+        let outcome = rename.commit(finished, destination.clone()).now_or_never();
+        drop(context);
+
+        assert!(matches!(outcome, Some(Err(CommitError::VerifyIo(_)))));
+        assert!(matches!(
+            status.snapshot(),
+            ActiveDownloadStatus::Aborted(AbortReason::Failed(failure))
+                if matches!(failure.as_ref(), DownloadFailure::Cancelled)
+        ));
+        assert_eq!(metrics::DOWNLOADS_ABORTED_CANCELLED.get(), cancelled + 1);
+        assert_eq!(active.len(), 0);
+        assert!(!is_claimed(&partial), "the claim went before the entry");
+        assert!(partial.exists(), "the partial is kept for a resume");
+        assert!(!destination.exists());
     }
 
     /// The commit's blocking job publishes the checksum verdict itself, so a

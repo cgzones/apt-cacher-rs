@@ -877,7 +877,7 @@ pub(crate) static DOWNLOADS_ABORTED: Signal = Signal::new();
 pub(crate) static DOWNLOADS_ABORTED_UPSTREAM: Signal = Signal::new();
 /// A local cache syscall failed (`DownloadFailure::Cache`), or the commit
 /// could not read back or rename the finished file. Also a blocking cache
-/// job (partial file, write, commit) lost to runtime shutdown, which
+/// job (partial file, write) lost to runtime shutdown, which
 /// `CACHE_IO_FAILURE` leaves out: no file operation failed.
 pub(crate) static DOWNLOADS_ABORTED_CACHE: Signal = Signal::new();
 /// The commit discarded a complete body whose digest did not match.
@@ -887,7 +887,8 @@ pub(crate) static DOWNLOADS_ABORTED_CHECKSUM: Signal = Signal::new();
 pub(crate) static DOWNLOADS_ABORTED_INTERNAL: Signal = Signal::new();
 /// The download's barrier was dropped without a verdict
 /// (`DownloadFailure::Cancelled`): its task was cancelled, typically
-/// because every client it served went away.
+/// because every client it served went away. Also a commit job the runtime
+/// never ran (shutdown).
 pub(crate) static DOWNLOADS_ABORTED_CANCELLED: Signal = Signal::new();
 /// Registered downloads the originator ended without caching anything
 /// (`InitBarrier::decline`): the upstream status is relayed uncached, the
