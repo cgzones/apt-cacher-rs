@@ -331,7 +331,9 @@ impl JoinFailure {
 /// open after releasing the lock; a `Verifying` open that loses the race
 /// with the commit (`ENOENT`) re-reads the status until it is `Finished`
 /// with the new path after a rename, or `Aborted` after a mismatching file
-/// was unlinked.
+/// was unlinked. One that wins it re-reads the status once: the commit
+/// publishes a mismatch before the unlink, and neither a file known to be
+/// bad nor one whose commit was cancelled is handed out.
 pub(crate) async fn await_serveable(
     status: &Arc<tokio::sync::RwLock<ActiveDownloadStatus>>,
     conn_details: &ConnectionDetails,
@@ -437,6 +439,21 @@ pub(crate) async fn await_serveable(
                     continue;
                 };
                 let file = regular(file, &path)?;
+                // The commit publishes a mismatch before it unlinks the
+                // file, so this open can have succeeded on a rejected one. A
+                // cancelled commit keeps `Cancelled` whatever its job then
+                // finds. The `Aborted` arm answers both.
+                let withdrawn = matches!(
+                    &*status.read().await,
+                    ActiveDownloadStatus::Aborted(
+                        AbortReason::Discarded {
+                            checksum_mismatch: true,
+                        } | AbortReason::Failed(_)
+                    )
+                );
+                if withdrawn {
+                    continue;
+                }
                 return Ok(Serveable::Complete { file, path, meta });
             }
             ActiveDownloadStatus::Finished { path, meta } => {
@@ -904,6 +921,52 @@ mod tests {
 
     fn test_mirror() -> Mirror {
         structured_mirror("deb.debian.org", "")
+    }
+
+    #[test]
+    fn a_joiner_whose_open_was_in_flight_learns_the_rejection() {
+        use crate::test_support::{
+            connection_details, install_runtime_details, pause_blocking_pool,
+        };
+        use futures_util::FutureExt as _;
+
+        install_runtime_details();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // The commit job's verdict, published before it unlinks the file,
+        // and a cancelled commit's status, which hides that verdict.
+        let rejected = || AbortReason::Discarded {
+            checksum_mismatch: true,
+        };
+        let cancelled = || AbortReason::Failed(Arc::clone(&CANCELLED_DOWNLOAD));
+        for published in [rejected, cancelled] {
+            runtime.block_on(async {
+                let file = tempfile::NamedTempFile::new().expect("create temp file");
+                let status = Arc::new(tokio::sync::RwLock::new(ActiveDownloadStatus::Verifying {
+                    path: file.path().into(),
+                    meta: Arc::default(),
+                }));
+                let conn = connection_details("rejected.deb");
+                let resume = pause_blocking_pool(&runtime);
+                let mut joiner = Box::pin(await_serveable(&status, &conn));
+                assert!(
+                    joiner.as_mut().now_or_never().is_none(),
+                    "the open is queued"
+                );
+                *status.write().await = ActiveDownloadStatus::Aborted(published());
+                resume.send(()).unwrap();
+                let outcome = joiner.await;
+                assert!(
+                    outcome.is_err(),
+                    "the file is still there to open, but no longer vouched for: {:?}",
+                    status.read().await
+                );
+            });
+        }
     }
 
     #[test]

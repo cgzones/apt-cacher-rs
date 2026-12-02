@@ -21,13 +21,6 @@
   `verify_cache_file`, then `ingest_packages_file` reopens it. In between, a replacement gets its digests registered
   without that check, and a deletion logs a warning
 
-* publish a checksum mismatch before unlinking the rejected partial: the job of `verify_and_rename` in *src/integrity.rs*
-  unlinks it while the entry still reads `Verifying`, and `RenameBarrier::commit` in *src/guards.rs* publishes
-  `Aborted(Discarded)` only afterwards. In between (one stat and one unlink, longer if the unlink stalls or fails) a
-  joiner opens the rejected file and serves it as complete. Publishing from inside the job (`blocking_write` on the
-  status, then the unlink) keeps a cancelled commit from skipping either step; publishing in the async tail and
-  unlinking in a second job does not
-
 * cleanups deferred because they require Rust 1.100 (released 2026-11-12) as minimum compiler:
   - `str::trim_prefix()` / `str::trim_suffix()` instead of `s.strip_prefix(..).unwrap_or(s)`
     (*src/http_etag.rs*, *src/request_dispatch.rs*, *src/web/host_gate.rs*, *src/deb_mirror.rs*)

@@ -79,10 +79,9 @@ use crate::{
 
 /// Why a download could not be committed to the cache. Every variant retires
 /// the active-downloads entry and skips the DB records;
-/// [`Self::ChecksumMismatch`] additionally arms the verify throttle
-/// (`guards::RenameBarrier::commit`) and unlinks the temp file
-/// ([`verify_and_rename`]'s job), while the two transient variants keep it
-/// for a later resume.
+/// [`Self::ChecksumMismatch`] additionally arms the verify throttle and
+/// unlinks the temp file, both in [`verify_and_rename`]'s job, while the two
+/// transient variants keep it for a later resume.
 ///
 /// `Display` carries the message only; the `io::Error` hangs off `source()`,
 /// so report it through [`ErrorReport`].
@@ -1378,8 +1377,10 @@ pub(crate) async fn verify_and_rename(
                 streamed,
             }) {
                 if matches!(err, CommitError::ChecksumMismatch) {
-                    // Reported here, so a cancelled commit cannot remove the
-                    // file silently.
+                    // Rejected and reported here, so a cancelled commit can
+                    // skip neither, and before the unlink, so no joiner
+                    // opens a file already known to be bad.
+                    lease.reject_checksum();
                     warn!(
                         "Checksum mismatch for {} from host {} mirror {}; discarding the download, not caching",
                         key.debname,
