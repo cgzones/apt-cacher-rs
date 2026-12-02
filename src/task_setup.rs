@@ -34,6 +34,10 @@ pub(crate) enum SetupError {
     NotADirectory(CachePath),
     #[error("{0} is not a regular file; remove it and start the daemon again")]
     NotARegularFile(CachePath),
+    #[error(
+        "Scratch directory {0} is not a directory (a symlink is not followed); remove it and start the daemon again"
+    )]
+    ScratchNotADirectory(CachePath),
     #[error("No file modification timestamp (mtime) support")]
     NoMtimeSupport(#[source] std::io::Error),
     #[error("Cache directory {path} is already in use by another apt-cacher-rs instance{holder}")]
@@ -128,6 +132,23 @@ fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
             })
         }
         Err(TryLockError::Error(err)) => Err(SetupError::io("lock", &lock_path)(err)),
+    }
+}
+
+/// Create the scratch directory, or accept the one already there. Not
+/// through a symlink: the purge would empty the directory it points at.
+fn create_scratch_dir(path: &Path) -> Result<(), SetupError> {
+    match std::fs::create_dir(path) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(SetupError::io("create directory", path)(err)),
+    }
+    let mdata =
+        std::fs::symlink_metadata(path).map_err(SetupError::io("inspect directory", path))?;
+    if mdata.file_type().is_dir() {
+        Ok(())
+    } else {
+        Err(SetupError::ScratchNotADirectory(path.into()))
     }
 }
 
@@ -239,9 +260,7 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
     }
 
     let cache_tmp_path = CachePaths::new(cache_path).scratch_dir();
-
-    std::fs::create_dir_all(&cache_tmp_path)
-        .map_err(SetupError::io("create directory", &cache_tmp_path))?;
+    create_scratch_dir(&cache_tmp_path)?;
 
     // Leftovers are partial downloads of a previous run that never committed.
     let purged = remove_dir_contents(&cache_tmp_path)?;
@@ -486,6 +505,34 @@ mod tests {
             "the symlink is left in place"
         );
         assert!(target.is_dir(), "the symlink target is left in place");
+    }
+
+    #[test]
+    fn a_symlinked_scratch_dir_is_refused_and_its_target_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cache = tmp.path().join("cache");
+        let target = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&cache).expect("create cache");
+        std::fs::create_dir(&target).expect("create target");
+        std::fs::write(target.join("keep"), b"not ours").expect("write");
+        let scratch = CachePaths::new(&cache).scratch_dir();
+        std::os::unix::fs::symlink(&target, &scratch).expect("symlink");
+
+        let err = prepare_cache_dir(&cache).expect_err("a symlink must be refused");
+        assert!(matches!(err, SetupError::ScratchNotADirectory(_)), "{err}");
+        assert!(target.join("keep").exists(), "the target is not purged");
+    }
+
+    #[test]
+    fn a_scratch_dir_is_created_and_purged() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let scratch = CachePaths::new(tmp.path()).scratch_dir();
+        std::fs::create_dir(&scratch).expect("create scratch");
+        std::fs::write(scratch.join("leftover"), b"x").expect("write");
+
+        let _lock = prepare_cache_dir(tmp.path()).expect("setup");
+        assert!(scratch.is_dir());
+        assert!(!scratch.join("leftover").exists(), "leftovers are purged");
     }
 
     #[test]
