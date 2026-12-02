@@ -1518,7 +1518,7 @@ fn build_errors_group(g: &mut Groups) {
         );
         t.signal(
             "Hard-Linked Partials",
-            "Partial downloads found sharing their file with another name (a link count other than one), typically from a hard-link backup or deduplication tool run over the cache. Resuming would change the other names too, so the download unlinks the partial and starts afresh; the other names stay untouched.",
+            "Partial downloads found sharing their file with another name (a link count other than one), typically from a hard-link backup or deduplication tool run over the cache. Resuming would change the other names too, so the download unlinks the partial and starts afresh; the other names stay untouched. A link made while the upstream answers a resume fails that download as a cache failure instead; the next download counts the partial and starts afresh.",
             Level::Warn,
             &metrics::PARTIAL_HARDLINKED,
         );

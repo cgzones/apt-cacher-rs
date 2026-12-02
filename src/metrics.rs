@@ -737,6 +737,8 @@ pub(crate) static CACHE_UNEXPECTED_REGULAR: Signal = Signal::new();
 /// a deduplication tool made into `tmp/`. Resuming would write the shared
 /// inode and so change every other name of it; the download unlinks its
 /// own name instead and starts afresh, leaving the other links untouched.
+/// A link that appears while the upstream answers the resume fails that
+/// download as a cache failure; the next one discards and counts it.
 /// Distinct from `CACHE_NON_REGULAR`: the entry is a regular file and the
 /// download goes on, so this is an operator artefact, not a failure.
 pub(crate) static PARTIAL_HARDLINKED: Signal = Signal::new();

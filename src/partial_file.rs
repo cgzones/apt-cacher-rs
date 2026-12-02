@@ -169,15 +169,15 @@ impl PartialDownload {
     /// Open or create the file the body is written into, taking over the path
     /// guard; the caller reports the failure.
     ///
-    /// A `Resumable` whose length disagrees with `resume_offset` is a
-    /// consistency failure, not a syscall failure: it leaves
-    /// `CACHE_IO_FAILURE` alone.
+    /// A `Resumable` whose length disagrees with `resume_offset`, or that
+    /// gained a hard link since inspection, is a consistency failure, not a
+    /// syscall failure: it leaves `CACHE_IO_FAILURE` alone.
     pub(crate) async fn into_target(
         self,
         filename: &Path,
         initial: Option<TargetMetadata>,
     ) -> Result<DownloadTarget, CacheError> {
-        use std::io::Seek as _;
+        use std::{io::Seek as _, os::unix::fs::MetadataExt as _};
 
         match self {
             Self::Resumable(ResumablePartial {
@@ -194,6 +194,20 @@ impl PartialDownload {
                     return Err(CacheError::invalid(
                         "validate resumed partial size",
                         format!("file has {size} bytes; expected {resume_offset}"),
+                    ));
+                }
+                // Inspection checked the links before the upstream exchange;
+                // a link made since (a `cp -al` backup) would see the append.
+                // The upstream already answered for this offset, so fail and
+                // leave the partial to the next download's inspection.
+                // No `PARTIAL_HARDLINKED` bump: that inspection counts the
+                // link, and one link would otherwise count twice.
+                let nlink =
+                    regular_metadata_blocking(&file, &guard, "stat resumed partial")?.nlink();
+                if nlink != 1 {
+                    return Err(CacheError::invalid(
+                        "validate resumed partial links",
+                        format!("file has {nlink} hard links instead of one"),
                     ));
                 }
                 if let Some(initial) = initial {
@@ -1001,6 +1015,61 @@ mod tests {
             err.to_string().contains("validate resumed partial size"),
             "{err}"
         );
+    }
+
+    /// A hard link made while the upstream answers (a `cp -al` backup) must
+    /// not have the resume append into the shared inode.
+    #[tokio::test]
+    async fn into_target_refuses_a_partial_linked_after_inspection() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = partial_path(&dir);
+        seed(&path, b"partial-bytes");
+        let std_file = std::fs::File::open(&path).expect("open");
+        if !plant_raw::<ETag>(&std_file, b"\"strong\"") {
+            return;
+        }
+        drop(std_file);
+        let quota = quota_for(&path);
+        let resume = prepare_with_quota(&path, quota.clone())
+            .await
+            .expect("the partial reopens");
+        assert!(matches!(resume, PartialDownload::Resumable(_)));
+
+        let backup = dir.path().join("backup.partial");
+        std::fs::hard_link(&path, &backup).expect("link the partial");
+        let hardlinked = metrics::PARTIAL_HARDLINKED.get();
+        let io_failure = metrics::CACHE_IO_FAILURE.get();
+        let err = resume
+            .into_target(Path::new("x.deb"), None)
+            .await
+            .expect_err("a shared inode is never resumed");
+        assert!(err.to_string().contains("hard links"), "{err}");
+        assert_eq!(
+            metrics::PARTIAL_HARDLINKED.get(),
+            hardlinked,
+            "left to the next inspection"
+        );
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"partial-bytes");
+        assert!(!is_claimed(&path), "the failed download released the path");
+
+        // The next download discards the partial's own name and starts fresh.
+        let next = prepare_with_quota(&path, quota.clone())
+            .await
+            .expect("a fresh download");
+        assert_eq!(
+            metrics::PARTIAL_HARDLINKED.get() - hardlinked,
+            1,
+            "counted once"
+        );
+        let guard = expect_fresh(next, "the partial still has another link");
+        assert!(!path.exists(), "the partial's own name is unlinked");
+        assert_eq!(quota.current_size(), 0, "its bytes are released once");
+        drop(guard);
+        assert_eq!(std::fs::metadata(&backup).unwrap().nlink(), 1);
+        assert_eq!(std::fs::read(&backup).unwrap(), b"partial-bytes");
     }
 
     #[tokio::test]
