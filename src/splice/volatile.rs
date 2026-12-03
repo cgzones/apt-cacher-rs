@@ -2,7 +2,7 @@
 //! [`handle_volatile_buffered_download`] reads the whole body into memory (up
 //! to 1 MiB), serves it to the client and caches it, bypassing splice(2).
 //!
-//! The body lands in the temp file *before* the client is written to, so
+//! The body lands in the scratch file *before* the client is written to, so
 //! caching it never depends on the client write succeeding. The commit
 //! (`fsync`, verify + rename, the `Download` row) does not delay the response
 //! either: it is the spawned `CommitTail` task, started with
@@ -86,7 +86,7 @@ pub(super) async fn handle_volatile_buffered_download(
     let Some(total_content_length) = NonZero::new(body.len() as u64) else {
         debug!(
             "splice proxy: zero-length volatile body for {} from mirror {}",
-            conn_details.debname, conn_details.mirror
+            conn_details.cache_name, conn_details.mirror
         );
         client
             .decline(
@@ -100,7 +100,7 @@ pub(super) async fn handle_volatile_buffered_download(
 
     debug!(
         "splice proxy{conn_label}: buffered volatile download of {} from mirror {} for client {} ({} bytes)...",
-        conn_details.debname, conn_details.mirror, conn_details.client, total_content_length
+        conn_details.cache_name, conn_details.mirror, conn_details.client, total_content_length
     );
 
     let Some((target, range_plan)) = prepare_cache_target(
@@ -178,7 +178,7 @@ pub(super) async fn handle_volatile_buffered_download(
             metrics::SERVED_TOTAL.increment();
             let served = Served {
                 bytes: range_plan.content_length(),
-                partial: range_plan.is_partial(),
+                ranged: range_plan.is_ranged(),
             };
             (CompletionClient::Served(served), SpliceProxyOutcome::Served)
         }
@@ -247,6 +247,6 @@ fn conclude_write(
 ) -> ReportedDelivery {
     failure.conclude(Some(&conn_details.client), format_args!(
         "splice proxy: failed to write {phase} to client {} for {} from mirror {}; closing the connection",
-        conn_details.client, conn_details.debname, conn_details.mirror,
+        conn_details.client, conn_details.cache_name, conn_details.mirror,
     ))
 }

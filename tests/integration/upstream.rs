@@ -585,7 +585,7 @@ fn oversize_content_length_rejected() {
     assert_eq!(
         resp.text().expect("body"),
         "Upstream resource too large",
-        "the planner's rejection body (`RejectReason::body`)"
+        "the planner's rejection body (`ResponseRejection::body`)"
     );
 
     let cached = server

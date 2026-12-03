@@ -38,7 +38,7 @@ use tracing::{trace, warn};
 
 use crate::{
     build_info::APP_VIA_PSEUDONYM,
-    cache_layout::{self, ClassifyError, ConnectionDetails, MAX_DEBNAME_LEN, StorageError},
+    cache_layout::{self, ClassifyError, ConnectionDetails, MAX_CACHE_NAME_LEN, StorageError},
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
     config::{Alias, CacheHost, Config, IpNetOrAddr, WireHost, resolve_alias_group},
@@ -59,7 +59,7 @@ use crate::{
 /// response.  Logging and metric bumping have already been done by the
 /// function that returned the reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RejectReason {
+pub(crate) enum RequestRejection {
     /// A method HTTP defines (RFC 9110 §9, `PATCH` from RFC 5789) other than
     /// `GET` or `CONNECT`: 405 with `Allow` (RFC 9110 §15.5.6).
     UnsupportedMethod,
@@ -106,7 +106,7 @@ pub(crate) enum RejectReason {
     LoopDetected,
 }
 
-impl RejectReason {
+impl RequestRejection {
     /// Whether the connection ends after this refusal, in every backend.
     /// Only the pdiff refusal keeps it (per the request's own `Connection`
     /// semantics): it answers a well-formed request, after which apt fetches
@@ -259,7 +259,7 @@ pub(crate) fn preflight_method(
     method: &str,
     client: &ClientInfo,
     acls: &ClientAcls<'_>,
-) -> Result<RequestKind, RejectReason> {
+) -> Result<RequestKind, RequestRejection> {
     match method {
         "GET" => Ok(RequestKind::Get),
         "CONNECT" => {
@@ -272,23 +272,23 @@ pub(crate) fn preflight_method(
             warn_once_or_info!(
                 "Unsupported request method `{m}` from client {client}; returning 405"
             );
-            Err(RejectReason::UnsupportedMethod)
+            Err(RequestRejection::UnsupportedMethod)
         }
         m => {
             warn_once_or_info!(
                 "Unrecognized request method `{}` from client {client}; returning 501",
                 m.escape_debug(),
             );
-            Err(RejectReason::UnknownMethod)
+            Err(RequestRejection::UnknownMethod)
         }
     }
 }
 
-fn refuse_proxy_client(client: &ClientInfo) -> RejectReason {
+fn refuse_proxy_client(client: &ClientInfo) -> RequestRejection {
     warn_once_or_info!("Unauthorized proxy client {client}; returning 403");
     metrics::AUTHZ_REJECTED_CLIENT.increment();
     client_trouble::record(client, Trouble::Unauthorized);
-    RejectReason::UnauthorizedClient
+    RequestRejection::UnauthorizedClient
 }
 
 /// Validate the request fields before method dispatch, including cache hits
@@ -354,7 +354,7 @@ pub(crate) fn preflight_headers<'a>(
 pub(crate) fn preflight_via<'a>(
     via_values: impl IntoIterator<Item = &'a str>,
     client: &ClientInfo,
-) -> Result<(), RejectReason> {
+) -> Result<(), RequestRejection> {
     let names_us = via_values
         .into_iter()
         .flat_map(|value| value.split(','))
@@ -364,7 +364,7 @@ pub(crate) fn preflight_via<'a>(
             "Request from client {client} already passed through this proxy (Via names `{APP_VIA_PSEUDONYM}`); returning 508"
         );
         metrics::PROXY_LOOP_REJECTED.increment();
-        return Err(RejectReason::LoopDetected);
+        return Err(RequestRejection::LoopDetected);
     }
     Ok(())
 }
@@ -401,13 +401,13 @@ pub(crate) fn preflight_target<'a, 'h>(
     host_header: impl FnOnce() -> Option<&'h [u8]>,
     client: &ClientInfo,
     acls: &ClientAcls<'_>,
-) -> Result<RequestTarget<'a>, RejectReason> {
+) -> Result<RequestTarget<'a>, RequestRejection> {
     // Proxy GET requests always use http://, HTTPS goes through CONNECT.
     if let Some(scheme) = uri.scheme()
         && *scheme != http::uri::Scheme::HTTP
     {
         warn_once_or_info!("Unsupported URI scheme `{scheme}` from client {client}; returning 400");
-        return Err(RejectReason::UnsupportedScheme);
+        return Err(RequestRejection::UnsupportedScheme);
     }
 
     // Only the origin-form and the absolute-form name a resource path.  An
@@ -418,7 +418,7 @@ pub(crate) fn preflight_target<'a, 'h>(
         warn_once_or_info!(
             "Unsupported request target `{uri}` from client {client}; returning 400"
         );
-        return Err(RejectReason::InvalidTarget);
+        return Err(RequestRejection::InvalidTarget);
     };
 
     let Some(authority) = uri.authority() else {
@@ -431,7 +431,7 @@ pub(crate) fn preflight_target<'a, 'h>(
             );
             metrics::AUTHZ_REJECTED_WEBIF.increment();
             client_trouble::record(client, Trouble::Unauthorized);
-            return Err(RejectReason::UnauthorizedWebif);
+            return Err(RequestRejection::UnauthorizedWebif);
         }
 
         // DNS rebinding: a browser page that re-pointed its own name at us
@@ -446,7 +446,7 @@ pub(crate) fn preflight_target<'a, 'h>(
             );
             metrics::AUTHZ_REJECTED_WEBIF_HOST.increment();
             client_trouble::record(client, Trouble::Unauthorized);
-            return Err(RejectReason::MisdirectedWebif);
+            return Err(RequestRejection::MisdirectedWebif);
         }
         return Ok(RequestTarget::Webif);
     };
@@ -465,7 +465,7 @@ pub(crate) fn preflight_target<'a, 'h>(
             warn_once_or_info!(
                 "Unsupported request port in `{authority}` from client {client} ({err}); returning 400"
             );
-            return Err(RejectReason::InvalidPort);
+            return Err(RequestRejection::InvalidPort);
         }
     };
 
@@ -480,7 +480,7 @@ pub(crate) fn preflight_target<'a, 'h>(
 /// uncached.  Only named in logs: the relays forward regardless of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PassthroughReason {
-    /// The parser did not recognise a known archive shape.
+    /// The parser did not recognise a known repository shape.
     Unrecognized,
     /// The parser matched a Pool URL but the filename failed the
     /// `.deb`/`.udeb`/`.ddeb` extension check or the strict flat-pool
@@ -511,7 +511,7 @@ pub(crate) enum PassthroughReason {
     /// [`ClassifyError::PackagesOutsideArchitecture`]).
     PackagesOutsideArchitecture,
     /// Every field is valid, but the cache name they join into is longer
-    /// than [`MAX_DEBNAME_LEN`], so the cache file could not be created.
+    /// than [`MAX_CACHE_NAME_LEN`], so the cache file could not be created.
     NameTooLong,
 }
 
@@ -538,7 +538,7 @@ impl PassthroughReason {
 pub(crate) enum DispatchOutcome {
     /// Route through the cache pipeline.
     Cache(ConnectionDetails),
-    Reject(RejectReason),
+    Reject(RequestRejection),
     /// Forward to upstream uncached.
     Passthrough(PassthroughRequest),
 }
@@ -638,7 +638,7 @@ fn decide_request(
             "Rejecting diff request {uri_path} for client {client} with 410, as `reject_pdiff_requests` is set (further rejections counted in PDIFF_REJECTED)"
         );
         metrics::PDIFF_REJECTED.increment();
-        return DispatchOutcome::Reject(RejectReason::DiffRequest);
+        return DispatchOutcome::Reject(RequestRejection::DiffRequest);
     }
 
     // Resolve the alias exactly once, for both verdicts: the `Mirror` every
@@ -672,12 +672,12 @@ fn decide_request(
                         "Rejecting unsafe cache path {uri_path} for client {client} with 400"
                     );
                     metrics::UNSAFE_PATH_REJECTED.increment();
-                    return DispatchOutcome::Reject(RejectReason::UnsafePath);
+                    return DispatchOutcome::Reject(RequestRejection::UnsafePath);
                 }
 
                 if class.origin_too_long {
                     warn_once_or_info!(
-                        "Not recording an origin for {uri_path} on host `{requested_host}` from client {client}: its `Packages.xz` cache name would exceed {MAX_DEBNAME_LEN} bytes, so cleanup could not fetch that index and it protects none of its packages"
+                        "Not recording an origin for {uri_path} on host `{requested_host}` from client {client}: its `Packages.xz` cache name would exceed {MAX_CACHE_NAME_LEN} bytes, so cleanup could not fetch that index and it protects none of its packages"
                     );
                 }
 
@@ -692,8 +692,8 @@ fn decide_request(
                     match reason {
                         StorageError::NameTooLong => {
                             warn_once_or_info!(
-                                "Uncacheable path {uri_path} from client {client} (its {}-byte cache name exceeds {MAX_DEBNAME_LEN} bytes); forwarding it upstream uncached",
-                                class.debname.len()
+                                "Uncacheable path {uri_path} from client {client} (its {}-byte cache name exceeds {MAX_CACHE_NAME_LEN} bytes); forwarding it upstream uncached",
+                                class.cache_name.len()
                             );
                             PassthroughReason::NameTooLong
                         }
@@ -727,7 +727,7 @@ fn decide_request(
                         mirror,
                         upstream_host,
                         remapped_from,
-                        debname: class.debname,
+                        cache_name: class.cache_name,
                         resource_kind: class.resource_kind,
                         origin_fields: class.origin_fields.map(Box::new),
                     });
@@ -739,7 +739,7 @@ fn decide_request(
                     raw.escape_debug(),
                     ErrorReport(&source)
                 );
-                return DispatchOutcome::Reject(RejectReason::BadEncoding);
+                return DispatchOutcome::Reject(RequestRejection::BadEncoding);
             }
             Err(ClassifyError::InvalidValue { kind, decoded }) => {
                 warn_once_or_info!(
@@ -751,7 +751,7 @@ fn decide_request(
                 // a decoded field is refused here, before the whole-path
                 // `is_unsafe_cache_path` check could see it.
                 metrics::UNSAFE_PATH_REJECTED.increment();
-                return DispatchOutcome::Reject(RejectReason::InvalidValue);
+                return DispatchOutcome::Reject(RequestRejection::InvalidValue);
             }
             Err(ClassifyError::EncodedSeparator { kind, raw }) => {
                 warn_once_or_info!(
@@ -759,7 +759,7 @@ fn decide_request(
                     raw.escape_debug()
                 );
                 metrics::UNSAFE_PATH_REJECTED.increment();
-                return DispatchOutcome::Reject(RejectReason::InvalidValue);
+                return DispatchOutcome::Reject(RequestRejection::InvalidValue);
             }
             Err(ClassifyError::JoinedFieldUnderscore { kind, decoded }) => {
                 warn_once_or_info!(
@@ -792,7 +792,7 @@ fn decide_request(
             passthrough_reason.label()
         );
         metrics::UNSAFE_PATH_REJECTED.increment();
-        return DispatchOutcome::Reject(RejectReason::UnsafePath);
+        return DispatchOutcome::Reject(RequestRejection::UnsafePath);
     }
 
     DispatchOutcome::Passthrough(PassthroughRequest {
@@ -934,7 +934,7 @@ mod tests {
         for m in ["HEAD", "POST", "PUT", "DELETE", "OPTIONS", "TRACE", "PATCH"] {
             assert_eq!(
                 preflight_method(m, &local_client(), &OPEN_ACLS),
-                Err(RejectReason::UnsupportedMethod),
+                Err(RequestRejection::UnsupportedMethod),
                 "{m}"
             );
         }
@@ -942,7 +942,7 @@ mod tests {
         for m in ["get", "PROPFIND", "BREW"] {
             assert_eq!(
                 preflight_method(m, &local_client(), &OPEN_ACLS),
-                Err(RejectReason::UnknownMethod),
+                Err(RequestRejection::UnknownMethod),
                 "{m}"
             );
         }
@@ -952,7 +952,7 @@ mod tests {
     fn preflight_method_rejects_connect_from_unlisted_client() {
         assert_eq!(
             preflight_method("CONNECT", &local_client(), &OTHER_HOST_ACLS),
-            Err(RejectReason::UnauthorizedClient)
+            Err(RequestRejection::UnauthorizedClient)
         );
     }
 
@@ -963,7 +963,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             preflight_target(&uri, || LOCALHOST, &local_client(), &OPEN_ACLS).unwrap_err(),
-            RejectReason::UnsupportedScheme
+            RequestRejection::UnsupportedScheme
         );
     }
 
@@ -985,7 +985,7 @@ mod tests {
         let uri: Uri = "/".parse().unwrap();
         assert_eq!(
             preflight_target(&uri, || LOCALHOST, &local_client(), &OTHER_HOST_ACLS).unwrap_err(),
-            RejectReason::UnauthorizedWebif
+            RequestRejection::UnauthorizedWebif
         );
         // The proxy-client ACL is not consulted for the web interface once a
         // dedicated webif list is given.
@@ -1011,7 +1011,7 @@ mod tests {
                 &OPEN_ACLS
             )
             .unwrap_err(),
-            RejectReason::MisdirectedWebif
+            RequestRejection::MisdirectedWebif
         );
         // HTTP/1.0 can pass the header gate without a Host field.
         assert!(matches!(
@@ -1036,7 +1036,7 @@ mod tests {
                 &OTHER_HOST_ACLS
             )
             .unwrap_err(),
-            RejectReason::UnauthorizedWebif
+            RequestRejection::UnauthorizedWebif
         );
         // The proxy path does not look at `Host` at all.
         let uri: Uri = "http://deb.example.com/debian/dists/sid/Release"
@@ -1070,7 +1070,7 @@ mod tests {
     #[test]
     fn preflight_target_absolute_form_yields_host_and_port() {
         fn expect_proxy<'a>(
-            target: &Result<RequestTarget<'a>, RejectReason>,
+            target: &Result<RequestTarget<'a>, RequestRejection>,
         ) -> (&'a str, Option<NonZero<u16>>) {
             let Ok(RequestTarget::Proxy { host, port, .. }) = target else {
                 unreachable!("expected Proxy target, got {target:?}");
@@ -1132,7 +1132,7 @@ mod tests {
         ));
         assert_eq!(
             preflight_target(&uri, || None, &client, &OTHER_HOST_ACLS).unwrap_err(),
-            RejectReason::UnauthorizedClient
+            RequestRejection::UnauthorizedClient
         );
     }
 
@@ -1144,7 +1144,7 @@ mod tests {
                 .expect("authority syntax");
             assert_eq!(
                 preflight_target(&uri, || None, &local_client(), &OTHER_HOST_ACLS).unwrap_err(),
-                RejectReason::UnauthorizedClient,
+                RequestRejection::UnauthorizedClient,
                 "{uri}"
             );
         }
@@ -1164,7 +1164,7 @@ mod tests {
             let uri: Uri = target.parse().unwrap();
             assert_eq!(
                 preflight_target(&uri, || LOCALHOST, &local_client(), &OPEN_ACLS).unwrap_err(),
-                RejectReason::InvalidTarget,
+                RequestRejection::InvalidTarget,
                 "{target}"
             );
         }
@@ -1185,7 +1185,7 @@ mod tests {
                     .expect("authority syntax");
                 assert_eq!(
                     preflight_target(&uri, || None, &local_client(), &OPEN_ACLS).unwrap_err(),
-                    RejectReason::InvalidPort,
+                    RequestRejection::InvalidPort,
                     "{uri}"
                 );
             }
@@ -1195,55 +1195,55 @@ mod tests {
     #[test]
     fn preflight_reject_reasons_map_to_fixed_responses() {
         assert_eq!(
-            RejectReason::UnsupportedMethod.response_parts(),
+            RequestRejection::UnsupportedMethod.response_parts(),
             (StatusCode::METHOD_NOT_ALLOWED, "Method not supported")
         );
         assert_eq!(
-            RejectReason::UnknownMethod.response_parts(),
+            RequestRejection::UnknownMethod.response_parts(),
             (StatusCode::NOT_IMPLEMENTED, "Method not implemented")
         );
         assert_eq!(
-            RejectReason::UnauthorizedClient.response_parts(),
+            RequestRejection::UnauthorizedClient.response_parts(),
             (StatusCode::FORBIDDEN, "Unauthorized client")
         );
         assert_eq!(
-            RejectReason::UnauthorizedWebif.response_parts(),
+            RequestRejection::UnauthorizedWebif.response_parts(),
             (StatusCode::FORBIDDEN, "Unauthorized client")
         );
         assert_eq!(
-            RejectReason::UnsupportedScheme.response_parts(),
+            RequestRejection::UnsupportedScheme.response_parts(),
             (StatusCode::BAD_REQUEST, "Unsupported URI scheme")
         );
         assert_eq!(
-            RejectReason::MisdirectedWebif.response_parts(),
+            RequestRejection::MisdirectedWebif.response_parts(),
             (StatusCode::MISDIRECTED_REQUEST, "Misdirected request")
         );
         assert_eq!(
-            RejectReason::InvalidPort.response_parts(),
+            RequestRejection::InvalidPort.response_parts(),
             (StatusCode::BAD_REQUEST, "Invalid port")
         );
         assert_eq!(
-            RejectReason::InvalidTarget.response_parts(),
+            RequestRejection::InvalidTarget.response_parts(),
             (StatusCode::BAD_REQUEST, "Invalid request target")
         );
         assert_eq!(
-            RejectReason::BadEncoding.response_parts(),
+            RequestRejection::BadEncoding.response_parts(),
             (StatusCode::BAD_REQUEST, "Unsupported URL encoding")
         );
         assert_eq!(
-            RejectReason::InvalidValue.response_parts(),
+            RequestRejection::InvalidValue.response_parts(),
             (StatusCode::BAD_REQUEST, "Unsupported request")
         );
         assert_eq!(
-            RejectReason::UnsafePath.response_parts(),
+            RequestRejection::UnsafePath.response_parts(),
             (StatusCode::BAD_REQUEST, "Unsupported request")
         );
         assert_eq!(
-            RejectReason::DiffRequest.response_parts(),
+            RequestRejection::DiffRequest.response_parts(),
             (StatusCode::GONE, "Diff requests are not supported")
         );
         assert_eq!(
-            RejectReason::LoopDetected.response_parts(),
+            RequestRejection::LoopDetected.response_parts(),
             (StatusCode::LOOP_DETECTED, "Proxy loop detected")
         );
     }
@@ -1287,7 +1287,7 @@ mod tests {
         let decision = decide_default("/debian/pool/main/f/firefox/firefox_1.0_amd64.deb");
         let conn_details = expect_cache(decision);
         assert_eq!(conn_details.layout(), CacheLayout::StructuredPool);
-        assert_eq!(conn_details.debname, "firefox_1.0_amd64.deb");
+        assert_eq!(conn_details.cache_name, "firefox_1.0_amd64.deb");
         assert!(conn_details.origin_fields.is_none());
     }
 
@@ -1430,7 +1430,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq)]
     enum Verdict {
         Cache,
-        Reject(RejectReason),
+        Reject(RequestRejection),
         Passthrough(PassthroughReason),
     }
 
@@ -1445,14 +1445,14 @@ mod tests {
     #[test]
     fn routing_verdicts() {
         use PassthroughReason as P;
-        use RejectReason as R;
+        use RequestRejection as R;
         use Verdict::{Cache, Passthrough, Reject};
 
         let pool_at = |len: usize| {
             let stem = "f".repeat(len - "_1_all.deb".len());
             format!("/debian/pool/main/f/foo/{stem}_1_all.deb")
         };
-        let (at_limit, too_long) = (pool_at(MAX_DEBNAME_LEN), pool_at(MAX_DEBNAME_LEN + 1));
+        let (at_limit, too_long) = (pool_at(MAX_CACHE_NAME_LEN), pool_at(MAX_CACHE_NAME_LEN + 1));
         let (name_max, too_long_query) = (pool_at(255), format!("{too_long}?x=1"));
         // Each field within its own cap, the joined name far past NAME_MAX.
         let joined = format!(
@@ -1584,7 +1584,7 @@ mod tests {
             );
             assert_eq!(
                 verdict(&decision),
-                Verdict::Reject(RejectReason::DiffRequest),
+                Verdict::Reject(RequestRejection::DiffRequest),
                 "{path}"
             );
         }
@@ -1623,7 +1623,7 @@ mod tests {
             let unsafe_before = metrics::UNSAFE_PATH_REJECTED.get();
             assert_eq!(
                 verdict(&decide_default(path)),
-                Verdict::Reject(RejectReason::InvalidValue),
+                Verdict::Reject(RequestRejection::InvalidValue),
                 "{path}"
             );
             assert_eq!(

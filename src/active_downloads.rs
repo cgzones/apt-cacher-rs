@@ -1,6 +1,6 @@
 //! Coordinated state for in-flight downloads.
 //!
-//! [`ActiveDownloads`] answers "is a download for this (mirror, debname)
+//! [`ActiveDownloads`] answers "is a download for this (mirror, cache name)
 //! currently in flight?" for every backend, and enforces
 //! `max_upstream_downloads`: a new origination at the cap returns
 //! `AtCapacity` from [`ActiveDownloads::register`] (joiners are exempt:
@@ -30,7 +30,7 @@ use crate::humanfmt::HumanFmt;
 use crate::mem_usage::{ARC_HEADER, Footprint};
 use crate::relay_limiter;
 use crate::transfer_error::{DeliveryFailure, DownloadFailure, InternalError};
-use crate::upstream_head::{ContentLength, RejectReason};
+use crate::upstream_head::{ContentLength, ResponseRejection};
 use crate::{cache_paths::CachePath, global_config, metrics, verify_throttle, warn_once_or_info};
 
 /// Why an originator ended its registry entry without downloading anything:
@@ -42,7 +42,7 @@ pub(crate) enum Declined {
     /// The upstream answer, with this status, is relayed, not cached.
     Relay(StatusCode),
     /// The download planner refused the upstream response.
-    Rejected(RejectReason),
+    Rejected(ResponseRejection),
     /// The upstream answer was to be relayed, but `max_passthrough_relays`
     /// relays were already active.
     RelayRefused,
@@ -122,7 +122,7 @@ pub(crate) enum AbortReason {
     /// discarded the download (checksum mismatch, verify I/O or rename
     /// failure). Readers holding an open handle drain it like `Verifying`
     /// (apt verifies the bytes itself), while anyone still looking for the
-    /// file fails: the temp file may already be unlinked.
+    /// file fails: the download file may already be unlinked.
     /// `checksum_mismatch` marks the verdict that armed the verify throttle,
     /// so a joiner reading this status answers with the throttle's 503.
     Discarded {
@@ -134,7 +134,7 @@ pub(crate) enum AbortReason {
 /// `meta` that describes them: a joiner takes both from one status value and
 /// never resolves `path`, which is kept for log lines. A path is no
 /// identity: the partial's is reused by the next download of the resource,
-/// and the destination's file can be evicted or replaced.
+/// and the destination's file can be swept or replaced.
 #[derive(Clone, Debug)]
 pub(crate) enum ActiveDownloadStatus {
     Init(tokio::sync::watch::Receiver<()>),
@@ -498,7 +498,7 @@ pub(crate) async fn await_serveable(
                 if init_waited {
                     error!(
                         "Download state still Init after waiting for download of {} from mirror {}{}; returning 500",
-                        conn_details.debname,
+                        conn_details.cache_name,
                         conn_details.mirror,
                         conn_details.alias_suffix()
                     );
@@ -549,7 +549,7 @@ pub(crate) async fn await_serveable(
                             // the pre-upstream gate would have let it.
                             debug!(
                                 "Download of {} from mirror {}{} was declined ({why}); the exempt joining client {} fetches it itself",
-                                conn_details.debname,
+                                conn_details.cache_name,
                                 conn_details.mirror,
                                 conn_details.alias_suffix(),
                                 conn_details.client,
@@ -571,7 +571,7 @@ pub(crate) async fn await_serveable(
                 match &failure {
                     JoinFailure::Aborted(cause) => info!(
                         "Download of {} from mirror {}{} was aborted; returning {} to joining client {}:  {}",
-                        conn_details.debname,
+                        conn_details.cache_name,
                         conn_details.mirror,
                         conn_details.alias_suffix(),
                         status.as_u16(),
@@ -580,7 +580,7 @@ pub(crate) async fn await_serveable(
                     ),
                     JoinFailure::Declined(why) => debug!(
                         "Download of {} from mirror {}{} was declined ({why}); returning {} to joining client {}",
-                        conn_details.debname,
+                        conn_details.cache_name,
                         conn_details.mirror,
                         conn_details.alias_suffix(),
                         status.as_u16(),
@@ -607,7 +607,7 @@ fn discarded_join(checksum_mismatch: bool, conn_details: &ConnectionDetails) -> 
     let failure = JoinFailure::Discarded;
     info!(
         "Download of {} from mirror {}{} was discarded after completion; returning {} to joining client {}",
-        conn_details.debname,
+        conn_details.cache_name,
         conn_details.mirror,
         conn_details.alias_suffix(),
         failure.response_parts().0.as_u16(),
@@ -756,7 +756,7 @@ pub(crate) fn at_capacity_refusal(
 ) -> (StatusCode, &'static str) {
     warn_once_or_info!(
         "Max upstream downloads ({max}) exceeded for {} from client {}; returning 503",
-        conn_details.debname,
+        conn_details.cache_name,
         conn_details.client
     );
     (
@@ -818,7 +818,7 @@ impl ActiveDownloads {
                 ARC_HEADER
                     + size_of::<CacheEntryKey>()
                     + key.mirror.heap_bytes()
-                    + key.debname.capacity()
+                    + key.cache_name.capacity()
             })
             .sum();
         let statuses = inner.entries.len() * (ARC_HEADER + size_of::<StatusCell>());
@@ -996,7 +996,7 @@ mod tests {
         let file = SharedCacheFile::open_beside(&writer, &path).unwrap();
         let inode = writer.metadata().unwrap().ino();
         // The next download of the resource creates its partial at the same
-        // path; a finished file can be evicted before a joiner arrives.
+        // path; a finished file can be swept before a joiner arrives.
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"the next download, still growing").unwrap();
 
@@ -1018,7 +1018,7 @@ mod tests {
             },
             ActiveDownloadStatus::Finished {
                 file: Arc::clone(&file),
-                path: dir.path().join("evicted.deb").into(),
+                path: dir.path().join("swept.deb").into(),
                 meta: Arc::clone(&meta),
             },
         ];

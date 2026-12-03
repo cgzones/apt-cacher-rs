@@ -5,8 +5,8 @@
 //! flight) and after every cleanup cycle.  The partial downloads in `tmp/`
 //! are tallied like cached files: `cache_quota` counts the kept partials a
 //! failed download leaves behind, which cleanup reaps only once they age
-//! out. The cache root's `.apt-cacher-rs.tmp/` (volatile scratch files,
-//! purged at startup) is not counted.
+//! out. The cache directory's `.apt-cacher-rs.tmp/` (volatile scratch files,
+//! cleared at startup) is not counted.
 //!
 //! The scan only counts.  Anything the layout does not allow is reported
 //! and left on disk.
@@ -115,7 +115,7 @@ struct HostBucket<'a> {
     mirrors: Vec<(&'a MirrorEntry, &'a [String])>,
 }
 
-static CACHE_ROOT_WALK: WalkContext = WalkContext {
+static CACHE_DIR_WALK: WalkContext = WalkContext {
     what: "the cache directory",
     dir_failure: DirFailure::Abort("abandoning the cache scan"),
     entry_failure: "excluding it from the cache size",
@@ -181,9 +181,8 @@ async fn scan_cache_for_mirrors(
     startup_config: Option<&Config>,
 ) -> Result<ScanTotals, CacheScanError> {
     let paths = CachePaths::new(cache_dir);
-    let cache_path = paths.root();
 
-    trace!("Scanning directory {}...", cache_path.log_path());
+    trace!("Scanning directory {}...", cache_dir.log_path());
 
     // Keyed by the alias-resolved host directory name.
     let nested = nested_paths_per_row(mirrors);
@@ -203,13 +202,13 @@ async fn scan_cache_for_mirrors(
 
     let mut totals = ScanTotals::default();
 
-    let mut walker = Walker::new(cache_path, &CACHE_ROOT_WALK, OnMissing::Fail, ());
+    let mut walker = Walker::new(cache_dir, &CACHE_DIR_WALK, OnMissing::Fail, ());
     while let Some(entry) = walker.next().await {
         match entry.kind() {
             EntryKind::NonRegular => continue,
             EntryKind::File => {
                 // The healthcheck probe is created and unlinked at the
-                // cache root (a scan racing that window must not flag it),
+                // cache directory (a scan racing that window must not flag it),
                 // and the instance lock file lives there for the whole
                 // process lifetime.
                 if entry.name() == healthcheck::PROBE_FILENAME
@@ -255,7 +254,7 @@ async fn scan_cache_for_mirrors(
         let mut host_totals = ScanTotals::default();
         for &(mirror, nested) in &bucket.mirrors {
             let mirror_dir = paths.mirror_dir(mirror.site());
-            host_totals += scan_mirror_dir(cache_path, &mirror_dir, mirror, nested).await;
+            host_totals += scan_mirror_dir(cache_dir, &mirror_dir, mirror, nested).await;
         }
 
         // The host-level `flat/` subtree is a sibling of mirror dirs: scanned
@@ -264,7 +263,7 @@ async fn scan_cache_for_mirrors(
         // non-directory).
         let flat_path = paths.flat_root(bucket.host, bucket.port);
         let (_outcome, flat_totals) =
-            scan_tree(cache_path, &flat_path, &FLAT_WALK, Level::Flat, "", &[]).await;
+            scan_tree(cache_dir, &flat_path, &FLAT_WALK, Level::Flat, "", &[]).await;
         host_totals += flat_totals;
         if let Some(config) = startup_config
             && host_totals.package_bytes > 0
@@ -294,7 +293,7 @@ async fn scan_cache_for_mirrors(
 /// on this host, which the walk treats as foreign territory.
 #[must_use]
 async fn scan_mirror_dir(
-    cache_root: &Path,
+    cache_dir: &Path,
     mirror_path: &CachePath,
     mirror: &MirrorEntry,
     nested: &[String],
@@ -302,7 +301,7 @@ async fn scan_mirror_dir(
     trace!("Scanning mirror directory {mirror_path}...");
 
     let (outcome, totals) = scan_tree(
-        cache_root,
+        cache_dir,
         mirror_path,
         &MIRROR_WALK,
         Level::Mirror,
@@ -338,12 +337,12 @@ async fn scan_mirror_dir(
 /// Walk one tree tallying regular-file sizes.  `mirror_path` / `nested` only
 /// matter at [`Level::Mirror`].
 ///
-/// `root` is reached from `cache_root` through directories only: a mirror
+/// `root` is reached from `cache_dir` through directories only: a mirror
 /// directory replaced by a symlink is reported and counted as empty, so the
 /// quota never counts a tree twice, or one outside the cache.
 #[must_use]
 async fn scan_tree(
-    cache_root: &Path,
+    cache_dir: &Path,
     root: &Path,
     ctx: &'static WalkContext,
     root_level: Level,
@@ -351,7 +350,7 @@ async fn scan_tree(
     nested: &[String],
 ) -> (WalkOutcome, ScanTotals) {
     let mut totals = ScanTotals::default();
-    let mut walker = Walker::below(cache_root, root, ctx, root_level).stat_files();
+    let mut walker = Walker::below(cache_dir, root, ctx, root_level).stat_files();
 
     while let Some(mut entry) = walker.next().await {
         match entry.kind() {
@@ -421,12 +420,12 @@ fn classify_mirror_subdir(entry: &Entry<'_, Level>, mirror_path: &str, nested: &
     }
 }
 
-/// Scan the structured mirror `debian` below `cache_root`.
+/// Scan the structured mirror `debian` below `cache_dir`.
 #[cfg(test)]
-async fn scan_debian(cache_root: &Path, nested: &[String]) -> (WalkOutcome, ScanTotals) {
-    let mirror = cache_root.join("debian");
+async fn scan_debian(cache_dir: &Path, nested: &[String]) -> (WalkOutcome, ScanTotals) {
+    let mirror = cache_dir.join("debian");
     scan_tree(
-        cache_root,
+        cache_dir,
         &mirror,
         &MIRROR_WALK,
         Level::Mirror,

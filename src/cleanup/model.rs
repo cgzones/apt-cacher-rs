@@ -13,13 +13,13 @@ use crate::deb_mirror::MirrorKind;
 /// cached file from being wiped before its origin row is observed.
 pub(super) const UNREFERENCED_KEEP_SPAN: Duration = Duration::from_hours(3 * 24);
 
-/// Retention span for volatile index metadata (`Release`/`InRelease`/`Packages*`
+/// Retention span for volatile indexes (`Release`/`InRelease`/`Packages*`
 /// /...). These are refreshed while a distribution is in use (replaced on an
 /// upstream change, mtime-touched on an unchanged revalidation), so aging
 /// past this span marks the distribution as retired. While a retired dist's
 /// `Release` lingers, by-hash cleanup keeps every digest it lists pinned.
 /// Cached pdiff patches in `dists/` age out after [`PDIFF_KEEP_SPAN`] instead.
-const METADATA_KEEP_SPAN: Duration = Duration::from_hours(90 * 24);
+const INDEX_KEEP_SPAN: Duration = Duration::from_hours(90 * 24);
 
 /// Retention span for a cached pdiff patch in a structured `dists/`
 /// directory. A patch never changes under its name and is never
@@ -27,10 +27,10 @@ const METADATA_KEEP_SPAN: Duration = Duration::from_hours(90 * 24);
 /// names every run (~6 h) and deletes them after ~18 h, so two days keep
 /// every patch through its upstream lifetime with margin while bounding the
 /// disk the dead ones take. Carried as the structured `dists/`
-/// [`MetadataUnit`]'s `pdiff_span`; the flat unit carries none.
+/// [`IndexUnit`]'s `pdiff_span`; the flat unit carries none.
 const PDIFF_KEEP_SPAN: Duration = Duration::from_hours(2 * 24);
 
-/// Age threshold for a `.partial` scratch file.
+/// Age threshold for a `.partial` file.
 ///
 /// One day: a kept partial only pays off for a client retrying soon, while
 /// every failed download leaves one behind that an unreliable (or hostile)
@@ -43,18 +43,18 @@ const PARTIALS_KEEP_SPAN: Duration = Duration::from_hours(24);
 pub(super) enum CleanupUnit {
     Partials(PartialsUnit),
     Packages(PackageTree),
-    Metadata(MetadataUnit),
+    Index(IndexUnit),
     ByHash(ByHashUnit),
 }
 
 impl CleanupUnit {
     /// A structured row can also own flat files. Use the same keys as the
-    /// serve path for each tree. Scratch files have no metadata keys.
+    /// serve path for each tree. Partials have no metadata keys.
     pub(super) const fn mirror_kind(&self) -> Option<MirrorKind> {
         let layout = match self {
             Self::Partials(_) => return None,
             Self::Packages(tree) => tree.layout(),
-            Self::Metadata(unit) => unit.layout,
+            Self::Index(unit) => unit.layout,
             Self::ByHash(unit) => unit.layout,
         };
         Some(layout.mirror_kind())
@@ -96,7 +96,7 @@ pub(super) struct ByHashUnit {
 
 impl ByHashUnit {
     /// The layout whose entry directory holds the `Release` files that
-    /// reference this tree: the root of the same site's `Metadata` unit.
+    /// reference this tree: the root of the same site's `Index` unit.
     pub(super) fn release_layout(&self) -> CacheLayout {
         if self.layout.is_flat() {
             CacheLayout::Flat
@@ -108,7 +108,7 @@ impl ByHashUnit {
 
 /// A pure age sweep of `root`.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct MetadataUnit {
+pub(super) struct IndexUnit {
     pub layout: CacheLayout,
     pub root: CachePath,
     pub span: Duration,
@@ -118,26 +118,26 @@ pub(super) struct MetadataUnit {
     pub pdiff_span: Option<Duration>,
 }
 
-impl MetadataUnit {
+impl IndexUnit {
     pub(super) fn new(layout: CacheLayout, root: CachePath) -> Self {
         Self {
             layout,
             root,
-            span: METADATA_KEEP_SPAN,
+            span: INDEX_KEEP_SPAN,
             pdiff_span: (layout == CacheLayout::Dists).then_some(PDIFF_KEEP_SPAN),
         }
     }
 }
 
 /// A pure age reap of one `tmp/` directory. Carries no [`CacheLayout`]:
-/// `tmp/` scratch files never enter the metadata store.
+/// files in `tmp/` never enter the metadata store.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PartialsUnit {
     pub root: CachePath,
     pub span: Duration,
 }
 
-/// Run metadata before by-hash so a retired Release unpins its digests
+/// Run indexes before by-hash so a retired Release unpins its digests
 /// this cycle. Only structured rows have a structured pool and dists tree.
 /// Both kinds can have flat files and both scratch directories.
 ///
@@ -176,7 +176,7 @@ pub(super) fn classify_mirror(
 
     for layout in [CacheLayout::Dists, CacheLayout::Flat] {
         if structured || layout.is_flat() {
-            units.push(CleanupUnit::Metadata(MetadataUnit::new(
+            units.push(CleanupUnit::Index(IndexUnit::new(
                 layout,
                 paths.entry_dir(layout, site),
             )));
@@ -228,16 +228,12 @@ mod tests {
             let CleanupUnit::ByHash(by_hash) = unit else {
                 continue;
             };
-            let has_metadata = units.iter().any(|entry| {
-                matches!(entry, CleanupUnit::Metadata(metadata)
-                    if metadata.layout == by_hash.release_layout()
-                        && metadata.root.join("by-hash") == by_hash.root)
+            let has_index = units.iter().any(|entry| {
+                matches!(entry, CleanupUnit::Index(index)
+                    if index.layout == by_hash.release_layout()
+                        && index.root.join("by-hash") == by_hash.root)
             });
-            assert!(
-                has_metadata,
-                "missing Release directory for {}",
-                by_hash.root
-            );
+            assert!(has_index, "missing Release directory for {}", by_hash.root);
         }
 
         let (structured, flat) = (Some(MirrorKind::Structured), Some(MirrorKind::Flat));
@@ -274,16 +270,16 @@ mod tests {
                         boundaries: vec!["debian/security".to_owned()],
                     },
                 }),
-                CleanupUnit::Metadata(MetadataUnit {
+                CleanupUnit::Index(IndexUnit {
                     layout: CacheLayout::Dists,
                     root: CachePath::from("/cache/deb.debian.org/debian/dists"),
-                    span: METADATA_KEEP_SPAN,
+                    span: INDEX_KEEP_SPAN,
                     pdiff_span: Some(Duration::from_hours(48)),
                 }),
-                CleanupUnit::Metadata(MetadataUnit {
+                CleanupUnit::Index(IndexUnit {
                     layout: CacheLayout::Flat,
                     root: CachePath::from("/cache/deb.debian.org/flat/debian"),
-                    span: METADATA_KEEP_SPAN,
+                    span: INDEX_KEEP_SPAN,
                     pdiff_span: None,
                 }),
                 CleanupUnit::ByHash(ByHashUnit {

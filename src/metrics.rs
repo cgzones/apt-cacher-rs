@@ -299,7 +299,7 @@ pub(crate) static CLIENT_STATUS_416: Counter = Counter::new();
 /// cancellation) -- the local side broke -- or a relayed upstream 500.
 pub(crate) static CLIENT_STATUS_500: Signal = Signal::new();
 /// `502`: an upstream fetch failed or its answer was refused
-/// (`"Upstream Error"`, `RejectReason`), or a relayed upstream 502.
+/// (`"Upstream Error"`, `ResponseRejection`), or a relayed upstream 502.
 pub(crate) static CLIENT_STATUS_502: Signal = Signal::new();
 /// `503`: a deliberate refusal (disk quota or `min_disk_free`, the
 /// download/relay caps, the verify throttle), or a relayed upstream 503.
@@ -633,7 +633,7 @@ pub(crate) static CACHE_MISSES: Counter = Counter::new();
 /// cache.
 pub(crate) static PACKAGE_HITS: Counter = Counter::new();
 /// Part of `CACHE_MISSES`: a `.deb` fetched upstream or joined in flight.
-/// Clients naming one archive under different mirror names miss each
+/// Clients naming one repository under different host names miss each
 /// other's copies; `aliases` maps them onto one.
 pub(crate) static PACKAGE_MISSES: Counter = Counter::new();
 /// Part of `CACHE_HITS`: a content-addressed by-hash index served from the
@@ -720,15 +720,15 @@ pub(crate) static CACHE_IO_FAILURE: Signal = Signal::new();
 pub(crate) static CACHE_NON_REGULAR: Signal = Signal::new();
 
 /// Directories where the cache layout does not allow one (an unknown host
-/// dir at the cache root, a non-layout dir in a mirror dir, anything in a
+/// dir in the cache directory, a non-layout dir in a mirror dir, anything in a
 /// pool / by-hash leaf), counted on every walk that sees them. Left in place
 /// with a warning, as it usually is an operator artefact (a `mv` into the
 /// cache tree); only `tmp/` removes stray directories, once aged.
 pub(crate) static CACHE_DIRECTORY_UNEXPECTED: Signal = Signal::new();
 
-/// Regular files where the cache layout does not allow one: at the cache
-/// root, a non-deb file directly in a mirror dir, or a non-UTF-8-named file
-/// cleanup can never match against an index. Left in place with a warning,
+/// Regular files where the cache layout does not allow one: directly in
+/// the cache directory, a non-deb file directly in a mirror dir, or a
+/// non-UTF-8-named file cleanup can never match against an index. Left in place with a warning,
 /// like a stray directory.
 pub(crate) static CACHE_UNEXPECTED_REGULAR: Signal = Signal::new();
 
@@ -1001,14 +1001,14 @@ pub(crate) static DB_MIRROR_LAST_SEEN_FLUSHED: Accumulator = Accumulator::new();
 /// rows (`DatabaseCommand::DeleteMirrors`), which evicts their entries.
 pub(crate) static DB_MIRROR_CACHE_ENTRIES: StateU64 = StateU64::new();
 
-/// Total cache files evicted across all cleanup runs.
-pub(crate) static CLEANUP_EVICTIONS: Accumulator = Accumulator::new();
+/// Total cache files swept across all cleanup runs.
+pub(crate) static CLEANUP_SWEPT: Accumulator = Accumulator::new();
 /// Total bytes reclaimed across all cleanup runs, each file counted as its
 /// `cache_quota::accounted_size`.
 pub(crate) static CLEANUP_BYTES_RECLAIMED: Accumulator = Accumulator::new();
-/// By-hash files evicted because their digest was absent from the mirror's
+/// By-hash files swept because their digest was absent from the mirror's
 /// current `Release`/`InRelease` set (reference-based reclaim). A subset of
-/// `CLEANUP_EVICTIONS`; the remainder of by-hash evictions are aged out by the
+/// `CLEANUP_SWEPT`; the remaining swept by-hash files are aged out by the
 /// `byhash_retention_days` backstop: no current Release could be read, the
 /// Release set does not cover the file's hash algorithm, or its name is not
 /// one cleanup can classify.

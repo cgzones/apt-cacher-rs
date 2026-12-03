@@ -785,11 +785,11 @@ fn packages_200_registers_origin() {
 /// volatile index fetched alongside it must reach neither.
 /// Regression (the `Acquire-By-Hash` origin gap): a mirror advertising
 /// `Acquire-By-Hash: yes` -- deb.debian.invalid and every mirror of it -- fetches
-/// its indices only as `.../binary-<arch>/by-hash/SHA256/<hex>` and never
+/// its indexes only as `.../binary-<arch>/by-hash/SHA256/<hex>` and never
 /// sends a literal `Packages*` URL.  While that shape carried no origin, such
 /// a mirror could neither mint nor refresh an `origins` row: the dashboard's
 /// Origins table froze at whatever the last non-by-hash request had left, and
-/// cleanup -- which reconciles cached debs against the indices of *active*
+/// cleanup -- which reconciles cached debs against the indexes of *active*
 /// origins -- aged its whole reference set out.
 #[test]
 fn dashboard_origins_lists_a_byhash_index_fetch() {
@@ -1240,7 +1240,7 @@ fn mirrors_table_counts_each_mirror_s_own_files() {
     for mirror in ["apt", "debian", "debian/security"] {
         let mirror = upstream.cache_rel(mirror);
         let cells = mirror_row_cells(&page, &mirror).expect("the mirror has a row");
-        // Disk Space, Avg / Max Size, Debs / Metadata.
+        // Disk Space, Avg / Max Size, Debs / Other files.
         assert_eq!(cells[9], "1 / 0", "{mirror}: {cells:?}");
     }
 }
@@ -1281,7 +1281,7 @@ fn mirror_latency_and_throughput_come_from_answered_fetches() {
     let perf_cells = |server: &TestServer| -> (String, String) {
         let page = dashboard(server);
         let cells = mirror_row_cells(&page, &mirror).expect("the mirror has a row");
-        // Followed by the Newest Index column.
+        // Followed by the Newest Release column.
         let [.., ttfb, throughput, _index] = cells.as_slice() else {
             panic!("too few cells: {cells:?}");
         };

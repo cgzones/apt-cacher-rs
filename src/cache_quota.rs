@@ -112,7 +112,7 @@ fn accounted_nonzero(len: NonZero<u64>) -> NonZero<u64> {
 #[derive(Debug)]
 pub(crate) struct ReservedPartial {
     /// The download's claim on the partial's path (`partial_claim`), shared
-    /// with its `TempPath` guard: held until the reservation has measured
+    /// with its `DownloadPath` guard: held until the reservation has measured
     /// what the partial keeps, so cleanup cannot reap it in between.
     claim: PartialClaim,
     /// What the partial was accounted as when the download took it over (see
@@ -600,13 +600,13 @@ impl CacheQuota {
         content_length: ContentLength,
         prev_file_size: u64,
         partial: Option<ReservedPartial>,
-        debname: &str,
+        cache_name: &str,
     ) -> Result<QuotaReservation, QuotaExceeded> {
         if client.is_cleanup_synthetic() {
-            Ok(self.acquire_for_cleanup(content_length, prev_file_size, partial, debname))
+            Ok(self.acquire_for_cleanup(content_length, prev_file_size, partial, cache_name))
         } else {
             self.refresh_disk_headroom().await;
-            self.try_acquire(content_length, prev_file_size, partial, debname)
+            self.try_acquire(content_length, prev_file_size, partial, cache_name)
         }
     }
 
@@ -632,7 +632,7 @@ impl CacheQuota {
         content_length: ContentLength,
         prev_file_size: u64,
         partial: Option<ReservedPartial>,
-        debname: &str,
+        cache_name: &str,
     ) -> Result<QuotaReservation, QuotaExceeded> {
         let reserved = accounted_nonzero(content_length.upper());
         let prev_file_size = accounted_size(prev_file_size);
@@ -646,7 +646,7 @@ impl CacheQuota {
             // miss until cleanup runs, so only the first is a warning.
             info_or_warn!(
                 !first_fire(&DISK_QUOTA_WARNING),
-                "Disk quota reached while reserving space for {debname} (cache size {}, reserving {}, quota {}); rejecting the download with 503",
+                "Disk quota reached while reserving space for {cache_name} (cache size {}, reserving {}, quota {}); rejecting the download with 503",
                 HumanFmt::Size(curr),
                 HumanFmt::Size(reserved.get()),
                 HumanFmt::Size(quota),
@@ -659,7 +659,7 @@ impl CacheQuota {
             drop(mg);
             info_or_warn!(
                 !first_fire(&LOW_DISK_SPACE_WARNING),
-                "Low disk space while reserving space for {debname} ({} free on the cache filesystem, needing {}, min_disk_free {}); rejecting the download with 503",
+                "Low disk space while reserving space for {cache_name} ({} free on the cache filesystem, needing {}, min_disk_free {}); rejecting the download with 503",
                 HumanFmt::Size(free),
                 HumanFmt::Size(share.disk),
                 HumanFmt::Size(min_free),
@@ -668,7 +668,7 @@ impl CacheQuota {
             return Err(QuotaExceeded);
         }
 
-        Ok(self.reserve_locked(mg, share, prev_file_size, partial, debname))
+        Ok(self.reserve_locked(mg, share, prev_file_size, partial, cache_name))
     }
 
     /// Reserve space for one of cleanup's own index fetches without
@@ -677,7 +677,7 @@ impl CacheQuota {
     /// Cleanup can only free space after reconciling against the current
     /// `Release`/`Packages` indexes, and it fetches them through the regular
     /// cache path. At quota, a grown index would be rejected, the mirror
-    /// would bail conservatively, and nothing would ever be evicted -- the
+    /// would bail conservatively, and nothing would ever be swept -- the
     /// cache would stay full forever. Indexes are bounded by
     /// `max_object_size`, so the overshoot is small and the cleanup that
     /// caused it sweeps it back below the limit. Serving a stale cached index
@@ -688,7 +688,7 @@ impl CacheQuota {
         content_length: ContentLength,
         prev_file_size: u64,
         partial: Option<ReservedPartial>,
-        debname: &str,
+        cache_name: &str,
     ) -> QuotaReservation {
         let reserved = accounted_nonzero(content_length.upper());
         let prev_file_size = accounted_size(prev_file_size);
@@ -696,7 +696,7 @@ impl CacheQuota {
         let mg = self.inner.accounting.lock();
         if let Some(quota) = self.quota_exceeded_by(&mg, share) {
             info!(
-                "Disk quota reached while reserving space for cleanup index fetch {debname} (cache size {}, reserving {}, quota {}); admitting it over quota so cleanup can reconcile and free space",
+                "Disk quota reached while reserving space for cleanup index fetch {cache_name} (cache size {}, reserving {}, quota {}); admitting it over quota so cleanup can reconcile and free space",
                 HumanFmt::Size(mg.size),
                 HumanFmt::Size(reserved.get()),
                 HumanFmt::Size(quota),
@@ -704,13 +704,13 @@ impl CacheQuota {
         }
         if let Some((free, min_free)) = self.headroom_short_for(&mg, share) {
             info!(
-                "Low disk space while reserving space for cleanup index fetch {debname} ({} free on the cache filesystem, needing {}, min_disk_free {}); admitting it so cleanup can reconcile and free space",
+                "Low disk space while reserving space for cleanup index fetch {cache_name} ({} free on the cache filesystem, needing {}, min_disk_free {}); admitting it so cleanup can reconcile and free space",
                 HumanFmt::Size(free),
                 HumanFmt::Size(share.disk),
                 HumanFmt::Size(min_free),
             );
         }
-        self.reserve_locked(mg, share, prev_file_size, partial, debname)
+        self.reserve_locked(mg, share, prev_file_size, partial, cache_name)
     }
 
     /// The `disk_quota` admitting `share` would exceed, if any.
@@ -735,10 +735,10 @@ impl CacheQuota {
         share: InflightShare,
         prev_file_size: u64,
         partial: Option<ReservedPartial>,
-        debname: &str,
+        cache_name: &str,
     ) -> QuotaReservation {
         trace!(
-            "Adjusting cache size for file {debname} to be downloaded by {} minus previous file size {prev_file_size} and adopted partial size {}",
+            "Adjusting cache size for file {cache_name} to be downloaded by {} minus previous file size {prev_file_size} and adopted partial size {}",
             share.reserved,
             share.replaced - prev_file_size
         );

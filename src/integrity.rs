@@ -1,7 +1,7 @@
 //! Download-commit integrity verification.
 //!
 //! Before a finished download is renamed into the cache, verify its content
-//! against the repository's own metadata: by-hash files self-verify (digest
+//! against the repository's own indexes: by-hash files self-verify (digest
 //! in the URL); `.deb` (Pool) and `Packages` files are checked against an
 //! in-memory registry populated from streamed `Release` / `Packages` ingest.
 //! Coupled into `guards::RenameBarrier::commit` so no download backend can
@@ -97,7 +97,7 @@ const RELEASE_INGEST_QUEUE: usize = 16;
 
 static RELEASE_INGEST_SLOTS: Semaphore = Semaphore::const_new(RELEASE_INGEST_QUEUE);
 
-enum Admission<'l, 's> {
+enum IngestAdmission<'l, 's> {
     /// Ingested under the current epoch, failed for good, or already running.
     Nothing,
     /// No slot free; the path stays unmarked for its next touch.
@@ -113,15 +113,15 @@ fn admit<'l, 's>(
     slots: &'s Semaphore,
     path: &Path,
     epoch: u64,
-) -> Admission<'l, 's> {
+) -> IngestAdmission<'l, 's> {
     let Ok(claim) = ledger.claim(path, epoch) else {
-        return Admission::Nothing;
+        return IngestAdmission::Nothing;
     };
     match slots.try_acquire() {
-        Ok(slot) => Admission::Admitted(claim, slot),
+        Ok(slot) => IngestAdmission::Admitted(claim, slot),
         Err(_err @ (TryAcquireError::NoPermits | TryAcquireError::Closed)) => {
             drop(claim);
-            Admission::Refused
+            IngestAdmission::Refused
         }
     }
 }
@@ -165,15 +165,15 @@ fn schedule_ingest(
     if !config.verify_checksums {
         return false;
     }
-    let Some(kind) = ingest_kind(resource_kind, key.debname, raw_uri_path) else {
+    let Some(kind) = ingest_kind(resource_kind, key.cache_name, raw_uri_path) else {
         return false;
     };
     let registry = global_checksum_registry();
     let (authority, mirror_path) = (key.mirror.format_authority(), key.mirror.path());
     let epoch = registry.scope_epoch(authority, mirror_path);
     let (mut claim, slot) = match admit(&INGEST_LEDGER, kind.slots(), path, epoch) {
-        Admission::Nothing => return false,
-        Admission::Refused => {
+        IngestAdmission::Nothing => return false,
+        IngestAdmission::Refused => {
             metrics::INGEST_SKIPPED_QUEUE_FULL.increment();
             warn_once_or_debug!(
                 "Skipping registry ingest of index {} for host {authority} mirror {mirror_path} (ingest queue full); retrying on its next request",
@@ -181,7 +181,7 @@ fn schedule_ingest(
             );
             return false;
         }
-        Admission::Admitted(claim, slot) => (claim, slot),
+        IngestAdmission::Admitted(claim, slot) => (claim, slot),
     };
     let mirror = key.mirror.clone();
     tokio::spawn(async move {
@@ -433,11 +433,13 @@ impl IngestKind {
 
 /// Shared by commits and cache hits. Only structured indexes feed the
 /// registry. A flat mirror can share the same host and repository path.
-fn ingest_kind(resource: ResourceKind, debname: &str, raw_uri_path: &str) -> Option<IngestKind> {
+fn ingest_kind(resource: ResourceKind, cache_name: &str, raw_uri_path: &str) -> Option<IngestKind> {
     match resource {
         ResourceKind::Packages => {
             // Structured cache names join the path segments with underscores.
-            let leaf = debname.rsplit_once('_').map_or(debname, |(_, leaf)| leaf);
+            let leaf = cache_name
+                .rsplit_once('_')
+                .map_or(cache_name, |(_, leaf)| leaf);
             Some(IngestKind::Packages {
                 compression: Some(PackagesCompression::from_filename(leaf)?),
             })
@@ -450,7 +452,7 @@ fn ingest_kind(resource: ResourceKind, debname: &str, raw_uri_path: &str) -> Opt
         ResourceKind::ByHash(_, ByHashContent::MaybePackages) => {
             Some(IngestKind::Packages { compression: None })
         }
-        ResourceKind::FlatMetadata
+        ResourceKind::FlatIndex
         | ResourceKind::FlatByHash(_, _)
         | ResourceKind::ByHash(_, ByHashContent::Other)
         | ResourceKind::ComponentRelease
@@ -476,8 +478,8 @@ fn retryable_io(err: &std::io::Error) -> bool {
 
 /// Registry identity of an already-classified URI path. Routing validates
 /// fields before this boundary, for cleanup's synthetic requests too
-/// (`DebnameKind::check_routed`); decode the path once, after collapsing
-/// redundant separators and dot segments. Release metadata paths are literal
+/// (`PackagesIndex::check_routed`); decode the path once, after collapsing
+/// redundant separators and dot segments. `Release` entry paths are literal
 /// filesystem names and must never pass through this URI-only helper.
 fn registry_path_from_uri(raw_uri_path: &str) -> Cow<'_, str> {
     let normalized = normalize_uri_path(raw_uri_path);
@@ -547,7 +549,7 @@ fn sniff_packages_compression(file: &std::fs::File) -> std::io::Result<PackagesC
 ///
 /// Guards against decompression bombs: [`crate::limits::decompressed_limit`]
 /// caps total decompressed output, and line length is capped at
-/// [`crate::limits::MAX_METADATA_LINE_LEN`]. What was read before a cap (or
+/// [`crate::limits::MAX_INDEX_LINE_LEN`]. What was read before a cap (or
 /// any other error) stays registered.
 ///
 /// With `vouched`, check the reopened file before reading any bytes and
@@ -859,7 +861,7 @@ mod tests {
             let resource = parse_request_path(&path).expect("parses as a by-hash object");
             let class = classify_request(&resource, &local_client()).expect("classifies");
             let raw_uri_path = format!("/{path}");
-            let kind = ingest_kind(class.resource_kind, &class.debname, &raw_uri_path);
+            let kind = ingest_kind(class.resource_kind, &class.cache_name, &raw_uri_path);
             let sniffed = matches!(kind, Some(IngestKind::Packages { compression: None }));
             assert!(sniffed || kind.is_none(), "{path}: unexpected ingest kind");
             assert_eq!(sniffed, expected, "{path}");
@@ -1536,7 +1538,8 @@ mod tests {
             let before_io = metrics::CACHE_IO_FAILURE.get();
             let before_failed = metrics::INGEST_FAILED_MARKED.get();
             crate::test_support::fifo_read_timeout(&path, async {
-                let Admission::Admitted(mut claim, slot) = admit(&ledger, &slots, &path, 0) else {
+                let IngestAdmission::Admitted(mut claim, slot) = admit(&ledger, &slots, &path, 0)
+                else {
                     unreachable!("first ingest must be admitted");
                 };
                 let result = ingest_once(&reg, &kind, &mirror, &path, 64 * 1024, None).await;
@@ -1574,7 +1577,8 @@ mod tests {
                     ),
                 };
                 std::fs::write(&path, content).expect("write regular index");
-                let Admission::Admitted(mut claim, slot) = admit(&ledger, &slots, &path, 0) else {
+                let IngestAdmission::Admitted(mut claim, slot) = admit(&ledger, &slots, &path, 0)
+                else {
                     unreachable!("a corrected path must remain retryable");
                 };
                 let result = ingest_once(&reg, &kind, &mirror, &path, 64 * 1024, None).await;
@@ -1588,7 +1592,7 @@ mod tests {
                 assert_eq!(slots.available_permits(), 1);
                 assert!(matches!(
                     admit(&ledger, &slots, &path, 0),
-                    Admission::Nothing
+                    IngestAdmission::Nothing
                 ));
             });
         }
@@ -1897,14 +1901,14 @@ mod tests {
         let path = |i: usize| PathBuf::from(format!("/cache/idx{i}"));
         let admitted: Vec<_> = (0..100)
             .filter_map(|i| match admit(&ledger, &slots, &path(i), 0) {
-                Admission::Admitted(claim, slot) => Some((claim, slot)),
-                Admission::Refused | Admission::Nothing => None,
+                IngestAdmission::Admitted(claim, slot) => Some((claim, slot)),
+                IngestAdmission::Refused | IngestAdmission::Nothing => None,
             })
             .collect();
         assert_eq!(admitted.len(), 2, "no more jobs than slots");
         assert!(matches!(
             admit(&ledger, &slots, &path(50), 0),
-            Admission::Refused
+            IngestAdmission::Refused
         ));
         let mut done = admitted;
         let (mut claim, slot) = done.pop().expect("two admitted");
@@ -1912,11 +1916,14 @@ mod tests {
         drop((claim, slot));
         let again = admit(&ledger, &slots, &path(50), 0);
         assert!(
-            matches!(again, Admission::Admitted(..)),
+            matches!(again, IngestAdmission::Admitted(..)),
             "a refused path is admitted once a slot frees"
         );
         assert!(
-            matches!(admit(&ledger, &slots, &path(99), 0), Admission::Refused),
+            matches!(
+                admit(&ledger, &slots, &path(99), 0),
+                IngestAdmission::Refused
+            ),
             "slots are full again"
         );
         drop(again);
@@ -1943,14 +1950,7 @@ mod tests {
             Some(IngestKind::Packages { compression: None })
         ));
         // A flat repository's indexes feed no registry.
-        assert!(
-            ingest_kind(
-                ResourceKind::FlatMetadata,
-                "Packages.xz",
-                "/apt/Packages.xz"
-            )
-            .is_none()
-        );
+        assert!(ingest_kind(ResourceKind::FlatIndex, "Packages.xz", "/apt/Packages.xz").is_none());
         assert!(
             ingest_kind(
                 ResourceKind::FlatByHash(HashAlgo::Sha256, ByHashContent::MaybePackages),

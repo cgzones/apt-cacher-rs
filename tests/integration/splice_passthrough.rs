@@ -1115,7 +1115,7 @@ fn splice_permanent_no_content_length_returns_502() {
 
     let url = upstream.url("/debian/pool/main/t/test/test_1.0_amd64.deb");
     // Unknown body framing for a permanent file is a planner reject
-    // (`upstream_head::RejectReason::NoContentLength`) with a dedicated 502
+    // (`upstream_head::ResponseRejection::NoContentLength`) with a dedicated 502
     // body, distinct from the generic upstream-fetch "Upstream Error".
     assert_served_status(&server, &url, 502, "no Content-Length");
 }
@@ -1248,11 +1248,11 @@ fn splice_stalled_client_timeout_does_not_abort_shared_download() {
     drop(stalled);
 }
 
-/// A passthrough relay must not keep the partial claimed: a request arriving
+/// A cached route's relay must not keep the partial claimed: a request arriving
 /// while the relay is under way is a new originator, and one finding the
 /// path claimed would download to a scratch file.
 #[test]
-fn splice_passthrough_relay_releases_the_partial_claim() {
+fn splice_relay_releases_the_partial_claim() {
     const FORWARDED: &str = "with path `/debian/pool/main/c/claim/claim_1.0_amd64.deb` failed with status 404 Not Found";
 
     let body = resume_test_body(20_000);
@@ -1401,10 +1401,13 @@ fn splice_upstream_head_cap_is_exact() {
 
 /// Both relay callers must preserve upstream attribution after headers.
 #[test]
-fn splice_passthrough_body_failures_are_upstream() {
-    for (path, phase) in [
-        ("/debian/README", "relay body"),
-        ("/debian/pool/main/t/test/test_1.0_amd64.deb", "relay body"),
+fn splice_relay_body_failures_are_upstream() {
+    for (path, prefix) in [
+        ("/debian/README", "relay"),
+        (
+            "/debian/pool/main/t/test/test_1.0_amd64.deb",
+            "splice proxy",
+        ),
     ] {
         let chunked = |body: &[u8]| {
             ResponseSpec::new(404, body)
@@ -1448,7 +1451,7 @@ fn splice_passthrough_body_failures_are_upstream() {
                 response.starts_with(b"HTTP/1.1 404"),
                 "response headers must already be delivered"
             );
-            let needle = format!("response delivery stopped in {phase}");
+            let needle = format!("{prefix}: response delivery stopped in relay body");
             let line = server.wait_for_log_line(&needle, Duration::from_secs(5));
             let logs = server.log_snapshot();
             // The attribution now rides on the typed failure the outer arm

@@ -238,7 +238,7 @@ fn splice_post_body_rename_failure_keeps_the_connection_alive() {
     assert_eq!(upstream.connection_count(), 1);
 
     let report = server.wait_for_log_line(
-        "Failed to rename temp file",
+        "Failed to rename download file",
         Duration::from_secs(10) * timing_scale(),
     );
     assert!(report.contains("ERROR"), "{report}");
@@ -677,7 +677,7 @@ fn splice_proxy_response_headers() {
 
 /// Regression: the splice proxy must send the full original URI path to the
 /// upstream server (e.g. `/debian/pool/main/f/foo/foo_1.0_amd64.deb`), not a
-/// truncated `/{mirror_path}/{debname}` form that loses the pool directory
+/// truncated `/{mirror_path}/{cache_name}` form that loses the pool directory
 /// structure and causes 404s.
 #[test]
 fn splice_proxy_sends_correct_upstream_path() {
@@ -849,7 +849,7 @@ fn splice_https_upgrade_reverted_moves_counters() {
 
 /// A 206 whose `Content-Range` matches the resume but whose `Content-Length`
 /// disagrees with that range's span is a planner reject
-/// (`RejectReason::InconsistentContentRange`): a 502 with the reason's body,
+/// (`ResponseRejection::InconsistentContentRange`): a 502 with the reason's body,
 /// nothing committed, and no retry.
 #[test]
 fn splice_resume_206_with_inconsistent_content_length_returns_502() {
@@ -912,7 +912,7 @@ fn splice_resume_206_with_inconsistent_content_length_returns_502() {
 }
 
 /// A 200 announcing `Content-Length: 0` is a planner reject for either
-/// flavor (`RejectReason::ZeroContentLength`): 502 with the reason's body,
+/// flavor (`ResponseRejection::ZeroContentLength`): 502 with the reason's body,
 /// and nothing on disk -- no entry file and no `.partial`.
 #[test]
 fn splice_zero_content_length_returns_502_and_leaves_no_files() {
@@ -1213,8 +1213,8 @@ fn splice_416_retry_reuses_the_upstream_connection() {
 ///
 /// Regression test for a streamed digest being finalised over no input:
 /// `prepare_cache_target` used to mint a `StreamHasher` from the resource kind
-/// alone, but `volatile.rs` writes its buffered body straight to the temp file
-/// and feeds no hasher, so the commit compared SHA-256-of-nothing against the
+/// alone, but `volatile.rs` writes its buffered body straight to the scratch
+/// file and feeds no hasher, so the commit compared SHA-256-of-nothing against the
 /// Release digest -- rejecting valid content and arming the verify throttle.
 /// The hasher is now a `prepare_cache_target` parameter and this path passes
 /// `None`.
@@ -1675,8 +1675,8 @@ fn splice_logs_a_relayed_upstream_failure() {
 }
 
 /// A cache-path request whose upstream status is relayed uncached ships its
-/// body through `relay_answer`, which counts as an active client
-/// download like every other body sent to a client.
+/// body through `relay_answer`, which counts as an active
+/// delivery like every other body sent to a client.
 #[test]
 fn splice_relayed_status_counts_as_a_client_delivery() {
     let upstream = MockUpstream::fixed(ResponseSpec::new(404, &b"no such package"[..]));

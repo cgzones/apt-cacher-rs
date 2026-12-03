@@ -303,13 +303,13 @@ fn pool_take_idle(
 }
 
 /// Checkout and return only inspect their own key; this full-map scan runs
-/// from [`pool_reaper`], off the per-request path.
-fn reap_idle_pool() {
+/// from [`pool_evictor`], off the per-request path.
+fn evict_idle_pool() {
     let now = coarsetime::Instant::now();
     let expired = pool_take_idle(&mut upstream_pool().lock(), now);
     if !expired.is_empty() {
         debug!(
-            "splice proxy: reaped {} idle pooled upstream connection(s)",
+            "splice proxy: evicted {} idle pooled upstream connection(s)",
             expired.len()
         );
     }
@@ -318,7 +318,7 @@ fn reap_idle_pool() {
 
 /// One tick per [`POOL_IDLE_TIMEOUT`], so an entry lives at most twice the
 /// timeout on an otherwise idle proxy.
-pub(crate) async fn pool_reaper() {
+pub(crate) async fn pool_evictor() {
     let period = Duration::from(POOL_IDLE_TIMEOUT);
     let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -328,12 +328,12 @@ pub(crate) async fn pool_reaper() {
     )]
     loop {
         interval.tick().await;
-        reap_idle_pool();
+        evict_idle_pool();
     }
 }
 
 /// Return a connection to the pool for reuse. Idle entries expire at
-/// checkout and in [`pool_reaper`]; an evicted socket drops outside the lock.
+/// checkout and in [`pool_evictor`]; an evicted socket drops outside the lock.
 fn pool_return(host: &WireHost, port: u16, conn: UpstreamConn) {
     let is_tls = conn.is_tls();
     let mut map = upstream_pool().lock();
@@ -981,14 +981,14 @@ mod tests {
         }
     }
 
-    /// The periodic reaper sweeps every key, so a host that sees no more
+    /// The periodic evictor visits every key, so a host that sees no more
     /// traffic (and so no `pool_return`) still loses its idled-out sockets.
     #[tokio::test]
-    async fn reap_idle_pool_drops_expired_entries_without_a_return() {
+    async fn evict_idle_pool_drops_expired_entries_without_a_return() {
         let (stale, _stale_peer) = connected_tcp_pair().await;
         let (fresh, _fresh_peer) = connected_tcp_pair().await;
-        let stale_host = test_host("pool-reap-idle-stale.invalid");
-        let fresh_host = test_host("pool-reap-idle-fresh.invalid");
+        let stale_host = test_host("pool-evict-idle-stale.invalid");
+        let fresh_host = test_host("pool-evict-idle-fresh.invalid");
 
         let now = coarsetime::Instant::now();
         let mut map = upstream_pool().lock();
@@ -1008,7 +1008,7 @@ mod tests {
         );
         drop(map);
 
-        reap_idle_pool();
+        evict_idle_pool();
 
         let map = upstream_pool().lock();
         let stale_present = map.contains_key(&(stale_host, 80, false));

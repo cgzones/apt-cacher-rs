@@ -52,7 +52,7 @@ pub(super) struct ReduceContext<'a> {
     pub(super) root: &'a CachePath,
     pub(super) mirror: &'a Mirror,
     pub(super) layout: CacheLayout,
-    /// Record checksum evictions even if a later stanza fails to parse.
+    /// Record checksum removals even if a later stanza fails to parse.
     pub(super) tally: &'a mut UnitStats,
     pub(super) keymap: KeyMapper<'a>,
 }
@@ -253,7 +253,7 @@ mod tests {
     use super::*;
 
     use crate::{
-        limits::{MAX_COMPRESSED_PACKAGES_SIZE, MAX_METADATA_LINE_LEN, PackagesInput},
+        limits::{MAX_COMPRESSED_PACKAGES_SIZE, MAX_INDEX_LINE_LEN, PackagesInput},
         test_support::{gzip, structured_mirror},
     };
 
@@ -332,7 +332,7 @@ mod tests {
         raw.extend_from_slice(b"Package: dummy\n");
         raw.extend_from_slice(b"Filename: pool/d/dummy/dummy_1.0_amd64.deb\n");
         raw.extend_from_slice(b"Provides: ");
-        raw.resize(raw.len() + MAX_METADATA_LINE_LEN + 1024, b'a');
+        raw.resize(raw.len() + MAX_INDEX_LINE_LEN + 1024, b'a');
         raw.push(b'\n');
         let sha_line = format!("SHA256: {}\n", hex_encode(&deb_hash));
         raw.extend_from_slice(sha_line.as_bytes());

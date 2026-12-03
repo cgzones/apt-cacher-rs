@@ -354,7 +354,7 @@ impl CacheWriter {
     /// Take ownership before the first prefix/body write; all writes use
     /// this owner's explicit offset.
     pub(super) fn new(
-        tempfile: CacheFile,
+        download_file: CacheFile,
         file_offset: i64,
         hash: Option<HashAlgo>,
         dbarrier: &DownloadBarrier,
@@ -365,7 +365,7 @@ impl CacheWriter {
         Self {
             core: CacheWriterCore {
                 path: path.clone(),
-                file: Arc::new(tempfile),
+                file: Arc::new(download_file),
                 write_lease: Some(dbarrier.write_lease()),
                 file_offset,
                 hasher,
@@ -2481,7 +2481,7 @@ mod tests {
             }
             for (start, length, expected) in [(2, 5, b"2345".as_slice()), (7, 2, b"".as_slice())] {
                 let (mut peer, client) = connected_tcp_pair().await;
-                let range = ServeParams::Partial(
+                let range = ServeParams::Ranged(
                     crate::http_range::ContentRange::new(start, start + length - 1, 10).unwrap(),
                 );
                 let (state, sent) = super::super::send_resumed_prefix(

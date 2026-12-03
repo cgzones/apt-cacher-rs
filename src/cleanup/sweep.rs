@@ -13,12 +13,12 @@ use crate::humanfmt::HumanFmt;
 use crate::{cache_metadata, cache_paths::CachePath, info_once, metrics, warn_once_or_info};
 
 use super::engine::UnitStats;
-use super::model::{MetadataUnit, UNREFERENCED_KEEP_SPAN};
+use super::model::{IndexUnit, UNREFERENCED_KEEP_SPAN};
 use super::partials::mtime_of;
 use super::scan::remove_non_regular;
 
 /// Drop the in-memory `cache_metadata` entry keyed by `(mirror, basename, layout)`.
-/// Non-UTF-8 filenames are skipped: debnames are URL-decoded ASCII, so such a
+/// Non-UTF-8 filenames are skipped: cache names are URL-decoded ASCII, so such a
 /// path cannot be in the metadata store.
 ///
 /// The basename is the exact key only while the file's directory equals the
@@ -26,20 +26,20 @@ use super::scan::remove_non_regular;
 /// mirror row is missing is keyed under the wrong `Mirror.path` and the
 /// invalidation misses; that only leaks an in-memory entry until restart.
 pub(super) fn invalidate_metadata_for(path: &CachePath, mirror: &Mirror, layout: CacheLayout) {
-    if let Some(debname) = path.file_name().and_then(|n| n.to_str()) {
-        cache_metadata::store().invalidate(&CacheEntryKeyRef::new(mirror, debname, layout));
+    if let Some(cache_name) = path.file_name().and_then(|n| n.to_str()) {
+        cache_metadata::store().invalidate(&CacheEntryKeyRef::new(mirror, cache_name, layout));
     }
 }
 
 /// Only by-hash entries known to be unreferenced count towards the
-/// dedicated eviction metric. All other candidates use their given age.
+/// dedicated metric. All other candidates use their given age.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Retention {
     Age(Duration),
     UnreferencedByHash,
 }
 
-/// The reference time for age-based eviction of a cached file: birthtime,
+/// The reference time for the age-based sweep of a cached file: birthtime,
 /// falling back to mtime on filesystems without birthtime support.
 fn age_reference_time(meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
     meta.created().unwrap_or_else(|created_err| {
@@ -58,12 +58,12 @@ enum AgeSweep {
     /// Cached debs and by-hash files.
     Candidates,
     /// Top-level index files (and cached pdiff patches).
-    Metadata,
+    Index,
 }
 
 impl AgeSweep {
     /// The time the file's age counts from: [`age_reference_time`], and for
-    /// index metadata the modification time when that is later. A volatile
+    /// indexes the modification time when that is later. A volatile
     /// index that revalidates with a 304 keeps its inode, and with it its
     /// birthtime; only its mtime is touched (`fs_open::touch_volatile_mtime`).
     /// Aged by birthtime alone, an index whose content has not changed for
@@ -76,7 +76,7 @@ impl AgeSweep {
         let created = age_reference_time(meta, path);
         match self {
             Self::Candidates => created,
-            Self::Metadata => created.max(mtime_of(meta)),
+            Self::Index => created.max(mtime_of(meta)),
         }
     }
 
@@ -100,13 +100,13 @@ impl AgeSweep {
                         HumanFmt::Time(existing_for),
                         HumanFmt::Time(keep_span)
                     ),
-                    Self::Metadata => {}
+                    Self::Index => {}
                 }
                 false
             }
             Ok(_) => true,
             // Cleanup may itself have refreshed this index since the
-            // mirror's sweep began. Keep the original cutoff for eviction.
+            // mirror's sweep began. Keep the original cutoff for the sweep.
             Err(_err @ SystemTimeError { .. }) if created <= SystemTime::now() => false,
             Err(err) => {
                 match self {
@@ -114,8 +114,8 @@ impl AgeSweep {
                         "Cache file {path} has a future timestamp; skipping its removal:  {}",
                         ErrorReport(&err)
                     ),
-                    Self::Metadata => warn_once_or_info!(
-                        "Metadata file {path} has a future timestamp; skipping its removal:  {}",
+                    Self::Index => warn_once_or_info!(
+                        "Index file {path} has a future timestamp; skipping its removal:  {}",
                         ErrorReport(&err)
                     ),
                 }
@@ -137,7 +137,7 @@ impl AgeSweep {
     ) -> bool {
         let noun = match self {
             Self::Candidates => "cached file",
-            Self::Metadata => "stale metadata file",
+            Self::Index => "stale index file",
         };
 
         match unlinked {
@@ -281,15 +281,15 @@ fn sweep_candidate(
     }
 }
 
-static METADATA_WALK: WalkContext = WalkContext {
-    what: "a metadata directory",
+static INDEX_WALK: WalkContext = WalkContext {
+    what: "an index directory",
     dir_failure: DirFailure::Continue("leaving its unread entries unswept this cycle"),
     entry_failure: "retaining it",
     non_regular: "removing it",
     anomalies: AnomalyLevel::Warn,
 };
 
-/// Age out stale top-level index files in a metadata directory, dropping any
+/// Age out stale top-level index files in an index directory, dropping any
 /// matching `cache_metadata` entries on success.
 ///
 /// Removes regular files neither replaced nor revalidated for `keep_span`
@@ -302,9 +302,9 @@ static METADATA_WALK: WalkContext = WalkContext {
 ///
 /// Like [`sweep_candidates`], `now` is injected and the result leaves
 /// `scanned` to the caller.
-pub(super) async fn sweep_aged_metadata(
-    cache_root: &Path,
-    unit: &MetadataUnit,
+pub(super) async fn sweep_aged_indexes(
+    cache_dir: &Path,
+    unit: &IndexUnit,
     now: SystemTime,
     mirror: &Mirror,
 ) -> UnitStats {
@@ -312,7 +312,7 @@ pub(super) async fn sweep_aged_metadata(
 
     let mut result = UnitStats::default();
 
-    let mut walker = Walker::below(cache_root, &unit.root, &METADATA_WALK, ());
+    let mut walker = Walker::below(cache_dir, &unit.root, &INDEX_WALK, ());
 
     while let Some(mut entry) = walker.next().await {
         match entry.kind() {
@@ -343,12 +343,12 @@ pub(super) async fn sweep_aged_metadata(
             .filter(|_| entry.name().to_str().is_some_and(is_cached_pdiff_patch))
             .unwrap_or(unit.span);
 
-        if !AgeSweep::Metadata.is_due(&path, &data, span, now) {
+        if !AgeSweep::Index.is_due(&path, &data, span, now) {
             continue;
         }
 
         let unlinked = tokio::fs::remove_file(&path).await;
-        AgeSweep::Metadata.settle_unlink(
+        AgeSweep::Index.settle_unlink(
             &path,
             unlinked,
             data.len(),
@@ -367,9 +367,7 @@ mod tests {
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
 
-    use super::{
-        AgeSweep, MetadataUnit, Retention, UnitStats, sweep_aged_metadata, sweep_candidates,
-    };
+    use super::{AgeSweep, IndexUnit, Retention, UnitStats, sweep_aged_indexes, sweep_candidates};
     use crate::cache_layout::CacheLayout;
     use crate::config::WireHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
@@ -415,7 +413,7 @@ mod tests {
         );
         assert_eq!(
             res.removed_unreferenced, 1,
-            "only covered by-hash evictions count as unreferenced"
+            "only covered by-hash files count as unreferenced"
         );
         assert!(deb.exists(), "deb kept: 100d age < 200d deb span");
         assert!(!covered.exists(), "covered removed: 100d age exceeds grace");
@@ -485,7 +483,7 @@ mod tests {
         let reported = || {
             let meta = file.metadata().expect("stat");
             events_during(|| {
-                assert!(!AgeSweep::Metadata.is_due(
+                assert!(!AgeSweep::Index.is_due(
                     &path.as_path().into(),
                     &meta,
                     Duration::from_secs(1),
@@ -506,7 +504,7 @@ mod tests {
     fn a_file_vanishing_before_its_unlink_is_no_failure() {
         let io_failure = metrics::CACHE_IO_FAILURE.get();
         let mut stats = UnitStats::default();
-        let removed = AgeSweep::Metadata.settle_unlink(
+        let removed = AgeSweep::Index.settle_unlink(
             &std::path::Path::new("/cache/gone").into(),
             Err(std::io::ErrorKind::NotFound.into()),
             1,
@@ -521,7 +519,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_aged_metadata_removes_old_keeps_young_and_skips_subdirs() {
+    async fn sweep_aged_indexes_removes_old_keeps_young_and_skips_subdirs() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("sid_Release"), b"r").expect("write release");
         std::fs::write(dir.path().join("sid_main_binary-amd64_Packages.xz"), b"p")
@@ -532,9 +530,9 @@ mod tests {
         let mirror = test_mirror();
 
         let now = SystemTime::now() + Duration::from_hours(91 * 24);
-        let res = sweep_aged_metadata(
+        let res = sweep_aged_indexes(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().into()),
+            &IndexUnit::new(CacheLayout::Dists, dir.path().into()),
             now,
             &mirror,
         )
@@ -554,9 +552,9 @@ mod tests {
 
         std::fs::write(dir.path().join("trixie_Release"), b"r").expect("write release");
         let now = SystemTime::now() + Duration::from_hours(24);
-        let res = sweep_aged_metadata(
+        let res = sweep_aged_indexes(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().into()),
+            &IndexUnit::new(CacheLayout::Dists, dir.path().into()),
             now,
             &mirror,
         )
@@ -568,9 +566,9 @@ mod tests {
     /// A cached pdiff patch is dead upstream within hours, so a unit with a
     /// `pdiff_span` (the `dists/` one) ages it out after that span while its
     /// 90-day neighbours stay; without one (the flat unit) a file of the same
-    /// name is ordinary metadata and keeps the metadata span.
+    /// name is an ordinary index and keeps the index span.
     #[tokio::test]
-    async fn sweep_aged_metadata_ages_pdiff_patches_out_after_2_days() {
+    async fn sweep_aged_indexes_ages_pdiff_patches_out_after_2_days() {
         const PATCH: &str =
             "sid_main_binary-amd64_Packages.diff_T-2024-09-24-2005.48-F-2024-09-23-2021.00.gz";
         let mirror = test_mirror();
@@ -579,8 +577,8 @@ mod tests {
         std::fs::write(dir.path().join(PATCH), b"p").expect("write patch");
         std::fs::write(dir.path().join("sid_Release"), b"r").expect("write release");
 
-        let unit = MetadataUnit::new(CacheLayout::Dists, dir.path().into());
-        let sweep = |now| sweep_aged_metadata(dir.path(), &unit, now, &mirror);
+        let unit = IndexUnit::new(CacheLayout::Dists, dir.path().into());
+        let sweep = |now| sweep_aged_indexes(dir.path(), &unit, now, &mirror);
         let res = sweep(SystemTime::now() + Duration::from_hours(24)).await;
         assert_eq!(res.removed, 0);
         assert!(dir.path().join(PATCH).exists());
@@ -593,9 +591,9 @@ mod tests {
         let flat = tempfile::tempdir().expect("tempdir");
         let flat_name = "Translation-en.diff_T-2024-09-24-2005.48-F-2024-09-23-2021.00.gz";
         std::fs::write(flat.path().join(flat_name), b"t").expect("write flat file");
-        let res = sweep_aged_metadata(
+        let res = sweep_aged_indexes(
             flat.path(),
-            &MetadataUnit::new(CacheLayout::Flat, flat.path().into()),
+            &IndexUnit::new(CacheLayout::Flat, flat.path().into()),
             SystemTime::now() + Duration::from_hours(3 * 24),
             &mirror,
         )
@@ -608,7 +606,7 @@ mod tests {
     /// of the last content change. An index old by birthtime but revalidated
     /// within the span is still in use and must be kept.
     #[tokio::test]
-    async fn sweep_aged_metadata_keeps_an_index_revalidated_within_the_span() {
+    async fn sweep_aged_indexes_keeps_an_index_revalidated_within_the_span() {
         let dir = tempfile::tempdir().expect("tempdir");
         let revalidated = dir.path().join("sid_InRelease");
         let retired = dir.path().join("buster_InRelease");
@@ -623,9 +621,9 @@ mod tests {
         )
         .expect("touch mtime");
 
-        let res = sweep_aged_metadata(
+        let res = sweep_aged_indexes(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().into()),
+            &IndexUnit::new(CacheLayout::Dists, dir.path().into()),
             now,
             &test_mirror(),
         )
@@ -636,7 +634,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_aged_metadata_skip_debs_spares_aged_debs() {
+    async fn sweep_aged_indexes_skip_debs_spares_aged_debs() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("Release"), b"r").expect("write release");
         std::fs::write(dir.path().join("Packages"), b"p").expect("write packages");
@@ -650,9 +648,9 @@ mod tests {
         );
         let now = SystemTime::now() + Duration::from_hours(91 * 24);
 
-        let res = sweep_aged_metadata(
+        let res = sweep_aged_indexes(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Flat, dir.path().into()),
+            &IndexUnit::new(CacheLayout::Flat, dir.path().into()),
             now,
             &mirror,
         )
@@ -667,11 +665,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sweep_aged_metadata_absent_dir_is_noop() {
+    async fn sweep_aged_indexes_absent_dir_is_noop() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let res = sweep_aged_metadata(
+        let res = sweep_aged_indexes(
             dir.path(),
-            &MetadataUnit::new(CacheLayout::Dists, dir.path().join("does-not-exist").into()),
+            &IndexUnit::new(CacheLayout::Dists, dir.path().join("does-not-exist").into()),
             SystemTime::now() + Duration::from_hours(91 * 24),
             &test_mirror(),
         )

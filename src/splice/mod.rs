@@ -42,7 +42,7 @@ pub(crate) use passthrough::splice_passthrough;
 pub(crate) use upstream::NATIVE_TLS_CONNECTOR;
 #[cfg(feature = "tls_rustls")]
 pub(crate) use upstream::TLS_CLIENT_CONFIG;
-pub(crate) use upstream::pool_reaper;
+pub(crate) use upstream::pool_evictor;
 
 use std::{io::ErrorKind, num::NonZero, path::Path, sync::Arc, time::Duration};
 
@@ -77,7 +77,7 @@ use crate::transfer_error::{
     HeaderWriteFailure, ReportedDownloadFailure, ReportedUpstream, UpstreamError,
 };
 use crate::upstream_head::{
-    ContentLength, DownloadPlan, RejectReason, ResumeGates, plan_download, plan_fresh_download,
+    ContentLength, DownloadPlan, ResponseRejection, ResumeGates, plan_download, plan_fresh_download,
 };
 use crate::{
     AppState,
@@ -247,11 +247,11 @@ async fn write_splice_response_headers(
     validators: &HeadValidators,
     phase: &'static str,
 ) -> Result<PreciseInstant, HeaderWriteFailure> {
-    let content_type = content_type_for_cached_file(&conn_details.debname);
+    let content_type = content_type_for_cached_file(&conn_details.cache_name);
     warn_on_content_type_mismatch(
         upstream_resp.content_type.as_deref(),
         &conn_details.mirror,
-        &conn_details.debname,
+        &conn_details.cache_name,
     );
     // Bump once per splice-served response, regardless of whether the body
     // ends up flowing through a body loop, the body-prefix
@@ -288,7 +288,7 @@ async fn write_client_bytes(
     delivered
 }
 
-/// Everything a download writes into: the open temp/partial file, the final
+/// Everything a download writes into: the open download file, the final
 /// cache path, and the barrier the download reports progress on, whose write
 /// lease owns the file's path guard.
 struct CacheTarget {
@@ -308,7 +308,7 @@ struct CacheTarget {
 #[derive(Clone)]
 struct HeadValidators {
     etag: Option<ETag>,
-    /// Always set: the settled value, else the temp file's creation date,
+    /// Always set: the settled value, else the download file's creation date,
     /// which the rename preserves and every later cache hit therefore
     /// reports too (`CacheInfo::with_meta`); a resumed partial keeps its
     /// first attempt's.
@@ -316,7 +316,7 @@ struct HeadValidators {
 }
 
 /// Reserve the cache quota and open the file the body is written into: the
-/// quota reservation, the temp/partial file per `partial`, the validator
+/// quota reservation, the download file per `partial`, the validator
 /// xattrs (plus the expected size on a permanent file), and the
 /// `InitBarrier -> DownloadBarrier` transition.
 ///
@@ -330,7 +330,7 @@ struct HeadValidators {
 /// The client's `Range` is resolved here too, once the file exists: an
 /// `If-Range` date is compared against the very `Last-Modified` the head
 /// then carries ([`HeadValidators::last_modified`]), which for a synthesized
-/// one is the temp file's creation date and so cannot be known before the
+/// one is the download file's creation date and so cannot be known before the
 /// open. A retry that resumes a `.partial` with the date its first attempt
 /// sent therefore gets its `206`; a mismatching date gets the whole file.
 ///
@@ -367,14 +367,14 @@ async fn prepare_cache_target(
     // time, and only on `ENOENT`. Everything below tolerates its absence:
     // `dest_path` is pure path construction.
     let dest_path = conn_details.cache_file_path();
-    let filename = Path::new(&conn_details.debname);
+    let filename = Path::new(&conn_details.cache_name);
     let reservation = match global_cache_quota()
         .acquire(
             &conn_details.client,
             ContentLength::Exact(total_content_length),
             prev_file_size,
             partial.reserved_partial(),
-            &conn_details.debname,
+            &conn_details.cache_name,
         )
         .await
     {
@@ -390,10 +390,10 @@ async fn prepare_cache_target(
     };
 
     // Create/open the output file: the partial path for permanent files, a
-    // random temp file for volatile ones. The permanent arms take over the
+    // scratch file for volatile ones. The permanent arms take over the
     // caller's path guard, whose `OnDrop::Keep` is what leaves a failed
-    // download's partial on disk for a later resume; the volatile temp file is
-    // removed on drop instead. A resumed `206` keeps the partial's validators
+    // download's partial on disk for a later resume; the volatile scratch file
+    // is removed on drop instead. A resumed `206` keeps the partial's validators
     // it does not repeat (`inherit_resumed`).
     let download_meta = cache_metadata::UpstreamMetadata::from_upstream(
         upstream_resp.etag.as_deref(),
@@ -401,38 +401,36 @@ async fn prepare_cache_target(
     )
     .inherit_resumed(partial.resumed_validators());
     let target_file = partial.target_file();
-    let (mut ibarrier, (tempfile, reader, temppath, reservation, last_modified, cache_time)) =
+    let (mut ibarrier, (download_file, reader, guard, reservation, last_modified, cache_time)) =
         ibarrier
             .run(async |_barrier| {
                 // Owned by this step: a failure drops it, and with it the claim
                 // on the partial, before the entry is retired.
                 let reservation = reservation;
                 let partial_file::DownloadTarget {
-                    writer: tempfile,
+                    writer: download_file,
                     reader,
-                    guard: temppath,
+                    guard,
                 } = partial.into_target(filename, None).await?;
-                let (last_modified, cache_time): (LastModified, HttpDate) =
-                    if let Some(value) = download_meta.last_modified.as_ref() {
-                        (value.clone(), value.time())
-                    } else {
-                        // The creation date the synthesized `Last-Modified` falls back
-                        // to; read now, before any byte lands, so a resumed partial
-                        // keeps its first attempt's and the head matches what later
-                        // cache hits report. Only this arm pays the stat (and can fail
-                        // on it): a validated upstream value needs nothing from the file.
-                        let mdata = regular_file_metadata_typed(
-                            &tempfile,
-                            &temppath,
-                            "stat download temp file",
-                        )?;
-                        let file_date = cache_file_http_date(&mdata);
-                        (LastModified::from_date(file_date), file_date)
-                    };
+                let (last_modified, cache_time): (LastModified, HttpDate) = if let Some(value) =
+                    download_meta.last_modified.as_ref()
+                {
+                    (value.clone(), value.time())
+                } else {
+                    // The creation date the synthesized `Last-Modified` falls back
+                    // to; read now, before any byte lands, so a resumed partial
+                    // keeps its first attempt's and the head matches what later
+                    // cache hits report. Only this arm pays the stat (and can fail
+                    // on it): a validated upstream value needs nothing from the file.
+                    let mdata =
+                        regular_file_metadata_typed(&download_file, &guard, "stat download file")?;
+                    let file_date = cache_file_http_date(&mdata);
+                    (LastModified::from_date(file_date), file_date)
+                };
                 Ok((
-                    tempfile,
+                    download_file,
                     reader,
-                    temppath,
+                    guard,
                     reservation,
                     last_modified,
                     cache_time,
@@ -453,7 +451,7 @@ async fn prepare_cache_target(
     ) else {
         // The download fetches nothing. Its claim on the partial goes before
         // the entry, as in `splice_proxy`'s relay arm.
-        drop((temppath, reservation));
+        drop((guard, reservation));
         let _settled = ibarrier.decline(Declined::RangeNotSatisfiable);
         ResponseHead::range_not_satisfiable(total_content_length.get())
             .write_to(client, WireBody::None)
@@ -464,22 +462,22 @@ async fn prepare_cache_target(
     // Persist the validators and the expected total early, so they survive
     // an interrupted download for resume. Only a permanent `.partial` is ever
     // resumed (`partial_file::prepare_partial_resume`, the size's one
-    // reader); a volatile temp file is removed on failure, so it skips that
-    // write.
+    // reader); a volatile scratch file is removed on failure, so it skips
+    // that write.
     let expected_size = match conn_details.cached_flavor() {
         CachedFlavor::Permanent => Some(total_content_length.get()),
         CachedFlavor::Volatile => None,
     };
     write_upstream_metadata(
-        &tempfile,
-        &temppath,
+        &download_file,
+        &guard,
         &download_meta,
         expected_size,
         target_file,
     );
-    let temp_path = CachePath::clone(&temppath);
+    let download_path = CachePath::clone(&guard);
     let (_settled, dbarrier) = ibarrier.download(
-        temppath,
+        guard,
         reader,
         ContentLength::Exact(total_content_length),
         reservation,
@@ -487,11 +485,11 @@ async fn prepare_cache_target(
     );
 
     let writer = CacheWriter::new(
-        tempfile,
+        download_file,
         resume_offset.try_into().expect("download size fits in i64"),
         stream_hash,
         &dbarrier,
-        &temp_path,
+        &download_path,
     );
     let target = CacheTarget {
         writer,
@@ -682,7 +680,7 @@ async fn plan_upstream_response(
                 anomaly,
                 format_args!(
                     "splice proxy: failed to resume {} from mirror {}: {}",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     anomaly.detail(resume.offset())
                 ),
@@ -756,12 +754,12 @@ async fn relay_answer(
     if upstream_resp.status_code == StatusCode::NOT_FOUND {
         debug!(
             "splice proxy: request for file {} from mirror {} with path `{upstream_path}` failed with status {}",
-            conn_details.debname, conn_details.mirror, upstream_resp.status_code
+            conn_details.cache_name, conn_details.mirror, upstream_resp.status_code
         );
     } else {
         warn_once_or_info!(
             "splice proxy: request for file {} from mirror {} with path `{upstream_path}` failed with status {}; forwarding the response to the client",
-            conn_details.debname,
+            conn_details.cache_name,
             conn_details.mirror,
             upstream_resp.status_code
         );
@@ -784,7 +782,7 @@ async fn relay_answer(
                     |err| {
                     warn_once_or_info_logged!(
                         "splice proxy: failed to rewrite relay headers for {} from mirror {}; returning 502:  {}",
-                        conn_details.debname,
+                        conn_details.cache_name,
                         conn_details.mirror,
                         ErrorReport(err)
                     )
@@ -828,7 +826,7 @@ async fn relay_answer(
 async fn reject_upstream_response(
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
-    reason: RejectReason,
+    reason: ResponseRejection,
 ) -> Result<(), SpliceProxyError> {
     reason.record_metrics(Some(&conn_details.mirror));
     warn_upstream_reject(reason, conn_details);
@@ -842,17 +840,17 @@ async fn reject_upstream_response(
 /// with the headers is subtracted from the declared body length. A prefix
 /// beyond that length is the condition [`UpstreamResponse::check_relayable`]
 /// refuses on the relay paths, so it takes the same
-/// [`RejectReason::InconsistentBodyFraming`] rather than a wording and a body
+/// [`ResponseRejection::InconsistentBodyFraming`] rather than a wording and a body
 /// of its own.
 fn splice_body_count(
     body_content_length: NonZero<u64>,
     body_prefix: &[u8],
-) -> Result<u64, RejectReason> {
+) -> Result<u64, ResponseRejection> {
     let prefix_len = body_prefix.len() as u64;
     body_content_length
         .get()
         .checked_sub(prefix_len)
-        .ok_or_else(|| RejectReason::InconsistentBodyFraming {
+        .ok_or_else(|| ResponseRejection::InconsistentBodyFraming {
             content_length: body_content_length.get(),
             prefix_len,
         })
@@ -878,7 +876,7 @@ fn log_download_start(
 
         debug!(
             "splice proxy{conn_label}: resuming{serving} {} from mirror {}{client} {} at byte {} ({:.1}%)...",
-            conn_details.debname,
+            conn_details.cache_name,
             conn_details.mirror,
             conn_details.client,
             resume_offset,
@@ -887,7 +885,7 @@ fn log_download_start(
     } else {
         debug!(
             "splice proxy{conn_label}: downloading{serving} {} from mirror {}{client} {}...",
-            conn_details.debname, conn_details.mirror, conn_details.client
+            conn_details.cache_name, conn_details.mirror, conn_details.client
         );
     }
 }
@@ -906,7 +904,7 @@ fn lost_prefix_client(
     shutdown_client_write(client);
     let reported = failure.conclude(Some(&conn_details.client), format_args!(
         "splice proxy: failed to write {phase} to client {} for {} from mirror {}; continuing cache-only",
-        conn_details.client, conn_details.debname, conn_details.mirror,
+        conn_details.client, conn_details.cache_name, conn_details.mirror,
     ));
     BodyClient::CacheOnly(ClientEnd::Aborted(reported))
 }
@@ -1188,7 +1186,7 @@ pub(crate) async fn splice_proxy(
             note_release_revalidated(conn_details, upstream_path);
             debug!(
                 "splice proxy: upstream returned 304 for {} from mirror {}, serving cached file",
-                conn_details.debname, conn_details.mirror
+                conn_details.cache_name, conn_details.mirror
             );
 
             // Pool the upstream connection back: a 304 has no body, and the
@@ -1202,7 +1200,7 @@ pub(crate) async fn splice_proxy(
                 warn_once_or_info!(
                     "splice proxy: upstream mirror {} sent {stray} bytes after a 304 head for {}; not reusing the connection ({})",
                     conn_details.mirror,
-                    conn_details.debname,
+                    conn_details.cache_name,
                     reason.detail()
                 );
             } else {
@@ -1274,7 +1272,7 @@ pub(crate) async fn splice_proxy(
                 let remaining_percent = body.get() as f32 / total.get() as f32 * 100.0;
                 info!(
                     "splice proxy: resuming download of {} from mirror {} at {} ({} ({:.1}%) remaining of {} total)",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     HumanFmt::Size(resume_offset),
                     HumanFmt::Size(body.get()),
@@ -1323,7 +1321,7 @@ pub(crate) async fn splice_proxy(
         integrity::stream_hash_algo_for_download(
             conn_details.resource_kind,
             ibarrier.raw_uri_path(),
-            &conn_details.debname,
+            &conn_details.cache_name,
             conn_details.mirror.format_authority(),
             conn_details.mirror.path(),
         )
@@ -1499,7 +1497,7 @@ pub(crate) async fn splice_proxy(
             client_end,
             Served {
                 bytes: range_plan.content_length(),
-                partial: range_plan.is_partial(),
+                ranged: range_plan.is_ranged(),
             },
         )
         .settle()
@@ -1617,14 +1615,14 @@ mod tests {
         };
 
         let whole = ServeParams::from_parsed(None, 1000).expect("no range");
-        let partial = ServeParams::from_parsed(
+        let ranged = ServeParams::from_parsed(
             Some(ParsedRange::Satisfiable(
                 crate::http_range::parse_content_range("bytes 200-499/1000").expect("valid range"),
             )),
             1000,
         )
         .expect("satisfiable");
-        for (range, etag) in [(&whole, Some("\"abc\"")), (&partial, None)] {
+        for (range, etag) in [(&whole, Some("\"abc\"")), (&ranged, None)] {
             let (validators, cache_info) = (validators(etag), cache_info(etag));
             let content_type = "application/vnd.debian.binary-package";
             assert_eq!(

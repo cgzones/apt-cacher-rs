@@ -359,7 +359,7 @@ fn deb_without_packages_is_cached_best_effort() {
 ///
 /// Layout confirmation (from `cache_layout.rs`):
 ///   `Packages` -> `CacheLayout::Dists` -> `cache_subdir() = Some("dists")`
-///   `debname = "{distribution}_{component}_{architecture}_{filename}"`
+///   `cache_name = "{distribution}_{component}_{architecture}_{filename}"`
 ///   For `/debian/dists/sid/main/binary-amd64/Packages`:
 ///     `mirror_path`=`debian`, distribution=`sid`, component=`main`,
 ///     architecture=`binary-amd64`, filename=`Packages`

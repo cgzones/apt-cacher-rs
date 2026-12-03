@@ -75,7 +75,7 @@ static TMP_WALK: WalkContext = WalkContext {
 /// here) goes once past the longer `FOREIGN_MAX_AGE`, since we don't know
 /// what produced it.
 pub(super) async fn cleanup_tmp_dir(
-    cache_root: &Path,
+    cache_dir: &Path,
     tmp_dir: &Path,
     now: SystemTime,
     partial_max_age: Duration,
@@ -88,7 +88,7 @@ pub(super) async fn cleanup_tmp_dir(
 
     let mut reaped = TmpReap::default();
 
-    let mut walker = Walker::below(cache_root, tmp_dir, &TMP_WALK, ());
+    let mut walker = Walker::below(cache_dir, tmp_dir, &TMP_WALK, ());
 
     while let Some(mut entry) = walker.next().await {
         let Some(mdata) = entry.metadata().await else {

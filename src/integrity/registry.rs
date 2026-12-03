@@ -353,7 +353,7 @@ impl EvictionEpochs {
 }
 
 impl ChecksumRegistry {
-    /// `configured_hosts` are the canonical hosts the operator named exactly
+    /// `configured_hosts` are the mirror hosts the operator named exactly
     /// (`permitted_host_cache::configured_mirror_hosts`): their scopes are
     /// evicted only once every other scope is gone ([`Self::evict_over_cap`]).
     pub(crate) fn new(cap: NonZero<usize>, configured_hosts: Vec<DomainName>) -> Self {
@@ -391,7 +391,7 @@ impl ChecksumRegistry {
     /// Decided and written under one lock, so a concurrently ingested
     /// sibling cannot interleave its inserts. A dated source beats an
     /// undated one; between dated ones the later `Date:` wins; two undated
-    /// ones keep last-writer-wins. An archive whose `Date:` legitimately
+    /// ones keep last-writer-wins. A repository whose `Date:` legitimately
     /// goes backwards (restored from backup) is therefore pinned to the
     /// newer date already recorded until this process restarts or the scope
     /// drains from eviction. `date` is already clamped

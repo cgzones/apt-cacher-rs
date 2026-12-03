@@ -878,21 +878,21 @@ fn cleanup_index_fetch_rate_abort_is_counted() {
     assert!(stats.contains(">Last Run Duration</dt>"));
 }
 
-/// Invariant 12: within one cleanup cycle a mirror's index-metadata sweep runs
+/// Invariant 12: within one cleanup cycle a mirror's index sweep runs
 /// BEFORE its by-hash units, so a stale `Release` freed this cycle unpins its
 /// digests this cycle.
 ///
 /// The *deletion* the guarantee protects cannot be forced in an integration
-/// test — birthtime is not backdatable on Linux (the metadata `Release` would
-/// have to age past `METADATA_KEEP_SPAN`), so that behaviour is gated at the
+/// test — birthtime is not backdatable on Linux (the `Release` index would
+/// have to age past `INDEX_KEEP_SPAN`), so that behaviour is gated at the
 /// unit level by the injected-`now` engine tests (`cleanup/engine.rs`:
 /// `cleanup_reference_mode_*` / `cleanup_fallback_age_mode` and
-/// `sweep_aged_metadata_*`). Here we assert only the ORDERING: the structured
-/// metadata sweep's debug marker precedes the by-hash summary for the same
+/// `sweep_aged_indexes_*`). Here we assert only the ORDERING: the structured
+/// index sweep's debug marker precedes the by-hash summary for the same
 /// mirror in the single SIGUSR2-triggered cycle.
 #[test]
-fn cleanup_metadata_sweep_frees_byhash_same_cycle() {
-    // A structured mirror with a `dists/` metadata tree, a by-hash file, and an
+fn cleanup_index_sweep_frees_byhash_same_cycle() {
+    // A structured mirror with a `dists/` index tree, a by-hash file, and an
     // `InRelease` that references that by-hash digest (reference mode holds).
     let indexed_content: &[u8] = b"by-hash indexed Packages content";
     let byhash_digest = sha256_hex(indexed_content);
@@ -943,23 +943,23 @@ fn cleanup_metadata_sweep_frees_byhash_same_cycle() {
         "the by-hash unit must emit its summary (the by-hash tree is present)"
     );
 
-    // Ordering assertion: the metadata sweep marker must appear before the
+    // Ordering assertion: the index sweep marker must appear before the
     // by-hash summary within this cycle. Both are per-mirror and there is a
     // single mirror + single cycle, so first-occurrence positions suffice; the
-    // classifier emits `StructuredMetadata` (unit 4) before `StructuredByHash`
-    // (unit 6) and `run_mirror_units` runs a mirror's units sequentially.
+    // classifier emits the mirror's `Index` unit before its `ByHash`
+    // unit and `run_mirror_units` runs a mirror's units sequentially.
     let lines = server.log_snapshot();
     let meta_idx = lines
         .iter()
-        .position(|line| line.contains("Sweeping aged index metadata for mirror"))
-        .expect("metadata sweep marker must be logged");
+        .position(|line| line.contains("Sweeping aged indexes for mirror"))
+        .expect("index sweep marker must be logged");
     let byhash_idx = lines
         .iter()
         .position(|line| line.contains("acquired by-hash for mirror"))
         .expect("by-hash summary must be logged");
     assert!(
         meta_idx < byhash_idx,
-        "metadata sweep (line {meta_idx}) must precede the by-hash summary (line {byhash_idx}) in the same cycle"
+        "index sweep (line {meta_idx}) must precede the by-hash summary (line {byhash_idx}) in the same cycle"
     );
 
     // The referenced by-hash file survives (referenced + far too young for any

@@ -1,6 +1,6 @@
 //! Process-local cache for cached-file metadata (`ETag`, Last-Modified).
 //!
-//! Caching the parsed values per `(mirror, debname, layout)` lets repeat
+//! Caching the parsed values per `(mirror, cache_name, layout)` lets repeat
 //! cache hits skip the two `fgetxattr(2)` syscalls and their
 //! `block_in_place` section.
 //!
@@ -166,7 +166,7 @@ pub(crate) fn revalidate(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetFile {
     /// Created for this download (`O_EXCL`: a `Fresh` partial or a volatile
-    /// temp file), so it carries no xattrs yet.
+    /// scratch file), so it carries no xattrs yet.
     New,
     /// A resumed partial, still carrying its first attempt's xattrs.
     Resumed,
@@ -175,7 +175,7 @@ pub(crate) enum TargetFile {
 /// Persist a download's upstream metadata on its cache file: the validators
 /// from `meta`, plus the expected total size when the upstream announced one
 /// (so a resume can detect an upstream change). Written early, on the
-/// partial/temp file, so the values survive an interrupted download for
+/// partial or scratch file, so the values survive an interrupted download for
 /// resume.
 ///
 /// To keep the publication invariant (module docs), a validator `meta` lacks
@@ -360,7 +360,7 @@ pub(crate) fn check_upstream_validators<S: AsRef<str>>(
     (etag, last_modified)
 }
 
-/// Process-local cache mapping `(mirror, debname, layout)` to the most
+/// Process-local cache mapping `(mirror, cache_name, layout)` to the most
 /// recently observed upstream metadata for the file.  Lookups return an
 /// [`Arc`] so readers drop the map lock before inspecting fields.
 pub(crate) struct CacheMetadataStore {
@@ -385,7 +385,7 @@ struct Inner {
 #[derive(Debug, Eq, Hash, PartialEq)]
 struct StoredKey {
     mirror: Arc<Mirror>,
-    debname: Box<str>,
+    cache_name: Box<str>,
     layout: CacheLayout,
 }
 
@@ -393,15 +393,15 @@ impl Equivalent<StoredKey> for CacheEntryKeyRef<'_> {
     fn equivalent(&self, key: &StoredKey) -> bool {
         let &Self {
             mirror,
-            debname,
+            cache_name,
             layout,
         } = self;
         let StoredKey {
             mirror: kmirror,
-            debname: kdebname,
+            cache_name: kcache_name,
             layout: klayout,
         } = key;
-        mirror == &**kmirror && debname == &**kdebname && layout == *klayout
+        mirror == &**kmirror && cache_name == &**kcache_name && layout == *klayout
     }
 }
 
@@ -425,7 +425,7 @@ impl Inner {
     fn insert(&mut self, key: &CacheEntryKeyRef<'_>, meta: Arc<UpstreamMetadata>) {
         let &CacheEntryKeyRef {
             mirror,
-            debname,
+            cache_name,
             layout,
         } = key;
         let mirror = if let Some(shared) = self.mirrors.get(mirror) {
@@ -437,7 +437,7 @@ impl Inner {
         };
         let stored = StoredKey {
             mirror,
-            debname: debname.into(),
+            cache_name: cache_name.into(),
             layout,
         };
         self.map.insert(stored, meta);
@@ -577,7 +577,7 @@ impl CacheMetadataStore {
                     etag,
                     last_modified,
                 } = meta.as_ref();
-                key.debname.len()
+                key.cache_name.len()
                     + ARC_HEADER
                     + size_of::<UpstreamMetadata>()
                     + etag.as_ref().map_or(0, |etag| ARC_HEADER + etag.len())
@@ -635,7 +635,7 @@ mod tests {
                 "/debian".into(),
                 MirrorKind::Structured,
             ),
-            debname: "test.deb".into(),
+            cache_name: "test.deb".into(),
             layout: CacheLayout::StructuredPool,
         }
     }
@@ -806,7 +806,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn entries_of_the_same_debname_do_not_collide_across_layouts() {
+    async fn entries_of_the_same_cache_name_do_not_collide_across_layouts() {
         let store = CacheMetadataStore::new();
         let pool_key = fixture_key();
         let flat_key = CacheEntryKey {
@@ -882,7 +882,7 @@ mod tests {
         let meta = Arc::new(UpstreamMetadata::default());
         let first = fixture_key();
         let second = CacheEntryKey {
-            debname: "other.deb".into(),
+            cache_name: "other.deb".into(),
             ..fixture_key()
         };
         let elsewhere = CacheEntryKey {
@@ -931,8 +931,8 @@ mod tests {
         );
 
         for n in 0..CACHE_METADATA_MAX_ENTRIES {
-            let debname = format!("fill-{n}.deb");
-            let key = CacheEntryKeyRef::new(&first.mirror, &debname, first.layout);
+            let cache_name = format!("fill-{n}.deb");
+            let key = CacheEntryKeyRef::new(&first.mirror, &cache_name, first.layout);
             store.set(&key, Arc::clone(&meta));
         }
         assert_eq!(

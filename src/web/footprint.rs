@@ -58,7 +58,7 @@ struct Root {
 /// reused only for an equal footprint, so a row that gains a nested mirror,
 /// or loses a directory to a legacy row, is walked again at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Footprint {
+pub(super) struct DiskFootprint {
     /// The host directory every root lies in; the confinement base.
     host_dir: CachePath,
     roots: Vec<Root>,
@@ -67,7 +67,7 @@ pub(super) struct Footprint {
     boundaries: Vec<CachePath>,
 }
 
-impl Footprint {
+impl DiskFootprint {
     /// A footprint telling itself apart from others by `host_dir` alone, for
     /// the cache tests.
     #[cfg(test)]
@@ -94,7 +94,7 @@ impl Footprint {
 pub(super) fn plan_footprints(
     rows: &[(MirrorSite<'_>, MirrorKind)],
     paths: CachePaths<'_>,
-) -> Vec<Footprint> {
+) -> Vec<DiskFootprint> {
     struct Owner {
         row: usize,
         level: Level,
@@ -131,7 +131,7 @@ pub(super) fn plan_footprints(
             });
     }
 
-    let mut footprints = vec![Footprint::default(); rows.len()];
+    let mut footprints = vec![DiskFootprint::default(); rows.len()];
     for (host_dir, roots) in &hosts {
         for (path, owner) in roots {
             let footprint = &mut footprints[owner.row];
@@ -168,7 +168,7 @@ static DASHBOARD_WALK: WalkContext = WalkContext {
 /// on, so one bad entry does not drop the whole mirror from the table.
 /// Anomalies are logged at `debug` only: a viewer's refresh re-runs this
 /// walk, and the startup scan and cleanup already warn about the same entry.
-pub(super) async fn walk_footprint(footprint: &Footprint) -> DirStats {
+pub(super) async fn walk_footprint(footprint: &DiskFootprint) -> DirStats {
     let mut stats = DirStats::default();
     for root in &footprint.roots {
         let mut walker =
@@ -350,7 +350,7 @@ mod tests {
         let footprints = plan_footprints(&[(site, MirrorKind::Structured)], paths);
         let stats = walk_footprint(&footprints[0]).await;
         assert_eq!(
-            (stats.deb_files, stats.metadata_files, stats.byhash_files),
+            (stats.deb_files, stats.other_files, stats.byhash_files),
             (1, 3, 2)
         );
     }

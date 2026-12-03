@@ -988,7 +988,7 @@ pub(crate) struct Config {
 
     /// Maximum number of concurrent relays (requests
     /// the cache declines and forwards as-is), across all clients; further
-    /// ones are answered 503. Passthroughs do not count against
+    /// ones are answered 503. Relays do not count against
     /// `max_upstream_downloads`, except that a cache fetch whose upstream
     /// error answer is relayed holds an upstream-download slot until the
     /// answer arrives and a relay slot while it is relayed.
@@ -1023,7 +1023,7 @@ pub(crate) struct Config {
     pub(crate) reject_pdiff_requests: bool,
 
     /// Whether to verify the integrity of cached content against the
-    /// repository's own metadata (by-hash digests, `Packages` checksums,
+    /// repository's own indexes (by-hash digests, `Packages` checksums,
     /// `Release` checksums) before committing a download to the cache.
     /// Defence in depth: APT's client-side GPG check remains the root of
     /// trust. Verification reads each verifiable file back once before

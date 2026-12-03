@@ -838,7 +838,7 @@ fn build_cache_group(g: &mut Groups) {
             .parts(|p| {
                 p.row_tip(
                     "Packages (.deb)",
-                    "Package lookups. A low hit share with several clients means they fetch different packages, or name one archive under different mirror hosts and so miss each other's copies: map those hosts onto one with aliases.",
+                    "Package lookups. A low hit share with several clients means they fetch different packages, or name one repository under different host names and so miss each other's copies: map those hosts onto one with aliases.",
                     packages,
                 );
                 p.row_tip(
@@ -918,7 +918,7 @@ fn build_integrity_group(g: &mut Groups) {
     g.group("Integrity", |t| {
         t.count_tip(
             "Verified",
-            "Downloaded resources (pool .debs, by-hash files, Packages indices) whose content hash matched a known digest.",
+            "Downloaded resources (pool .debs, by-hash files, Packages indexes) whose content hash matched a known digest.",
             metrics::CHECKSUM_VERIFIED.get(),
         );
         t.signal(
@@ -934,7 +934,7 @@ fn build_integrity_group(g: &mut Groups) {
         );
         t.entry("Registry Entries")
             .kind(Kind::Live)
-            .tip("In-memory checksum-registry entries (expected digests parsed from Packages/Release indices; lost on restart), against verify_checksums_max_entries. At the cap the oldest digests are dropped, and Re-ingests (touch) climbs: raise the cap to hold the live working set.")
+            .tip("In-memory checksum-registry entries (expected digests parsed from Packages/Release indexes; lost on restart), against verify_checksums_max_entries. At the cap the oldest digests are dropped, and Re-ingests (touch) climbs: raise the cap to hold the live working set.")
             .value(Gauge {
                 current: global_checksum_registry().len() as u64,
                 cap: Some(global_config().verify_checksums_max_entries.get() as u64),
@@ -1341,18 +1341,18 @@ fn build_cleanup_group(g: &mut Groups) {
     g.group("Cleanup", |t| {
         // The part before its total, which is bumped first.
         let byhash_unreferenced = metrics::CLEANUP_BYHASH_UNREFERENCED.get();
-        let evictions = metrics::CLEANUP_EVICTIONS.get();
-        t.entry("Evictions (total)")
+        let swept = metrics::CLEANUP_SWEPT.get();
+        t.entry("Swept Files (total)")
             .tip("Cache files removed by the background cleanup across all runs since the daemon started, checksum mismatches included.")
             .parts(|p| {
                 p.count_tip(
                     "By-Hash Unreferenced",
-                    "By-hash index files reclaimed because their digest was absent from the mirror's current Release set. The other by-hash evictions age out via byhash_retention_days: no current Release could be read, or it does not cover the file's hash algorithm.",
+                    "By-hash index files reclaimed because their digest was absent from the mirror's current Release set. The other swept by-hash files age out via byhash_retention_days: no current Release could be read, or it does not cover the file's hash algorithm.",
                     byhash_unreferenced,
                 );
             })
-            .figure(evictions)
-            .value(warn_if(Count(evictions), byhash_unreferenced > evictions));
+            .figure(swept)
+            .value(warn_if(Count(swept), byhash_unreferenced > swept));
         t.bytes_tip(
             "Bytes Reclaimed (total)",
             "Disk space reclaimed by the background cleanup across all runs since the daemon started.",
@@ -1506,13 +1506,13 @@ fn build_errors_group(g: &mut Groups) {
         );
         t.signal(
             "Unexpected Directories",
-            "Cache entries observed as directories where the cache layout does not allow one (an unknown host at the cache root, a non-layout directory in a mirror, anything in a pool or by-hash leaf). Cleanup leaves the directory in place and emits a warn; the tmp/ subtree is the sole exception where the directory is recursively removed once aged.",
+            "Cache entries observed as directories where the cache layout does not allow one (an unknown host in the cache directory, a non-layout directory in a mirror, anything in a pool or by-hash leaf). Cleanup leaves the directory in place and emits a warn; the tmp/ subtree is the sole exception where the directory is recursively removed once aged.",
             Level::Warn,
             &metrics::CACHE_DIRECTORY_UNEXPECTED,
         );
         t.signal(
             "Unexpected Regular Files",
-            "Cache entries observed as regular files where the cache layout does not allow one (the cache root, a non-deb file directly in a mirror directory, a non-UTF-8-named file cleanup cannot match). The file is left in place with a warn; typically an operator artefact rather than a tampering signal.",
+            "Cache entries observed as regular files where the cache layout does not allow one (the cache directory itself, a non-deb file directly in a mirror directory, a non-UTF-8-named file cleanup cannot match). The file is left in place with a warn; typically an operator artefact rather than a tampering signal.",
             Level::Warn,
             &metrics::CACHE_UNEXPECTED_REGULAR,
         );

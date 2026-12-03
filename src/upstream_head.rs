@@ -10,7 +10,7 @@
 //! [`plan_download`] and [`plan_fresh_download`] are pure: no I/O, no
 //! `global_config()`, no metric bumps, no logging.  The backends own how to
 //! discard a partial, how to re-fetch, how to write the 502 and the log
-//! line, and bump metrics through [`RejectReason::record_metrics`].
+//! line, and bump metrics through [`ResponseRejection::record_metrics`].
 //!
 //! Backend contract: call [`plan_download`] once with the resume state.
 //! <code>Err([ResumeAnomaly])</code> means "discard the partial file"; then either
@@ -391,7 +391,7 @@ pub(crate) enum ResumeAnomaly {
     ETagMismatch,
     /// 206 without a `Content-Length` (a chunked or close-delimited
     /// remainder).  A permanent download needs its exact length framed, as a
-    /// fresh 200 does ([`RejectReason::NoContentLength`]); splice would
+    /// fresh 200 does ([`ResponseRejection::NoContentLength`]); splice would
     /// otherwise copy `Content-Range`'s span of raw chunk framing into the
     /// cache file.  Re-fetch without `Range`.
     NoContentLength,
@@ -500,9 +500,9 @@ impl Display for ResumeDetail {
 }
 
 /// An upstream response the proxy refuses to relay or cache, answered with
-/// 502 and [`RejectReason::body`].
+/// 502 and [`ResponseRejection::body`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RejectReason {
+pub(crate) enum ResponseRejection {
     /// 206 for a request sent without `Range`.  Treating it as a 200 would
     /// write the partial bytes at offset 0 and mark the file complete at the
     /// partial length: a cache-poisoning vector.
@@ -518,7 +518,7 @@ pub(crate) enum RejectReason {
     /// bodies instead.
     NoContentLength,
     /// `Content-Length: 0`.  An empty index is well-formed, but the Debian
-    /// and Ubuntu archives never serve one: their `Release` files list empty
+    /// and Ubuntu repositories never serve one: their `Release` files list empty
     /// uncompressed indexes (the empty-file digest) only so apt can verify
     /// what it decompressed, while that URL and its by-hash twin answer 404
     /// and apt fetches the non-empty `.xz`/`.gz`.  An empty 200 is therefore
@@ -543,7 +543,7 @@ pub(crate) enum RejectReason {
     InterimResponse { status: u16 },
 }
 
-impl RejectReason {
+impl ResponseRejection {
     /// The 502 response body.
     #[must_use]
     pub(crate) const fn body(self) -> &'static str {
@@ -602,7 +602,7 @@ impl RejectReason {
     }
 }
 
-/// One flood-control gate per [`RejectReason`], owned by a backend's reject
+/// One flood-control gate per [`ResponseRejection`], owned by a backend's reject
 /// call site.
 ///
 /// The gate has to be per reason, not per call site.  `Oversize` is a
@@ -639,51 +639,54 @@ impl RejectGates {
 
     /// This table's gate for `reason`, for
     /// [`log_once::warn_once_or_info_gated`].
-    /// The exhaustive match makes a new [`RejectReason`] variant a compile
+    /// The exhaustive match makes a new [`ResponseRejection`] variant a compile
     /// error here rather than a silently shared gate.
     #[must_use]
-    pub(crate) const fn for_reason(&'static self, reason: RejectReason) -> &'static AtomicBool {
+    pub(crate) const fn for_reason(
+        &'static self,
+        reason: ResponseRejection,
+    ) -> &'static AtomicBool {
         match reason {
-            RejectReason::Unsolicited206 => &self.unsolicited_206,
-            RejectReason::InconsistentContentRange { .. } => &self.inconsistent_content_range,
-            RejectReason::Oversize { .. } => &self.oversize,
-            RejectReason::NoContentLength => &self.no_content_length,
-            RejectReason::ZeroContentLength => &self.zero_content_length,
+            ResponseRejection::Unsolicited206 => &self.unsolicited_206,
+            ResponseRejection::InconsistentContentRange { .. } => &self.inconsistent_content_range,
+            ResponseRejection::Oversize { .. } => &self.oversize,
+            ResponseRejection::NoContentLength => &self.no_content_length,
+            ResponseRejection::ZeroContentLength => &self.zero_content_length,
             #[cfg(feature = "splice")]
-            RejectReason::InconsistentBodyFraming { .. } => &self.inconsistent_body_framing,
+            ResponseRejection::InconsistentBodyFraming { .. } => &self.inconsistent_body_framing,
             #[cfg(feature = "splice")]
-            RejectReason::InterimResponse { .. } => &self.interim_response,
+            ResponseRejection::InterimResponse { .. } => &self.interim_response,
         }
     }
 }
 
-/// [`RejectReason::detail`]'s renderer.
+/// [`ResponseRejection::detail`]'s renderer.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RejectDetail(RejectReason);
+pub(crate) struct RejectDetail(ResponseRejection);
 
 impl Display for RejectDetail {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let Self(reason) = self;
         match *reason {
-            RejectReason::Unsolicited206 => {
+            ResponseRejection::Unsolicited206 => {
                 f.write_str("206 Partial Content without a Range request")
             }
-            RejectReason::InconsistentContentRange {
+            ResponseRejection::InconsistentContentRange {
                 content_length,
                 span,
             } => write!(
                 f,
                 "Content-Length {content_length} disagrees with Content-Range span {span}"
             ),
-            RejectReason::Oversize { total } => write!(
+            ResponseRejection::Oversize { total } => write!(
                 f,
                 "declared total size {} exceeds `max_object_size`",
                 HumanFmt::Size(total)
             ),
-            RejectReason::NoContentLength => f.write_str("no usable Content-Length"),
-            RejectReason::ZeroContentLength => f.write_str("Content-Length 0"),
+            ResponseRejection::NoContentLength => f.write_str("no usable Content-Length"),
+            ResponseRejection::ZeroContentLength => f.write_str("Content-Length 0"),
             #[cfg(feature = "splice")]
-            RejectReason::InconsistentBodyFraming {
+            ResponseRejection::InconsistentBodyFraming {
                 content_length,
                 prefix_len,
             } => write!(
@@ -691,7 +694,7 @@ impl Display for RejectDetail {
                 "body prefix ({prefix_len} bytes) exceeds body content length ({content_length} bytes)"
             ),
             #[cfg(feature = "splice")]
-            RejectReason::InterimResponse { status } => {
+            ResponseRejection::InterimResponse { status } => {
                 write!(f, "interim response {status}")
             }
         }
@@ -707,9 +710,9 @@ pub(crate) enum DownloadPlan<C> {
     /// Not a cacheable body (any status other than 200/206, or a 304 with no
     /// cached copy to serve): relay status, headers and body to the client.
     Relay,
-    /// Answer 502 with [`RejectReason::body`] and record
-    /// [`RejectReason::record_metrics`].
-    Reject(RejectReason),
+    /// Answer 502 with [`ResponseRejection::body`] and record
+    /// [`ResponseRejection::record_metrics`].
+    Reject(ResponseRejection),
     /// Cache and serve the body.  `total` is the whole object, `body` the
     /// bytes on the wire (they differ only on a resume), `resume_offset` the
     /// bytes already on disk.  `ContentLength::Unknown` only occurs for
@@ -810,7 +813,7 @@ fn plan_resumed_206<C>(
     };
     if content_length != span.get() {
         return Ok(DownloadPlan::Reject(
-            RejectReason::InconsistentContentRange {
+            ResponseRejection::InconsistentContentRange {
                 content_length,
                 span: span.get(),
             },
@@ -818,7 +821,7 @@ fn plan_resumed_206<C>(
     }
 
     if !limits::content_length_within_cap(total.get(), max_object_size) {
-        return Ok(DownloadPlan::Reject(RejectReason::Oversize {
+        return Ok(DownloadPlan::Reject(ResponseRejection::Oversize {
             total: total.get(),
         }));
     }
@@ -846,7 +849,7 @@ pub(crate) fn plan_fresh_download<C>(
     }
 
     if head.status == StatusCode::PARTIAL_CONTENT {
-        return DownloadPlan::Reject(RejectReason::Unsolicited206);
+        return DownloadPlan::Reject(ResponseRejection::Unsolicited206);
     }
 
     if head.status != StatusCode::OK {
@@ -860,16 +863,16 @@ pub(crate) fn plan_fresh_download<C>(
                 body: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
                 resume_offset: 0,
             },
-            CachedFlavor::Permanent => DownloadPlan::Reject(RejectReason::NoContentLength),
+            CachedFlavor::Permanent => DownloadPlan::Reject(ResponseRejection::NoContentLength),
         };
     };
 
     let Some(content_length) = NonZero::new(content_length) else {
-        return DownloadPlan::Reject(RejectReason::ZeroContentLength);
+        return DownloadPlan::Reject(ResponseRejection::ZeroContentLength);
     };
 
     if !limits::content_length_within_cap(content_length.get(), max_object_size) {
-        return DownloadPlan::Reject(RejectReason::Oversize {
+        return DownloadPlan::Reject(ResponseRejection::Oversize {
             total: content_length.get(),
         });
     }
@@ -1071,7 +1074,7 @@ mod tests {
                 None,
                 cap
             ),
-            DownloadPlan::Reject(RejectReason::Oversize { total: 1235 })
+            DownloadPlan::Reject(ResponseRejection::Oversize { total: 1235 })
         );
     }
 
@@ -1080,7 +1083,7 @@ mod tests {
         let h = head(200, None, None);
         assert_eq!(
             fresh(&h, CachedFlavor::Permanent, None, NO_CAP),
-            DownloadPlan::Reject(RejectReason::NoContentLength)
+            DownloadPlan::Reject(ResponseRejection::NoContentLength)
         );
         assert_eq!(
             fresh(&h, CachedFlavor::Volatile, None, NO_CAP),
@@ -1097,11 +1100,11 @@ mod tests {
         let h = head(200, Some(0), None);
         assert_eq!(
             fresh(&h, CachedFlavor::Permanent, None, NO_CAP),
-            DownloadPlan::Reject(RejectReason::ZeroContentLength)
+            DownloadPlan::Reject(ResponseRejection::ZeroContentLength)
         );
         assert_eq!(
             fresh(&h, CachedFlavor::Volatile, Some(Cached), NO_CAP),
-            DownloadPlan::Reject(RejectReason::ZeroContentLength)
+            DownloadPlan::Reject(ResponseRejection::ZeroContentLength)
         );
     }
 
@@ -1146,7 +1149,7 @@ mod tests {
         let h = head(206, Some(10), Some("bytes 0-9/10"));
         assert_eq!(
             fresh(&h, CachedFlavor::Permanent, None, NO_CAP),
-            DownloadPlan::Reject(RejectReason::Unsolicited206)
+            DownloadPlan::Reject(ResponseRejection::Unsolicited206)
         );
         // Precedence: the poisoning guard beats the volatile revalidation
         // bookkeeping and the missing-Content-Length branch.
@@ -1157,7 +1160,7 @@ mod tests {
                 Some(Cached),
                 NO_CAP
             ),
-            DownloadPlan::Reject(RejectReason::Unsolicited206)
+            DownloadPlan::Reject(ResponseRejection::Unsolicited206)
         );
     }
 
@@ -1288,7 +1291,7 @@ mod tests {
                 NO_CAP
             ),
             Ok(DownloadPlan::Reject(
-                RejectReason::InconsistentContentRange {
+                ResponseRejection::InconsistentContentRange {
                     content_length: 59,
                     span: 60,
                 }
@@ -1306,7 +1309,9 @@ mod tests {
                 Some(100),
                 cap
             ),
-            Ok(DownloadPlan::Reject(RejectReason::Oversize { total: 100 }))
+            Ok(DownloadPlan::Reject(ResponseRejection::Oversize {
+                total: 100
+            }))
         );
         // Inconsistent framing is reported before the size cap.
         assert_eq!(
@@ -1317,7 +1322,7 @@ mod tests {
                 cap
             ),
             Ok(DownloadPlan::Reject(
-                RejectReason::InconsistentContentRange {
+                ResponseRejection::InconsistentContentRange {
                     content_length: 1,
                     span: 60,
                 }
@@ -1342,7 +1347,7 @@ mod tests {
     /// The 502 body, and the `detail()` each backend interpolates into its
     /// own sentence: a mid-sentence clause with no subject and no
     /// `; returning 502` consequence.
-    fn assert_reject_wording(reason: RejectReason, body: &str, detail: &str) {
+    fn assert_reject_wording(reason: ResponseRejection, body: &str, detail: &str) {
         assert_eq!(reason.body(), body, "{reason:?}");
         let rendered = reason.detail().to_string();
         assert_eq!(rendered, detail, "{reason:?}");
@@ -1355,12 +1360,12 @@ mod tests {
     #[test]
     fn reject_wording_is_stable() {
         assert_reject_wording(
-            RejectReason::Unsolicited206,
+            ResponseRejection::Unsolicited206,
             "Unsolicited 206",
             "206 Partial Content without a Range request",
         );
         assert_reject_wording(
-            RejectReason::InconsistentContentRange {
+            ResponseRejection::InconsistentContentRange {
                 content_length: 10,
                 span: 20,
             },
@@ -1368,17 +1373,17 @@ mod tests {
             "Content-Length 10 disagrees with Content-Range span 20",
         );
         assert_reject_wording(
-            RejectReason::Oversize { total: 2048 },
+            ResponseRejection::Oversize { total: 2048 },
             "Upstream resource too large",
             "declared total size 2.05kB exceeds `max_object_size`",
         );
         assert_reject_wording(
-            RejectReason::NoContentLength,
+            ResponseRejection::NoContentLength,
             "no Content-Length",
             "no usable Content-Length",
         );
         assert_reject_wording(
-            RejectReason::ZeroContentLength,
+            ResponseRejection::ZeroContentLength,
             "Zero Content-Length",
             "Content-Length 0",
         );
@@ -1387,7 +1392,7 @@ mod tests {
         #[cfg(feature = "splice")]
         {
             assert_reject_wording(
-                RejectReason::InconsistentBodyFraming {
+                ResponseRejection::InconsistentBodyFraming {
                     content_length: 10,
                     prefix_len: 20,
                 },
@@ -1395,7 +1400,7 @@ mod tests {
                 "body prefix (20 bytes) exceeds body content length (10 bytes)",
             );
             assert_reject_wording(
-                RejectReason::InterimResponse { status: 100 },
+                ResponseRejection::InterimResponse { status: 100 },
                 "Unexpected interim response",
                 "interim response 100",
             );
@@ -1545,21 +1550,21 @@ mod tests {
         static GATES: RejectGates = RejectGates::new();
 
         let reasons = [
-            RejectReason::Unsolicited206,
-            RejectReason::InconsistentContentRange {
+            ResponseRejection::Unsolicited206,
+            ResponseRejection::InconsistentContentRange {
                 content_length: 1,
                 span: 2,
             },
-            RejectReason::Oversize { total: 3 },
-            RejectReason::NoContentLength,
-            RejectReason::ZeroContentLength,
+            ResponseRejection::Oversize { total: 3 },
+            ResponseRejection::NoContentLength,
+            ResponseRejection::ZeroContentLength,
             #[cfg(feature = "splice")]
-            RejectReason::InconsistentBodyFraming {
+            ResponseRejection::InconsistentBodyFraming {
                 content_length: 4,
                 prefix_len: 5,
             },
             #[cfg(feature = "splice")]
-            RejectReason::InterimResponse { status: 100 },
+            ResponseRejection::InterimResponse { status: 100 },
         ];
 
         for reason in reasons {

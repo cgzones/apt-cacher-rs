@@ -61,7 +61,7 @@ pub(crate) fn cache_permitted(
             .any(|alias| mirror_permitted(config, alias, port))
 }
 
-/// The canonical hosts whose data the operator vouched for by name: every
+/// The mirror hosts whose data the operator vouched for by name: every
 /// exact (non-wildcard) `allowed_mirrors` entry, and the main host of each
 /// alias group one of whose aliases is such an entry, since requests naming
 /// the alias are cached under the main host. Compared with a mirror's host

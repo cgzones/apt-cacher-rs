@@ -17,7 +17,7 @@ pub(crate) enum Verdict {
     Match { identity: FileIdentity },
     /// The digest differs and the file kept its [`FileIdentity`] during
     /// hashing. `size` is the on-disk size observed before hashing, which the
-    /// caller bills to the eviction.
+    /// caller bills to the removal.
     Mismatch { computed: Digest, size: u64 },
     /// The file's [`FileIdentity`] (inode, size, mtime) changed between hash
     /// start and finish, so a concurrent writer raced us; the cleanup leaves
@@ -355,11 +355,7 @@ mod tests {
             unreachable!("expected Mismatch verdict, got {v:?}");
         };
         assert_eq!(computed.as_slice(), expected_sha256);
-        assert_eq!(
-            *size,
-            payload.len() as u64,
-            "size is billed to the eviction"
-        );
+        assert_eq!(*size, payload.len() as u64, "size is billed to the removal");
 
         let expected_sha512 = sha2::Sha512::digest(payload).to_vec();
         assert!(matches!(

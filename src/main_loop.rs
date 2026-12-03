@@ -264,7 +264,7 @@ pub(crate) async fn main_loop(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 metrics::CACHE_IO_FAILURE.increment();
-                // Once-gated: an unreadable cache root would otherwise emit
+                // Once-gated: an unreadable cache directory would otherwise emit
                 // one line per registered mirror, all naming the same cause.
                 warn_once_or_debug!(
                     "Failed to probe the legacy flat cache directory {}; cannot tell whether it holds reclaimable files:  {}",
@@ -465,7 +465,7 @@ pub(crate) async fn main_loop(
     tokio::task::spawn(fd_usage::sampler());
 
     #[cfg(feature = "splice")]
-    tokio::task::spawn(crate::splice::pool_reaper());
+    tokio::task::spawn(crate::splice::pool_evictor());
 
     let appstate = AppState {
         database,

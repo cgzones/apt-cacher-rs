@@ -170,7 +170,7 @@ fn aliased_concurrent_downloads_share_one_upstream_fetch() {
 
 /// Requests through both host names of an alias group register one mirror
 /// row (the main host) and pool their origins under it, so cleanup
-/// reconciles the shared tree once, against the union of its indices.
+/// reconciles the shared tree once, against the union of its indexes.
 #[test]
 fn aliased_requests_register_one_mirror_row() {
     let upstream = MockUpstream::fixed(

@@ -90,8 +90,8 @@ use crate::{
     precise_instant::PreciseInstant,
     rate_checker::{InsufficientRate, RateChecker},
     request_dispatch::{
-        ClientAcls, DispatchOutcome, RejectReason, RequestKind, RequestTarget, dispatch_request,
-        preflight_method, preflight_target, preflight_via,
+        ClientAcls, DispatchOutcome, RequestKind, RequestRejection, RequestTarget,
+        dispatch_request, preflight_method, preflight_target, preflight_via,
     },
     response_head::{ResponseHead, WireBody},
     static_assert,
@@ -649,7 +649,7 @@ async fn write_webif_response(conn: ClientConn<'_>, response: WebResponse) -> st
 /// for requests carrying a body, which a closing rejection skips.
 #[must_use]
 fn reject_result(
-    reason: RejectReason,
+    reason: RequestRejection,
     conn_action: impl FnOnce() -> ConnectionAction,
 ) -> ZeroCopyResult {
     let (status, msg) = reason.response_parts();
@@ -1207,7 +1207,7 @@ async fn try_sendfile_request(
                 "splice proxy",
                 format_args!(
                     "{} from mirror {}{}",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     conn_details.alias_suffix()
                 ),
@@ -1365,7 +1365,7 @@ async fn serve_planned(
             }
             info!(
                 "Serving 304 Not Modified for {what} file {} from mirror {}{aliased} for {who} {client} via sendfile",
-                conn_details.debname, conn_details.mirror
+                conn_details.cache_name, conn_details.mirror
             );
             return SendfileResult::Served(conn.action);
         }
@@ -1378,13 +1378,13 @@ async fn serve_planned(
             return SendfileResult::Served(conn.action);
         }
     };
-    let partial = params.is_partial();
+    let ranged = params.is_ranged();
     let content_start = params.content_start();
     let content_length = params.content_length();
 
     debug!(
         "Serving {what} file {} from mirror {}{aliased} for {who} {client} via sendfile...",
-        conn_details.debname, conn_details.mirror
+        conn_details.cache_name, conn_details.mirror
     );
 
     // sendfile streams the file linearly through the kernel, so help the
@@ -1405,7 +1405,7 @@ async fn serve_planned(
     // sendfile(2) bytes.
     let head = ResponseHead::cached(
         (&params).into(),
-        content_type_for_cached_file(&conn_details.debname),
+        content_type_for_cached_file(&conn_details.cache_name),
         cache_info,
     );
     if let Err(err) = head.write_to(conn, WireBody::Follows).await {
@@ -1443,7 +1443,7 @@ async fn serve_planned(
     let outcome = ServeOutcome {
         size: content_length,
         transferred,
-        partial,
+        ranged,
         elapsed: start.elapsed(),
         end,
     };
@@ -2229,7 +2229,7 @@ async fn serve_unfinished_sendfile(
     let ContentLength::Exact(exact_size) = total_size else {
         warn_once_or_debug!(
             "Unknown content length for in-progress download of {} from mirror {}{}; not serving the joining client via sendfile",
-            conn_details.debname,
+            conn_details.cache_name,
             conn_details.mirror,
             conn_details.alias_suffix(),
         );
@@ -2246,7 +2246,7 @@ async fn serve_unfinished_sendfile(
     };
 
     // Joiner: use the in-flight metadata captured from the active-
-    // downloads status (no xattr reads — the temp file may still be
+    // downloads status (no xattr reads — the download file may still be
     // having its xattrs written concurrently).
     let cache_info = CacheInfo::with_meta(file.metadata(), &status_meta);
 

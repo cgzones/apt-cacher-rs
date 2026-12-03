@@ -865,7 +865,7 @@ impl Display for CacheHitRatio {
             f.write_str("N/A")
         } else {
             // Floored at 0: the persisted delivery and download counts are
-            // pruned separately (usage_retention_days), so more downloads
+            // purged separately (usage_retention_days), so more downloads
             // than deliveries can be on record; a hit ratio cannot be
             // negative.
             let hits = self.hits.clamp(0, self.total);

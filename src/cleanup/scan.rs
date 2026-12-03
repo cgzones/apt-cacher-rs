@@ -99,13 +99,13 @@ pub(super) struct ScannedTree {
 /// abandons the unit (`Err`, logged by the walker): reconciling against a
 /// partial candidate set would grace-sweep live debs.
 pub(super) async fn scan_candidates(
-    cache_root: &Path,
+    cache_dir: &Path,
     tree: &PackageTree,
     mirror_path: &str,
 ) -> Result<ScannedTree, Logged> {
     let mut candidates = HashSet::new();
     let mut failed = false;
-    let mut walker = Walker::below(cache_root, &tree.root, &RECONCILE_WALK, ());
+    let mut walker = Walker::below(cache_dir, &tree.root, &RECONCILE_WALK, ());
 
     while let Some(mut entry) = walker.next().await {
         match entry.kind() {
@@ -166,7 +166,7 @@ pub(super) async fn scan_candidates(
         }
 
         let Some(name_str) = entry.name().to_str() else {
-            // Debnames are URL-decoded ASCII, so a non-UTF-8 name can never
+            // Cache names are URL-decoded ASCII, so a non-UTF-8 name can never
             // be a cached deb nor match any index entry.
             entry.report_unexpected("retaining it and excluding it from cleanup");
             continue;

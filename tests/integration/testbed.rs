@@ -1289,14 +1289,14 @@ pub(crate) fn deb_url(upstream: &MockUpstream) -> String {
 pub(crate) fn test_partial_path(
     cache_dir: impl AsRef<Path>,
     upstream: &MockUpstream,
-    debname: &str,
+    cache_name: &str,
 ) -> PathBuf {
     // Mirror is "127.0.0.1:{port}" with path "debian"
-    // Cache dir structure: {cache_dir}/127.0.0.1:{port}/debian/tmp/{debname}.partial
+    // Cache dir structure: {cache_dir}/127.0.0.1:{port}/debian/tmp/{cache_name}.partial
     cache_dir
         .as_ref()
         .join(upstream.cache_rel("debian/tmp"))
-        .join(format!("{debname}.partial"))
+        .join(format!("{cache_name}.partial"))
 }
 
 /// Seed a synced `.partial` at the deterministic resume path and return it.
@@ -1308,12 +1308,12 @@ pub(crate) fn test_partial_path(
 pub(crate) fn seed_partial(
     server: &TestServer,
     upstream: &MockUpstream,
-    debname: &str,
+    cache_name: &str,
     data: &[u8],
     etag: Option<&str>,
 ) -> PathBuf {
     server.expect_unaccounted_cache_files();
-    let path = test_partial_path(server.cache_dir(), upstream, debname);
+    let path = test_partial_path(server.cache_dir(), upstream, cache_name);
     std::fs::create_dir_all(path.parent().expect("partial path has a parent"))
         .expect("create partial dir");
     std::fs::write(&path, data).expect("write partial");

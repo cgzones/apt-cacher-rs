@@ -43,7 +43,7 @@ pub(crate) enum Subject {
         size: Option<u64>,
         role: Role,
         /// A 206 delivery.
-        partial: bool,
+        ranged: bool,
     },
     /// A relay; no DB row.
     Relay {
@@ -69,7 +69,7 @@ impl Subject {
                 mechanism: _,
                 size: _,
                 role: _,
-                partial: _,
+                ranged: _,
             } => &conn_details.client,
             Self::Relay {
                 host: _,
@@ -187,7 +187,7 @@ impl<B: Body<Error = DeliveryFailure>> Drop for AccountedBody<B> {
                 mechanism,
                 size,
                 role,
-                partial,
+                ranged,
             } => {
                 mechanism.bytes_served().increment_by(transferred);
                 // hyper stops polling once the promised Content-Length is
@@ -202,7 +202,7 @@ impl<B: Body<Error = DeliveryFailure>> Drop for AccountedBody<B> {
                 let outcome = ServeOutcome {
                     size: size.unwrap_or(transferred),
                     transferred,
-                    partial,
+                    ranged,
                     elapsed,
                     end,
                 };
@@ -262,7 +262,7 @@ mod tests {
             mechanism: Mechanism::Channel,
             size,
             role: Role::Joiner,
-            partial: false,
+            ranged: false,
         }
     }
 
@@ -392,7 +392,7 @@ mod tests {
                 mechanism: Mechanism::Channel,
                 size: Some(4),
                 role: Role::Joiner,
-                partial: false,
+                ranged: false,
             },
         );
         assert!(body.frame().await.unwrap().is_ok());

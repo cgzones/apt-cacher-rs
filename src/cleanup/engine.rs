@@ -23,9 +23,9 @@ use crate::{
     sqlite_error::SqlxErrorReport,
 };
 
-use crate::cleanup::fetch::{DebnameKind, FetchFailure, fetch_packages};
+use crate::cleanup::fetch::{FetchFailure, PackagesIndex, fetch_packages};
 use crate::cleanup::model::{
-    ByHashUnit, CleanupUnit, MetadataUnit, PackageTree, PartialsUnit, UNREFERENCED_KEEP_SPAN,
+    ByHashUnit, CleanupUnit, IndexUnit, PackageTree, PartialsUnit, UNREFERENCED_KEEP_SPAN,
 };
 use crate::cleanup::packages::{KeyMapper, ReduceContext, ReduceError, reduce_file_list};
 use crate::cleanup::partials::cleanup_tmp_dir;
@@ -33,7 +33,7 @@ use crate::cleanup::refs::{
     ByHashReferenceSet, active_origin_distributions, build_byhash_reference_set, byhash_dir_present,
 };
 use crate::cleanup::scan::{ScannedTree, remove_non_regular, scan_candidates};
-use crate::cleanup::sweep::{Retention, sweep_aged_metadata, sweep_candidates};
+use crate::cleanup::sweep::{Retention, sweep_aged_indexes, sweep_candidates};
 
 /// One mirror's cleanup result.
 pub(super) struct CleanupDone {
@@ -46,7 +46,7 @@ pub(super) struct CleanupDone {
 
 /// Cleanup counters, per sweep, unit, mirror or run.
 ///
-/// Checksum evictions are recorded as they happen, even if a later
+/// Checksum removals are recorded as they happen, even if a later
 /// index fails and the rest of the sweep is skipped.
 #[derive(Clone, Copy, Default)]
 pub(super) struct UnitStats {
@@ -58,7 +58,7 @@ pub(super) struct UnitStats {
     pub(super) removed_unreferenced: u64,
     /// Bytes of the regular files a `tmp/` reap unlinked (kept partials and
     /// foreign files). The quota counts them like cached files, so the
-    /// reconcile subtracts them, but they are not cache evictions: kept out
+    /// reconcile subtracts them, but they are not swept cache files: kept out
     /// of `removed`/`bytes_removed` and the metrics fed from those.
     pub(super) tmp_bytes_removed: u64,
     /// An incomplete sweep or any cache I/O failure marks the unit as one
@@ -194,7 +194,7 @@ async fn run_unit(unit: &CleanupUnit, ctx: &MirrorCtx<'_>) -> Result<UnitStats, 
     match unit {
         CleanupUnit::Packages(tree) => run_packages(tree, ctx).await,
         CleanupUnit::ByHash(unit) => run_byhash_unit(unit, ctx).await,
-        CleanupUnit::Metadata(unit) => Ok(run_metadata_unit(unit, ctx).await),
+        CleanupUnit::Index(unit) => Ok(run_index_unit(unit, ctx).await),
         CleanupUnit::Partials(unit) => Ok(run_partials_unit(unit, ctx).await),
     }
 }
@@ -220,21 +220,18 @@ async fn run_partials_unit(unit: &PartialsUnit, ctx: &MirrorCtx<'_>) -> UnitStat
     }
 }
 
-/// Age out stale index metadata. Runs before this mirror's by-hash units, so
+/// Age out stale indexes. Runs before this mirror's by-hash units, so
 /// a stale `Release` freed now unpins its digests this cycle.
-async fn run_metadata_unit(unit: &MetadataUnit, ctx: &MirrorCtx<'_>) -> UnitStats {
+async fn run_index_unit(unit: &IndexUnit, ctx: &MirrorCtx<'_>) -> UnitStats {
     let mirror = ctx.mirror;
 
-    debug!(
-        "Sweeping aged index metadata for mirror {mirror} in {}",
-        unit.root
-    );
+    debug!("Sweeping aged indexes for mirror {mirror} in {}", unit.root);
 
-    let swept = sweep_aged_metadata(&ctx.config.cache_directory, unit, ctx.now, mirror).await;
+    let swept = sweep_aged_indexes(&ctx.config.cache_directory, unit, ctx.now, mirror).await;
 
     if swept.removed > 0 {
         info!(
-            "Removed {} stale index metadata files for mirror {mirror} ({})",
+            "Removed {} stale index files for mirror {mirror} ({})",
             swept.removed,
             HumanFmt::Size(swept.bytes_removed),
         );
@@ -252,7 +249,7 @@ async fn run_metadata_unit(unit: &MetadataUnit, ctx: &MirrorCtx<'_>) -> UnitStat
 async fn run_byhash_unit(unit: &ByHashUnit, ctx: &MirrorCtx<'_>) -> Result<UnitStats, Logged> {
     let mirror = ctx.mirror;
     let layout = unit.layout;
-    let cache_root = &ctx.config.cache_directory;
+    let cache_dir = &ctx.config.cache_directory;
 
     // Skip the Release reads for a mirror without a by-hash tree (the common
     // case).
@@ -260,7 +257,7 @@ async fn run_byhash_unit(unit: &ByHashUnit, ctx: &MirrorCtx<'_>) -> Result<UnitS
         return Ok(UnitStats::default());
     }
 
-    // The on-disk `Release` set that defines "referenced" is the metadata
+    // The on-disk `Release` set that defines "referenced" is the index
     // tree the by-hash directory sits in. Structured trees gate reference mode
     // on the complete active-origin distribution set (an unread origin set
     // forces age mode); flat trees have a single root Release.
@@ -274,9 +271,9 @@ async fn run_byhash_unit(unit: &ByHashUnit, ctx: &MirrorCtx<'_>) -> Result<UnitS
     // `None` means age mode for the whole tree.
     let reference = match expected_dists {
         Some(expected_dists) => {
-            let release_dir = CachePaths::new(cache_root).entry_dir(release_layout, mirror.site());
+            let release_dir = CachePaths::new(cache_dir).entry_dir(release_layout, mirror.site());
             build_byhash_reference_set(
-                cache_root,
+                cache_dir,
                 &release_dir,
                 layout,
                 &expected_dists,
@@ -287,7 +284,7 @@ async fn run_byhash_unit(unit: &ByHashUnit, ctx: &MirrorCtx<'_>) -> Result<UnitS
         None => None,
     };
 
-    let mut stats = sweep_byhash_dir(cache_root, unit, reference.as_ref(), ctx.now, mirror).await?;
+    let mut stats = sweep_byhash_dir(cache_dir, unit, reference.as_ref(), ctx.now, mirror).await?;
     stats.failed |= reference_failed;
 
     info!(
@@ -313,7 +310,7 @@ static BYHASH_WALK: WalkContext = WalkContext {
 /// period for unreferenced digests. Use the backstop for everything else,
 /// including unclassifiable names and incomplete Release sets.
 async fn sweep_byhash_dir(
-    cache_root: &Path,
+    cache_dir: &Path,
     unit: &ByHashUnit,
     reference: Option<&ByHashReferenceSet>,
     now: SystemTime,
@@ -323,7 +320,7 @@ async fn sweep_byhash_dir(
     let mut referenced_kept = 0u64;
     let mut failed = false;
 
-    let mut walker = Walker::below(cache_root, &unit.root, &BYHASH_WALK, ());
+    let mut walker = Walker::below(cache_dir, &unit.root, &BYHASH_WALK, ());
 
     while let Some(entry) = walker.next().await {
         match entry.kind() {
@@ -375,7 +372,7 @@ async fn sweep_byhash_dir(
 }
 
 /// Reconcile a single package tree. The owner stays fixed even when a
-/// parent mirror supplies an index: checksum evictions must invalidate the
+/// parent mirror supplies an index: checksum removals must invalidate the
 /// cached package under its own mirror and layout.
 struct PackageCleanup<'a> {
     ctx: &'a MirrorCtx<'a>,
@@ -473,10 +470,10 @@ impl<'a> PackageCleanup<'a> {
         &mut self,
         source: &Mirror,
         base_uri: &str,
-        debname: DebnameKind<'_>,
+        cache_name: PackagesIndex<'_>,
         keymap: KeyMapper<'_>,
     ) -> Result<(), IndexError> {
-        let index = fetch_packages(source, base_uri, &debname, self.ctx.appstate)
+        let index = fetch_packages(source, base_uri, &cache_name, self.ctx.appstate)
             .await
             .map_err(IndexError::Fetch)?;
         let mut ctx = ReduceContext {
@@ -503,12 +500,13 @@ impl<'a> PackageCleanup<'a> {
         keymap: KeyMapper<'_>,
     ) -> Result<(), IndexError> {
         for origin in active {
-            let debname = DebnameKind::OriginScoped {
+            let cache_name = PackagesIndex::OriginScoped {
                 distribution: &origin.distribution,
                 component: &origin.component,
                 architecture: &origin.architecture,
             };
-            self.reduce(source, &origin.uri(), debname, keymap).await?;
+            self.reduce(source, &origin.uri(), cache_name, keymap)
+                .await?;
             if self.candidates.is_empty() {
                 break;
             }
@@ -561,7 +559,7 @@ impl<'a> PackageCleanup<'a> {
         }
     }
 
-    /// A complete structured archive index is authoritative for a hybrid
+    /// A complete archive-root index is authoritative for a hybrid
     /// pool. Otherwise check both the flat parent and the local index.
     async fn reconcile_flat(&mut self) -> Sweep<'a> {
         let mirror = self.ctx.mirror;
@@ -601,7 +599,7 @@ impl<'a> PackageCleanup<'a> {
             source.format_authority(),
             source.path()
         );
-        self.reduce(source, &uri, DebnameKind::Flat, keymap).await
+        self.reduce(source, &uri, PackagesIndex::Flat, keymap).await
     }
 
     /// Gitea/Forgejo pools such as `.../pool/<dist>/<comp>` reference flat
@@ -1091,7 +1089,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn byhash_sweep_does_not_count_a_removed_symlink_as_eviction() {
+    async fn byhash_sweep_does_not_count_a_removed_symlink_as_swept() {
         let dir = tempfile::tempdir().expect("tempdir");
         let link = dir.path().join(hex_encode(&[0x0au8; 32]));
         std::os::unix::fs::symlink("/nonexistent", &link).expect("symlink");

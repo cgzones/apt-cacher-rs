@@ -182,7 +182,7 @@ fn combine_conditions<'a>(values: impl Iterator<Item = &'a [u8]>) -> Option<Cow<
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ServeParams {
     Full { length: u64 },
-    Partial(crate::http_range::ContentRange),
+    Ranged(crate::http_range::ContentRange),
 }
 
 /// The client's `Range` is syntactically valid but no byte of the
@@ -205,7 +205,7 @@ impl ServeParams {
     ) -> Result<Self, RangeNotSatisfiable> {
         match parsed {
             Some(ParsedRange::NotSatisfiable) => Err(RangeNotSatisfiable),
-            Some(ParsedRange::Satisfiable(range)) => Ok(Self::Partial(range)),
+            Some(ParsedRange::Satisfiable(range)) => Ok(Self::Ranged(range)),
             Some(ParsedRange::Invalid | ParsedRange::IfRangeFailed) | None => {
                 Ok(Self::full(file_size))
             }
@@ -215,27 +215,27 @@ impl ServeParams {
     pub(crate) const fn content_start(&self) -> u64 {
         match self {
             Self::Full { .. } => 0,
-            Self::Partial(range) => range.start(),
+            Self::Ranged(range) => range.start(),
         }
     }
 
     pub(crate) fn content_length(&self) -> u64 {
         match self {
             Self::Full { length } => *length,
-            Self::Partial(range) => range.span().get(),
+            Self::Ranged(range) => range.span().get(),
         }
     }
 
     pub(crate) const fn content_range(&self) -> Option<crate::http_range::ContentRange> {
         match self {
             Self::Full { .. } => None,
-            Self::Partial(range) => Some(*range),
+            Self::Ranged(range) => Some(*range),
         }
     }
 
     #[must_use]
-    pub(crate) fn is_partial(&self) -> bool {
-        matches!(self, Self::Partial(_))
+    pub(crate) fn is_ranged(&self) -> bool {
+        matches!(self, Self::Ranged(_))
     }
 
     /// One past the last representation byte to send.
@@ -482,10 +482,10 @@ mod tests {
             range: Some("bytes=100-199"),
             ..RangeRequestHeaders::default()
         };
-        let params = ServeParams::Partial(
+        let params = ServeParams::Ranged(
             crate::http_range::parse_content_range("bytes 100-199/1000").expect("valid range"),
         );
-        assert!(params.is_partial());
+        assert!(params.is_ranged());
         assert_eq!(params.content_start(), 100);
         assert_eq!(params.content_length(), 100);
         assert_eq!(
@@ -526,7 +526,7 @@ mod tests {
         assert!(
             matches!(
                 &plan,
-                ServePlan::Serve(ServeParams::Partial(range)) if range.start() == 500 && range.span().get() == 500
+                ServePlan::Serve(ServeParams::Ranged(range)) if range.start() == 500 && range.span().get() == 500
             ),
             "expected 206, got {plan:?}"
         );
@@ -695,7 +695,7 @@ mod tests {
         };
         assert!(matches!(
             info(None).plan(SIZE, &exact, &local_client()),
-            ServePlan::Serve(ServeParams::Partial(_))
+            ServePlan::Serve(ServeParams::Ranged(_))
         ));
         let later = RangeRequestHeaders {
             if_range: Some("Sun, 06 Nov 1994 08:49:38 GMT"),
@@ -707,7 +707,7 @@ mod tests {
     #[test]
     fn from_parsed_resolves_each_outcome() {
         assert_eq!(ServeParams::from_parsed(None, 7), Ok(ServeParams::full(7)));
-        assert!(!ServeParams::full(7).is_partial());
+        assert!(!ServeParams::full(7).is_ranged());
         assert_eq!(
             ServeParams::from_parsed(Some(ParsedRange::IfRangeFailed), 7),
             Ok(ServeParams::full(7))
@@ -720,7 +720,7 @@ mod tests {
             ServeParams::from_parsed(Some(ParsedRange::NotSatisfiable), 7),
             Err(RangeNotSatisfiable)
         );
-        let partial = ServeParams::from_parsed(
+        let ranged = ServeParams::from_parsed(
             Some(ParsedRange::Satisfiable(
                 crate::http_range::parse_content_range("bytes 2-4/7").expect("valid range"),
             )),
@@ -728,12 +728,12 @@ mod tests {
         )
         .expect("satisfiable");
         assert_eq!(
-            partial,
-            ServeParams::Partial(
+            ranged,
+            ServeParams::Ranged(
                 crate::http_range::parse_content_range("bytes 2-4/7").expect("valid range")
             )
         );
-        assert!(partial.is_partial());
+        assert!(ranged.is_ranged());
     }
 
     #[test]
@@ -790,9 +790,9 @@ mod tests {
         let whole = ServeParams::full(SIZE);
         assert_eq!(whole.content_end(), SIZE);
 
-        let partial = ServeParams::Partial(
+        let ranged = ServeParams::Ranged(
             crate::http_range::parse_content_range("bytes 100-199/1000").expect("valid range"),
         );
-        assert_eq!(partial.content_end(), 200);
+        assert_eq!(ranged.content_end(), 200);
     }
 }

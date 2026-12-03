@@ -74,9 +74,9 @@ pub(super) struct CompletionBytes {
 pub(super) struct Served {
     /// The response's `Content-Length`.
     pub(super) bytes: u64,
-    /// Whether that response was a `206`; the `partial` flag of the
+    /// Whether that response was a `206`; the `partial` column of the
     /// `Delivery` row.
-    pub(super) partial: bool,
+    pub(super) ranged: bool,
 }
 
 /// What became of the client a completed download was fetched for: a
@@ -118,10 +118,10 @@ impl CacheTarget {
             .run(Consequence::Abandon, async |_barrier| writer.finish().await)
             .await
             .map_err(FailedDownload::into_reported)?;
-        let tempfile = FinishedCacheFile::from_writer(drained);
+        let download_file = FinishedCacheFile::from_writer(drained);
         let rbarrier = dbarrier.begin_rename();
         Ok(CommitTail {
-            tempfile,
+            download_file,
             dest_path,
             rbarrier,
             conn_details,
@@ -136,7 +136,7 @@ impl CacheTarget {
 /// task: what [`CacheTarget::begin_rename`] leaves to do.
 #[must_use = "the download is only committed once the tail is spawned, finished or committed"]
 pub(super) struct CommitTail {
-    tempfile: FinishedCacheFile,
+    download_file: FinishedCacheFile,
     dest_path: CachePath,
     rbarrier: RenameBarrier,
     conn_details: ConnectionDetails,
@@ -241,7 +241,7 @@ impl CommitTail {
     /// Nothing bounds how many of these run at once, deliberately: the slot
     /// this download held went back in `begin_rename`, so a burst of
     /// simultaneous completions can queue an unbounded number of tails, each
-    /// holding an open temp-file fd, a `TempPath` and a `QuotaReservation`
+    /// holding an open download-file fd, a `DownloadPath` and a `QuotaReservation`
     /// until its `fsync` + verify + rename drains. The hyper backend has the
     /// same exposure, and capping it would only push the wait back onto
     /// whatever holds the cap.
@@ -291,7 +291,7 @@ impl CommitTail {
     /// later resume.
     async fn commit(self) -> Option<Committed> {
         let Self {
-            tempfile,
+            download_file,
             dest_path,
             rbarrier,
             conn_details,
@@ -299,7 +299,7 @@ impl CommitTail {
             bytes,
             start,
         } = self;
-        let committed = rbarrier.commit(tempfile, dest_path).await;
+        let committed = rbarrier.commit(download_file, dest_path).await;
         let elapsed = start.elapsed();
         if committed.is_err() {
             return None;
@@ -307,7 +307,7 @@ impl CommitTail {
 
         let cmd = DatabaseCommand::Transfer(DbCmdTransfer {
             mirror: conn_details.mirror.clone(),
-            debname: conn_details.debname.clone(),
+            cache_name: conn_details.cache_name.clone(),
             size: bytes.total.get(),
             elapsed,
             client_ip: conn_details.client.ip(),
@@ -388,13 +388,13 @@ impl Committed {
         mirror_perf::record_throughput(&conn_details, bytes.upstream, rates.body_window());
         log_splice_completion(&conn_details, conn_label, rates, bytes, &client);
 
-        if let CompletionClient::Served(Served { bytes: _, partial }) = client {
+        if let CompletionClient::Served(Served { bytes: _, ranged }) = client {
             let cmd = DatabaseCommand::Transfer(DbCmdTransfer {
                 mirror: conn_details.mirror,
-                debname: conn_details.debname,
+                cache_name: conn_details.cache_name,
                 size: bytes.total.get(),
                 elapsed,
-                kind: TransferKind::Delivery { partial },
+                kind: TransferKind::Delivery { ranged },
                 client_ip: conn_details.client.ip(),
             });
             send_db_command(cmd).await;
@@ -427,7 +427,7 @@ fn log_splice_completion(
         // With the `{volatile}file` below this is the test sync point
         // "Served and cached file" (`tests/integration/`); keep the wording
         // stable.
-        CompletionClient::Served(Served { bytes, partial: _ }) => (
+        CompletionClient::Served(Served { bytes, ranged: _ }) => (
             "Served and cached",
             Some(rate_log::client_segment(*bytes, rates.client_window())),
         ),
@@ -462,7 +462,7 @@ fn log_splice_completion(
     });
     info!(
         "{event} {volatile}file {} from mirror {}{} for client {} in {} via splice{conn_label} ({segments}){resume}{failure}",
-        conn_details.debname,
+        conn_details.cache_name,
         conn_details.mirror,
         conn_details.alias_suffix(),
         conn_details.client,
@@ -517,7 +517,7 @@ mod tests {
 
     const SERVED: Served = Served {
         bytes: 42,
-        partial: false,
+        ranged: false,
     };
 
     fn rates() -> RateTimestamps {

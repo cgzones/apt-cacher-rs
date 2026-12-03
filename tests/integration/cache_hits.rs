@@ -18,7 +18,7 @@ use crate::testbed::*;
 fn double_slash_release_cache_hit() {
     // Client `sources.list` with a trailing-slash mirror URI emits
     // `/debian//dists/...`.  After normalisation the parser finds the
-    // existing cache entry under the un-doubled flat debname.
+    // existing cache entry under the un-doubled flat cache name.
     let server = TestServer::start();
     let content = b"Codename: bookworm\nFakeRelease\n";
     server.seed_cache("deb.debian.invalid/debian/dists/bookworm_Release", content);
@@ -506,13 +506,13 @@ fn multiple_aliases_resolve_to_same_cache() {
 //
 // Flat repos serve apt resources directly under a base directory, without the
 // dists/<dist>/<comp>/binary-<arch>/ and pool/main/<l>/<pkg>/ hierarchies.
-// Cache layout: {cache}/{host}/flat/{mirror_path}/{filename} for metadata and
+// Cache layout: {cache}/{host}/flat/{mirror_path}/{filename} for indexes and
 // pool data, and {host}/flat/{mirror_path}/by-hash/{hex} for by-hash.  The
 // URL path becomes the on-disk path verbatim under the host-level `flat/`
 // anchor — no registry, no flat-base resolution.
 
-/// The host-anchored flat layout: metadata, pool debs and by-hash entries all
-/// land at `<host>/flat/<url path>` verbatim. The metadata cases assert the
+/// The host-anchored flat layout: indexes, pool debs and by-hash entries all
+/// land at `<host>/flat/<url path>` verbatim. The index cases assert the
 /// 304 an `If-Modified-Since` in the future must produce for a fresh entry.
 #[test]
 fn flat_repository_cache_hits() {
@@ -801,7 +801,7 @@ fn directory_at_the_commit_destination_counts_as_non_regular() {
     // The body streams out whole either way; only the commit fails.
     drop(download.join().expect("client thread"));
 
-    server.expect_log("Failed to rename temp file", Duration::from_secs(10));
+    server.expect_log("Failed to rename download file", Duration::from_secs(10));
     let page = dashboard(&server);
     assert_eq!(
         metric_cell(&page, "Non-Regular Files"),

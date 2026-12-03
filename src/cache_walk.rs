@@ -263,14 +263,14 @@ pub(crate) struct Walker<T> {
 
 impl<T: Copy + Send> Walker<T> {
     /// Prepare a walk of `root`, a directory below the trusted `base` (the
-    /// cache root, a host directory) that may be absent and is refused when
+    /// cache directory, a host directory) that may be absent and is refused when
     /// reached through anything but directories ([`Walker::confined_to`]).
     #[must_use]
     pub(crate) fn below(base: &Path, root: &Path, ctx: &'static WalkContext, root_tag: T) -> Self {
         Self::new(root, ctx, OnMissing::Tolerate, root_tag).confined_to(base)
     }
 
-    /// Prepare a walk of `root`, the cache root itself.
+    /// Prepare a walk of `root`, the cache directory itself.
     #[must_use]
     pub(crate) fn new(
         root: &Path,

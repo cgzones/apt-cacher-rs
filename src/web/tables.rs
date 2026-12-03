@@ -37,7 +37,7 @@ use crate::{
 
 use super::{
     fmt::{Count, FmtLastSeenHealth, Freshness, HtmlEscape, Level, Nonzero, RelTime, as_size},
-    footprint::{Footprint, plan_footprints, walk_footprint},
+    footprint::{DiskFootprint, plan_footprints, walk_footprint},
     table::{Table, tr, when, write_section_error},
 };
 
@@ -74,7 +74,7 @@ pub(super) struct DirStats {
     pub(super) byhash_files: usize,
     pub(super) deb_files: usize,
     /// Every file that is not a `.deb`, by-hash entries included.
-    pub(super) metadata_files: usize,
+    pub(super) other_files: usize,
     max_file_size: u64,
     pub(super) oldest_mtime: Option<SystemTime>,
     pub(super) newest_mtime: Option<SystemTime>,
@@ -82,7 +82,7 @@ pub(super) struct DirStats {
 
 impl DirStats {
     fn files(self) -> usize {
-        self.deb_files + self.metadata_files
+        self.deb_files + self.other_files
     }
 
     pub(super) fn add_file(&mut self, name: &OsStr, metadata: &Metadata, in_byhash: bool) {
@@ -95,7 +95,7 @@ impl DirStats {
         if name.to_str().is_some_and(is_deb_package) {
             self.deb_files += 1;
         } else {
-            self.metadata_files += 1;
+            self.other_files += 1;
         }
         if let Ok(mtime) = metadata.modified() {
             self.oldest_mtime = merge_min(self.oldest_mtime, Some(mtime));
@@ -108,7 +108,7 @@ impl DirStats {
             size,
             byhash_files,
             deb_files,
-            metadata_files,
+            other_files,
             max_file_size,
             oldest_mtime,
             newest_mtime,
@@ -117,7 +117,7 @@ impl DirStats {
         self.size += size;
         self.byhash_files += byhash_files;
         self.deb_files += deb_files;
-        self.metadata_files += metadata_files;
+        self.other_files += other_files;
         self.max_file_size = self.max_file_size.max(max_file_size);
         self.oldest_mtime = merge_min(self.oldest_mtime, oldest_mtime);
         self.newest_mtime = merge_max(self.newest_mtime, newest_mtime);
@@ -135,7 +135,7 @@ fn merge_max(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime>
 #[derive(Clone)]
 struct CachedStats {
     at: Instant,
-    footprint: Footprint,
+    footprint: DiskFootprint,
     stats: DirStats,
 }
 
@@ -162,7 +162,7 @@ static DIR_STATS_CACHE: LazyLock<DirStatsCache> =
 /// one that still counts its files: a row that gains a nested mirror changes
 /// footprint, and so does one whose directory a refresh for an older mirror
 /// list published.
-fn fresh_dir_stats(cached: Option<&CachedStats>, footprint: &Footprint) -> Option<DirStats> {
+fn fresh_dir_stats(cached: Option<&CachedStats>, footprint: &DiskFootprint) -> Option<DirStats> {
     cached
         .filter(|c| c.at.elapsed().as_secs() < DIR_STATS_TTL_SECS && c.footprint == *footprint)
         .map(|c| c.stats)
@@ -177,8 +177,8 @@ fn fresh_dir_stats(cached: Option<&CachedStats>, footprint: &Footprint) -> Optio
 /// reads its result.
 async fn cached_dir_stats<F>(
     key: &Path,
-    footprint: Footprint,
-    walk: impl FnOnce(Footprint) -> F + Send + 'static,
+    footprint: DiskFootprint,
+    walk: impl FnOnce(DiskFootprint) -> F + Send + 'static,
 ) -> DirStats
 where
     F: Future<Output = DirStats> + Send + 'static,
@@ -578,7 +578,7 @@ const MIRROR_HEALTH_HEADERS: [&str; 4] = [
     "<span title=\"Downloads aborted because a body read timed out (http_timeout) or the mirror fell below min_download_rate over rate_check_timeframe.\">Timeouts / Slow</span> <span class=\"scope\">since start</span>",
 ];
 
-const MIRROR_INDEX_HEADER: &str = "<span title=\"Age of this mirror's newest known Release/InRelease at its latest confirmation across all distributions. A frozen release pocket beside a syncing -updates is fine; a distribution no longer requested cannot freeze the age, and an idle mirror keeps its last reading. Over two weeks is a notice once the mirror served that newest index this old: it has likely stopped syncing; report it to the mirror's operator or switch to another mirror (a vendor repository that rarely publishes reads this way too). Over two weeks only because the distribution carrying the newest index was not requested since reads unconfirmed: that distribution may well have moved on. A distribution served past its Valid-Until warns: apt refuses that index. Hover a cell for each distribution's age when it was served. Needs verify_checksums, whose ingest reads the index.\">Newest Index</span> <span class=\"scope\">since start</span>";
+const MIRROR_INDEX_HEADER: &str = "<span title=\"Age of this mirror's newest known Release/InRelease at its latest confirmation across all distributions. A frozen release pocket beside a syncing -updates is fine; a distribution no longer requested cannot freeze the age, and an idle mirror keeps its last reading. Over two weeks is a notice once the mirror served that newest index this old: it has likely stopped syncing; report it to the mirror's operator or switch to another mirror (a vendor repository that rarely publishes reads this way too). Over two weeks only because the distribution carrying the newest index was not requested since reads unconfirmed: that distribution may well have moved on. A distribution served past its Valid-Until warns: apt refuses that index. Hover a cell for each distribution's age when it was served. Needs verify_checksums, whose ingest reads the index.\">Newest Release</span> <span class=\"scope\">since start</span>";
 
 const MIRROR_PERF_HEADERS: [&str; 2] = [
     "<span title=\"From the start of the upstream attempt that answered (its TCP and TLS connect included when no pooled connection was reused) to its parsed response head, for cached fetches answered with a body or a 304: the latest, and the longest since start. Warns when the longest passed half of http_timeout: the mirror came close to timing out; compare mirrors and switch to a closer or less loaded one.\">Time to First Byte</span> <span class=\"scope\">since start</span>",
@@ -724,7 +724,7 @@ pub(super) async fn build_mirror_table(
             "Cache Efficiency",
             "Disk Space",
             "Avg / Max Size",
-            "Debs / Metadata",
+            "Debs / Other files",
             MIRROR_HEALTH_HEADERS[0],
             MIRROR_HEALTH_HEADERS[1],
             MIRROR_HEALTH_HEADERS[2],
@@ -810,7 +810,7 @@ pub(super) async fn build_mirror_table(
             format_args!(
                 "{} / {}",
                 Count::len(stats.deb_files),
-                Count::len(stats.metadata_files)
+                Count::len(stats.other_files)
             ) => Some(stats.deb_files),
         );
         health_cells(&mut table, mirror_health);
@@ -847,10 +847,10 @@ pub(super) async fn build_mirror_table(
             ),
             Some(key),
         );
-        // From Last Seen to Debs / Metadata.
+        // From Last Seen to Debs / Other files.
         table.na_cells(9);
         health_cells(&mut table, mirror_health);
-        // Time to First Byte, Throughput and Newest Index: never answered,
+        // Time to First Byte, Throughput and Newest Release: never answered,
         // so never measured.
         table.na_cells(3);
         table.end_row();
@@ -1116,7 +1116,7 @@ pub(super) fn render_top_packages_table(
     for pkg in packages {
         let pkg_size = as_size(pkg.package_size);
         table.start_row();
-        table.cell(HtmlEscape(&pkg.debname));
+        table.cell(HtmlEscape(&pkg.cache_name));
         if matches!(view, TopPackagesView::BySize) {
             let total = as_size(pkg.total_delivered);
             table.cell_keyed(HumanFmt::Size(total), Some(total));
@@ -1147,7 +1147,7 @@ mod tests {
 
     fn counted_walk(
         walks: &Arc<std::sync::atomic::AtomicUsize>,
-    ) -> impl FnOnce(Footprint) -> std::pin::Pin<Box<dyn Future<Output = DirStats> + Send>>
+    ) -> impl FnOnce(DiskFootprint) -> std::pin::Pin<Box<dyn Future<Output = DirStats> + Send>>
     + Send
     + 'static {
         let walks = Arc::clone(walks);
@@ -1171,7 +1171,7 @@ mod tests {
         let walks = Arc::new(AtomicUsize::new(0));
         let results = futures_util::future::join_all(
             std::iter::repeat_with(|| {
-                cached_dir_stats(dir, Footprint::default(), counted_walk(&walks))
+                cached_dir_stats(dir, DiskFootprint::default(), counted_walk(&walks))
             })
             .take(5),
         )
@@ -1192,7 +1192,7 @@ mod tests {
         let walk_count = Arc::clone(&walks);
         let mut load = Box::pin(cached_dir_stats(
             dir,
-            Footprint::default(),
+            DiskFootprint::default(),
             move |_| async move {
                 walk_count.fetch_add(1, Ordering::SeqCst);
                 started_tx.send(()).expect("caller waits for the walk");
@@ -1213,7 +1213,7 @@ mod tests {
         release
             .send(())
             .expect("cancelled caller left the walk alive");
-        let stats = cached_dir_stats(dir, Footprint::default(), counted_walk(&walks)).await;
+        let stats = cached_dir_stats(dir, DiskFootprint::default(), counted_walk(&walks)).await;
         assert_eq!(stats.files(), 7);
         assert_eq!(
             walks.load(Ordering::SeqCst),
@@ -1229,8 +1229,8 @@ mod tests {
 
         let dir = Path::new("a_changed_footprint_is_walked_again_before_the_ttl");
         let walks = Arc::new(AtomicUsize::new(0));
-        let before = Footprint::with_host_dir("before");
-        let after = Footprint::with_host_dir("after");
+        let before = DiskFootprint::with_host_dir("before");
+        let after = DiskFootprint::with_host_dir("after");
         for (footprint, expected_walks) in [(&before, 1), (&before, 1), (&after, 2), (&after, 2)] {
             cached_dir_stats(dir, footprint.clone(), counted_walk(&walks)).await;
             assert_eq!(walks.load(Ordering::SeqCst), expected_walks);
@@ -1251,7 +1251,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let old = tokio::spawn(cached_dir_stats(
             dir,
-            Footprint::with_host_dir("old"),
+            DiskFootprint::with_host_dir("old"),
             move |_| async move {
                 started_tx.send(()).expect("test waits for the walk");
                 released.await.expect("test releases the walk");
@@ -1264,7 +1264,7 @@ mod tests {
         started.await.expect("old walk started");
         let mut new = std::pin::pin!(cached_dir_stats(
             dir,
-            Footprint::with_host_dir("new"),
+            DiskFootprint::with_host_dir("new"),
             counted_walk(&walks),
         ));
         assert!(
@@ -1404,7 +1404,7 @@ mod tests {
             size: 300,
             byhash_files: 1,
             deb_files: 2,
-            metadata_files: 1,
+            other_files: 1,
             max_file_size: 200,
             oldest_mtime: Some(at(50)),
             newest_mtime: Some(at(80)),
@@ -1414,7 +1414,7 @@ mod tests {
             size: 10,
             byhash_files: 0,
             deb_files: 0,
-            metadata_files: 1,
+            other_files: 1,
             max_file_size: 10,
             oldest_mtime: None,
             newest_mtime: None,
@@ -1423,7 +1423,7 @@ mod tests {
             size: 1000,
             byhash_files: 2,
             deb_files: 0,
-            metadata_files: 2,
+            other_files: 2,
             max_file_size: 900,
             oldest_mtime: Some(at(20)),
             newest_mtime: Some(at(70)),
@@ -1433,8 +1433,8 @@ mod tests {
         assert_eq!(acc.size, 1310);
         assert_eq!(acc.byhash_files, 3);
         assert_eq!(acc.deb_files, 2);
-        assert_eq!(acc.metadata_files, 4);
-        assert_eq!(acc.deb_files + acc.metadata_files, acc.files());
+        assert_eq!(acc.other_files, 4);
+        assert_eq!(acc.deb_files + acc.other_files, acc.files());
         assert_eq!(acc.max_file_size, 900);
         assert_eq!(acc.oldest_mtime, Some(at(20)));
         assert_eq!(acc.newest_mtime, Some(at(80)));

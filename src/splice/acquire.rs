@@ -17,7 +17,7 @@ use crate::mirror_perf::HeadTiming;
 use crate::partial_file;
 use crate::precise_instant::PreciseInstant;
 use crate::scheme_cache::SchemeDecision;
-use crate::upstream_head::{BodyFraming, RejectGates, RejectReason};
+use crate::upstream_head::{BodyFraming, RejectGates, ResponseRejection};
 use crate::upstream_retry::RetryStop;
 use crate::uri_authority;
 use crate::{
@@ -440,7 +440,7 @@ pub(super) async fn follow_redirect(
         warn_once_or_info!(
             "{prefix} upstream {} answered {status} for {} without a Location header; not following the redirect",
             conn_details.mirror,
-            conn_details.debname
+            conn_details.cache_name
         );
         return Ok((exchange, None));
     };
@@ -459,7 +459,7 @@ pub(super) async fn follow_redirect(
         warn_once_or_info!(
             "{prefix} upstream {} sent {status} for {} with relative Location `{}`; not following the redirect and not caching the response",
             conn_details.mirror,
-            conn_details.debname,
+            conn_details.cache_name,
             moved_uri.path().escape_debug()
         );
         return Ok((exchange, None));
@@ -479,7 +479,7 @@ pub(super) async fn follow_redirect(
                 "{prefix} upstream {} sent an invalid redirect port for host `{}` ({err}) on {status} for {}; not following the redirect",
                 conn_details.mirror,
                 moved_authority.host().escape_debug(),
-                conn_details.debname
+                conn_details.cache_name
             );
             return Ok((exchange, None));
         }
@@ -498,7 +498,7 @@ pub(super) async fn follow_redirect(
             warn_once_or_info!(
                 "{prefix} upstream {} sent {status} for {} with an invalid redirect host `{}` ({err}); not following the redirect and not caching the response",
                 conn_details.mirror,
-                conn_details.debname,
+                conn_details.cache_name,
                 moved_host.escape_debug()
             );
             return Ok((exchange, None));
@@ -599,7 +599,7 @@ pub(super) async fn follow_redirect(
 }
 
 /// Log the planner's refusal of an upstream response.
-pub(super) fn warn_upstream_reject(reason: RejectReason, conn_details: &ConnectionDetails) {
+pub(super) fn warn_upstream_reject(reason: ResponseRejection, conn_details: &ConnectionDetails) {
     /// One gate per reason: a mirror tripping `max_object_size` must not
     /// mute the first genuine protocol violation.
     static GATES: RejectGates = RejectGates::new();
@@ -608,7 +608,7 @@ pub(super) fn warn_upstream_reject(reason: RejectReason, conn_details: &Connecti
         GATES.for_reason(reason),
         format_args!(
             "splice proxy: upstream response rejected for {} from mirror {}: {}; returning 502",
-            conn_details.debname,
+            conn_details.cache_name,
             conn_details.mirror,
             reason.detail()
         ),
@@ -767,7 +767,7 @@ mod tests {
         test_support::install_config(config);
         let mut details = test_support::connection_details("Packages");
         details.client = ClientInfo::new_cleanup();
-        details.resource_kind = crate::cache_layout::ResourceKind::FlatMetadata;
+        details.resource_kind = crate::cache_layout::ResourceKind::FlatIndex;
         details.upstream_host = WireHost::new("127.0.0.1").unwrap();
         details.mirror = Mirror::new(
             details.upstream_host.clone(),

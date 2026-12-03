@@ -12,7 +12,7 @@ use crate::xattr_helpers::{self, XattrValue};
 /// The on-disk identity a marker is bound to: inode, size and modification
 /// time, all taken from one stat.
 ///
-/// The inode catches a re-download (temp file + rename), the size and mtime
+/// The inode catches a re-download (download file + rename), the size and mtime
 /// an in-place rewrite through `write(2)`. Committed cache files are never
 /// re-timestamped (`fs_open::touch_volatile_mtime` only renews volatile
 /// indexes, which cleanup does not verify), and neither `rename(2)` nor an

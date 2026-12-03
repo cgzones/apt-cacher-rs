@@ -11,7 +11,7 @@ use super::{
     read_release_to_string,
 };
 use crate::{
-    cache_layout::{CacheLayout, dists_debname, dists_release_debname},
+    cache_layout::{CacheLayout, dists_cache_name, dists_release_cache_name},
     cache_paths::{CachePath, CachePaths},
     cleanup::{Verdict, verify_cache_file},
     config::Config,
@@ -287,7 +287,7 @@ impl RestorePass<'_> {
             let by_name = self.cache.entry_file(
                 CacheLayout::Dists,
                 self.mirror.site(),
-                Path::new(&dists_debname(
+                Path::new(&dists_cache_name(
                     self.distribution,
                     component,
                     architecture,
@@ -342,7 +342,7 @@ async fn freshest_release(
         let path = cache.entry_file(
             CacheLayout::Dists,
             mirror.site(),
-            Path::new(&dists_release_debname(distribution, leaf)),
+            Path::new(&dists_release_cache_name(distribution, leaf)),
         );
         // Most distributions cache only one of the two; a missing one is no failure,
         // an unreadable one is unusable.

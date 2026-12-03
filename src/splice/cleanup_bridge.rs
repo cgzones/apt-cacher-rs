@@ -24,7 +24,7 @@ use crate::integrity::note_cached_index_touch;
 use crate::limits::{VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
 use crate::log_once::{self, Logged};
 use crate::transfer_error::UpstreamError;
-use crate::upstream_head::{BodyFraming, RejectGates, RejectReason};
+use crate::upstream_head::{BodyFraming, RejectGates, ResponseRejection};
 use crate::{global_config, metrics, warn_once_or_info};
 
 use super::acquire::{UpstreamExchange, request_index};
@@ -129,7 +129,7 @@ pub(crate) async fn cleanup_index_fetch(
 /// Refuse an upstream response as the serving paths do: counted, logged, and
 /// a 502 that ends cleanup's format cascade.
 fn reject_upstream_response(
-    reason: RejectReason,
+    reason: ResponseRejection,
     conn_details: &ConnectionDetails,
 ) -> IndexAnswer<Vec<u8>> {
     /// One gate per reason, as in the serving paths.
@@ -140,7 +140,7 @@ fn reject_upstream_response(
         GATES.for_reason(reason),
         format_args!(
             "splice cleanup: upstream response rejected for {} from mirror {}: {}; returning 502",
-            conn_details.debname,
+            conn_details.cache_name,
             conn_details.mirror,
             reason.detail()
         ),
@@ -201,7 +201,7 @@ async fn cleanup_upstream_fetch(
     {
         // Dropping the unread exchange closes its connection.
         return Ok(reject_upstream_response(
-            RejectReason::Oversize { total: declared },
+            ResponseRejection::Oversize { total: declared },
             conn_details,
         ));
     }
@@ -228,7 +228,7 @@ async fn cleanup_upstream_fetch(
         .read_to_vec(upstream, &hdr_buf[hdr_end..], max_bytes)
         .await
         // An empty index is an upstream fault (see
-        // `RejectReason::ZeroContentLength`), whatever the framing: fail the
+        // `ResponseRejection::ZeroContentLength`), whatever the framing: fail the
         // fetch so cleanup skips the mirror instead of reconciling against an
         // empty reference set.
         .and_then(|body| {

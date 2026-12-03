@@ -1,7 +1,7 @@
 //! Every on-disk path below the cache directory.
 //!
 //! [`CachePaths`] is the only code that joins the layout directory names
-//! (`flat/`, `dists/`, `by-hash/`, `tmp/`) onto a cache root.
+//! (`flat/`, `dists/`, `by-hash/`, `tmp/`) onto a cache directory.
 //!
 //! # Layout
 //!
@@ -177,7 +177,7 @@ impl CachePath {
     }
 }
 
-/// Path derivation below one cache root.
+/// Path derivation below one cache directory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CachePaths<'a> {
     root: &'a Path,
@@ -201,7 +201,7 @@ impl<'a> CachePaths<'a> {
     }
 
     /// `{root}/.apt-cacher-rs.tmp/`: scratch space for volatile downloads, which are
-    /// written to a random temp file rather than a per-mirror `.partial`.
+    /// written to a scratch file rather than a per-mirror `.partial`.
     #[must_use]
     pub(crate) fn scratch_dir(self) -> CachePath {
         self.assemble([Some(Path::new(SUBDIR_SCRATCH))])
@@ -290,7 +290,7 @@ impl<'a> CachePaths<'a> {
         )
     }
 
-    /// [`Self::tmp_dir`] plus the `leaf` file name (`{debname}.partial`).
+    /// [`Self::tmp_dir`] plus the `leaf` file name (`{cache_name}.partial`).
     #[must_use]
     pub(crate) fn partial_file(
         self,

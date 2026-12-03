@@ -445,7 +445,7 @@ fn resume_survives_restart() {
     let partial_path = test_partial_path(server2.cache_dir(), &upstream, "resume_1.0_amd64.deb");
     assert!(
         partial_path.exists(),
-        "the restarted daemon must not purge a mirror's partial at startup"
+        "the restarted daemon must not remove a mirror's partial at startup"
     );
 
     assert_served(&server2, &url, &body);

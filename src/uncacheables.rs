@@ -1,7 +1,7 @@
 //! The most recently seen uncacheable requests, for the web interface's
 //! uncacheable table.
 //!
-//! A bounded ring of `(requested host and port, requested path)` entries:
+//! A bounded ring of `(endpoint, requested path)` entries:
 //! re-recording an entry moves it to the most-recent end, and only a *fresh*
 //! entry bumps [`metrics::UNCACHEABLE`], so that counter tracks distinct
 //! uncacheable resources rather than request volume - which is what lets the
@@ -21,7 +21,7 @@ pub(crate) struct Uncacheable {
 }
 
 impl Uncacheable {
-    /// The requested URI authority, `host[:port]` (an IPv6 host bracketed).
+    /// The endpoint dialled, `host[:port]` (an IPv6 host bracketed).
     #[must_use]
     pub(crate) fn authority(&self) -> Cow<'_, str> {
         let Self {

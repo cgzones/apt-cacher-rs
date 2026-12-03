@@ -20,7 +20,7 @@ use tracing::{debug, error};
 
 use crate::{
     AppState, Never,
-    cache_layout::{ConnectionDetails, ResourceKind, dists_debname},
+    cache_layout::{ConnectionDetails, ResourceKind, dists_cache_name},
     client_info::ClientInfo,
     deb_mirror::{Mirror, Origin, OriginFields},
     error::{ErrorReport, UpstreamFetchError},
@@ -35,10 +35,10 @@ use via_bridge::fetch_format;
 #[cfg(feature = "hyper")]
 use via_hyper::fetch_format;
 
-/// Which `Packages` index a fetch targets. `cache_name` is the on-disk
-/// debname the fetched index is cached under; `index_name` names the buffered
+/// Which `Packages` index a fetch targets. `cache_name` is the name
+/// the fetched index is cached under; `index_name` names the buffered
 /// copy (hyper's throwaway memfd, the reduce's log lines).
-pub(super) enum DebnameKind<'a> {
+pub(super) enum PackagesIndex<'a> {
     OriginScoped {
         distribution: &'a str,
         component: &'a str,
@@ -47,11 +47,11 @@ pub(super) enum DebnameKind<'a> {
     Flat,
 }
 
-impl DebnameKind<'_> {
+impl PackagesIndex<'_> {
     const fn resource_kind(&self) -> ResourceKind {
         match self {
             Self::OriginScoped { .. } => ResourceKind::Packages,
-            Self::Flat => ResourceKind::FlatMetadata,
+            Self::Flat => ResourceKind::FlatIndex,
         }
     }
 
@@ -61,7 +61,7 @@ impl DebnameKind<'_> {
                 distribution,
                 component,
                 architecture,
-            } => dists_debname(
+            } => dists_cache_name(
                 distribution,
                 component,
                 architecture,
@@ -128,7 +128,7 @@ impl DebnameKind<'_> {
                 );
                 Err(FetchFailure::InvalidIndexUri)
             }
-            // Cached as `FlatMetadata`, whose commit neither verifies nor
+            // Cached as `FlatIndex`, whose commit neither verifies nor
             // ingests by path.
             Self::Flat => Ok(()),
         }
@@ -199,7 +199,7 @@ pub(super) struct FetchedPackages {
 pub(super) async fn fetch_packages(
     mirror: &Mirror,
     base_uri: &str,
-    debname: &DebnameKind<'_>,
+    index: &PackagesIndex<'_>,
     appstate: &AppState,
 ) -> Result<FetchedPackages, FetchFailure> {
     probe_formats(base_uri, |compression, uri| {
@@ -209,12 +209,12 @@ pub(super) async fn fetch_packages(
             mirror: mirror.clone(),
             upstream_host: mirror.host().clone(),
             remapped_from: None,
-            debname: debname.cache_name(compression),
-            resource_kind: debname.resource_kind(),
+            cache_name: index.cache_name(compression),
+            resource_kind: index.resource_kind(),
             origin_fields: None,
         };
-        let name = Quoted(debname.index_name(compression));
-        let routed = debname.check_routed(mirror, &uri);
+        let name = Quoted(index.index_name(compression));
+        let routed = index.check_routed(mirror, &uri);
         async move {
             routed?;
             fetch_format(conn_details, uri, compression, name, appstate).await
@@ -393,7 +393,7 @@ mod via_hyper {
     /// `max_bytes` bounds how much an abusive upstream can stream into memory
     /// before the decompression guards in `reduce_file_list` run. Exceeding it
     /// is an `Err` rather than a truncation: a short buffer would silently
-    /// shrink the reference set and over-evict.
+    /// shrink the reference set and sweep live files.
     async fn body_to_file(
         body: &mut ProxyCacheBody,
         file: tokio::fs::File,
@@ -575,8 +575,8 @@ mod tests {
     const BODY_FAILURE: FetchFailure = FetchFailure::Status(StatusCode::BAD_GATEWAY);
 
     #[test]
-    fn debname_kind_derives_cache_and_index_names() {
-        let o = DebnameKind::OriginScoped {
+    fn packages_index_derives_cache_and_index_names() {
+        let o = PackagesIndex::OriginScoped {
             distribution: "bookworm",
             component: "main",
             architecture: "amd64",
@@ -590,11 +590,11 @@ mod tests {
             "bookworm_main_amd64_packages.xz"
         );
         assert_eq!(
-            DebnameKind::Flat.cache_name(PackagesCompression::Gz),
+            PackagesIndex::Flat.cache_name(PackagesCompression::Gz),
             "Packages.gz"
         );
         assert_eq!(
-            DebnameKind::Flat.index_name(PackagesCompression::Gz),
+            PackagesIndex::Flat.index_name(PackagesCompression::Gz),
             "flat_packages.gz"
         );
     }
@@ -693,7 +693,7 @@ mod tests {
     #[test]
     fn check_routed_refuses_a_row_the_router_never_mints() {
         let mirror = crate::test_support::structured_mirror("mirror", "debian");
-        let origin = |distribution| DebnameKind::OriginScoped {
+        let origin = |distribution| PackagesIndex::OriginScoped {
             distribution,
             component: "main",
             architecture: "binary-amd64",
@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(origin("sid").check_routed(&bad_mirror, &in_mirror), refused);
         // A flat index's commit never decodes its path.
         let flat = uri("apt/Packages.xz");
-        assert_eq!(DebnameKind::Flat.check_routed(&mirror, &flat), Ok(()));
+        assert_eq!(PackagesIndex::Flat.check_routed(&mirror, &flat), Ok(()));
     }
 
     /// A database row `is_plain_relative_path` admits but `Uri` refuses (a

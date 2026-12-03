@@ -12,7 +12,7 @@
 //!
 //! - A download claims its partial path ([`PartialClaim::acquire`]) before it
 //!   first opens, stats or creates it. The claim rides in both holders that
-//!   may still touch the path -- the kept partial's `TempPath` guard and the
+//!   may still touch the path -- the kept partial's `DownloadPath` guard and the
 //!   quota reservation's `ReservedPartial`, whose drop measures the file --
 //!   and the path is released when the later of the two is gone.
 //! - Cleanup unlinks a stale partial only through [`reap_unclaimed`], which

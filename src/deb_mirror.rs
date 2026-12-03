@@ -8,7 +8,7 @@ use hashbrown::HashMap;
 use tracing::debug;
 
 use crate::{
-    cache_layout::{MAX_DEBNAME_LEN, classify_request, origin_index_name_len},
+    cache_layout::{MAX_CACHE_NAME_LEN, classify_request, origin_index_name_len},
     cache_paths::{MirrorSite, SUBDIR_DISTS, SUBDIR_FLAT_BYHASH, SUBDIR_TMP},
     client_info::ClientInfo,
     config::{CacheHost, WireHost},
@@ -246,7 +246,7 @@ pub(crate) struct OriginTooLong;
 impl OriginFields {
     /// The origin a decoded `dists/<dist>/<comp>/<arch>/` scope names. Only
     /// `binary-<arch>` is a real architecture ([`is_binary_arch`]); the
-    /// metadata trees sharing its depth (`dep11`, `i18n`, `source`, Ubuntu's
+    /// index trees sharing its depth (`dep11`, `i18n`, `source`, Ubuntu's
     /// `cnf`) map to no origin. A binary scope whose `Packages` index the
     /// cache cannot store is `Err`: cleanup could never fetch that index, and
     /// the failure would keep the mirror's whole sweep from running.
@@ -258,7 +258,7 @@ impl OriginFields {
         if !is_binary_arch(&architecture) {
             return Ok(None);
         }
-        if origin_index_name_len(&distribution, &component, &architecture) > MAX_DEBNAME_LEN {
+        if origin_index_name_len(&distribution, &component, &architecture) > MAX_CACHE_NAME_LEN {
             return Err(OriginTooLong);
         }
         Ok(Some(Self {
@@ -290,8 +290,8 @@ pub(crate) enum OriginSighting {
 /// `Packages` index, and therefore the only one recorded as a per-binary
 /// origin.
 ///
-/// An allowlist rather than a denylist of metadata directories, because the
-/// slot is just the third segment of a `dists/` URL and archives put more
+/// An allowlist rather than a denylist of index directories, because the
+/// slot is just the third segment of a `dists/` URL and repositories put more
 /// than architectures there: `dep11`, `i18n`, `source`, Ubuntu's `cnf`, the
 /// `uefi`/`signed` trees. A wrongly minted row costs more than a missed one —
 /// cleanup fetches `<slot>/Packages` for every active origin, and that 404
@@ -303,7 +303,7 @@ pub(crate) fn is_binary_arch(arch: &str) -> bool {
         .is_some_and(|arch| !arch.is_empty())
 }
 
-/// The metadata trees sitting at the `binary-<arch>` depth of
+/// The index trees sitting at the `binary-<arch>` depth of
 /// `dists/<dist>/<comp>/`, which hold no `Packages` index of their own and
 /// therefore mint no origin.
 const PSEUDO_ARCHITECTURES: &[&str] = &["dep11", "i18n", "source"];
@@ -407,12 +407,12 @@ impl UriFormat for &database::OriginEntry {
 ///
 /// Flat repositories serve apt resources directly under a base directory
 /// without the `dists/<dist>/<component>/binary-<arch>/` and `pool/...`
-/// hierarchies of structured Debian archives.
+/// hierarchies of a structured repository.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum FlatKind {
     /// `Release`, `Release.gpg`, `InRelease`, `Packages{,.gz,.xz}`,
     /// `Sources{,.gz,.xz}`.
-    Metadata,
+    Index,
     /// A binary package (`.deb`, `.udeb`, `.ddeb`) served from the flat tree.
     Pool,
     /// A by-hash content-addressed file at `<base>/by-hash/SHA*/<hex>`,
@@ -433,7 +433,7 @@ pub(crate) enum ResourceFile<'a> {
         dirs: &'a str,
         filename: &'a str,
     },
-    /// The archive-level `Release` / `InRelease` / `Release.gpg`.
+    /// The distribution-level `Release` / `InRelease` / `Release.gpg`.
     Release {
         mirror_path: &'a str,
         distribution: &'a str,
@@ -784,7 +784,7 @@ pub(crate) fn parse_request_path(path: &str) -> Option<ResourceFile<'_>> {
 
 /// Parse the canonical Debian-archive pool layout
 /// `pool/<component>/<letter>/<source>/<file>` (optionally with a leading
-/// `updates/` segment for security archives). `mirror_path` is the part
+/// `updates/` segment for security repositories). `mirror_path` is the part
 /// before `/pool/`, `pool_path` the part after it.
 fn parse_structured_pool<'a>(mirror_path: &'a str, pool_path: &'a str) -> Option<ResourceFile<'a>> {
     let (dirs, filename) = pool_path.rsplit_once('/')?;
@@ -859,7 +859,7 @@ fn parse_flat_resource(path: &str) -> Option<ResourceFile<'_>> {
         return None;
     }
 
-    // Metadata: closed allowlist of canonical flat-repo filenames, the same
+    // Indexes: closed allowlist of canonical flat-repo filenames, the same
     // index families the structured `dists/` arm recognises.
     if is_release_filename(tail)
         || is_packages_filename(tail)
@@ -867,7 +867,7 @@ fn parse_flat_resource(path: &str) -> Option<ResourceFile<'_>> {
         || is_translation_filename(tail)
     {
         return Some(ResourceFile::Flat {
-            kind: FlatKind::Metadata,
+            kind: FlatKind::Index,
             mirror_path,
             filename: tail,
         });
@@ -885,7 +885,7 @@ fn parse_flat_resource(path: &str) -> Option<ResourceFile<'_>> {
     None
 }
 
-/// Whether `name` is acceptable as a cache-entry leaf (the `debname` a
+/// Whether `name` is acceptable as a cache-entry leaf (the `cache_name` a
 /// request resolves to): 4..=255 bytes, ASCII, no control characters, no
 /// path separator, and an alphanumeric first byte - so no dotfiles and no
 /// `-`-leading name that a tool could read as an option.  Applied to the
@@ -1031,7 +1031,7 @@ fn byhash_pair(algo: &str, digest: &str) -> Option<HashAlgo> {
     HashAlgo::parse(algo).filter(|algo| algo.matches_digest(digest))
 }
 
-/// The `Release` family: the archive-level index and its two signature
+/// The `Release` family: the top-level index and its two signature
 /// forms.  No compression variants exist for these.
 #[must_use]
 fn is_release_filename(name: &str) -> bool {
@@ -1122,8 +1122,8 @@ const MAX_SEGMENT_LEN: usize = 128;
 /// Path-segment names reserved for the per-mirror on-disk cache layout.
 ///
 /// A mirror path containing any of these as a `/`-separated segment would
-/// collide with cache plumbing — `tmp/` is the partial-download scratch
-/// dir, `by-hash/` is the content-addressed subtree under each mirror.
+/// collide with cache plumbing — `tmp/` holds the partials,
+/// `by-hash/` is the content-addressed subtree under each mirror.
 /// The host-level `flat/` anchor is *not* reserved here: a structured
 /// request under `flat` is relayed uncached instead of refused
 /// (`PassthroughReason::FlatAnchoredMirror`), and such a mirror row from
@@ -1137,7 +1137,7 @@ pub(crate) const RESERVED_MIRROR_PATH_SEGMENTS: &[&str] = &[SUBDIR_TMP, SUBDIR_F
 /// directory.  A flat tree lives under the host-level `flat/` anchor and
 /// cannot reach it, and real flat repositories keep their pool below a
 /// `dists/` directory (Docker CE's
-/// `linux/debian/dists/<codename>/pool/stable/<arch>/`).
+/// `linux/debian/dists/<distribution>/pool/stable/<arch>/`).
 pub(crate) const RESERVED_STRUCTURED_MIRROR_PATH_SEGMENTS: &[&str] = &[SUBDIR_DISTS];
 
 #[must_use]
@@ -1759,7 +1759,7 @@ mod tests {
         assert_eq!(
             parse_request_path("apt/InRelease"),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "apt",
                 filename: "InRelease"
             })
@@ -1768,7 +1768,7 @@ mod tests {
         assert_eq!(
             parse_request_path("apt/Release.gpg"),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "apt",
                 filename: "Release.gpg"
             })
@@ -1777,7 +1777,7 @@ mod tests {
         assert_eq!(
             parse_request_path("foo/bar/baz/Packages.gz"),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "foo/bar/baz",
                 filename: "Packages.gz"
             })
@@ -1786,7 +1786,7 @@ mod tests {
         assert_eq!(
             parse_request_path("apt/Sources.xz"),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "apt",
                 filename: "Sources.xz"
             })
@@ -1827,7 +1827,7 @@ mod tests {
         assert_eq!(
             parse_request_path("/apt/InRelease"),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "apt",
                 filename: "InRelease"
             })
@@ -2034,14 +2034,14 @@ mod tests {
             None
         );
 
-        // A non-canonical /pool/ path whose tail is a metadata filename caches as
-        // flat metadata: the uniform fall-through routes the whole URL to the flat
-        // handler, which also accepts the metadata allowlist. Intentional and
+        // A non-canonical /pool/ path whose tail is an index filename caches as
+        // a flat index: the uniform fall-through routes the whole URL to the flat
+        // handler, which also accepts the index allowlist. Intentional and
         // harmless (volatile, keyed by the URL path verbatim).
         assert_eq!(
             parse_request_path("api/packages/85/debian/pool/php-zts/main/Packages.gz"),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "api/packages/85/debian/pool/php-zts/main",
                 filename: "Packages.gz",
             })
@@ -2344,7 +2344,7 @@ mod tests {
         assert_eq!(
             parse_request_path(&normalized),
             Some(ResourceFile::Flat {
-                kind: FlatKind::Metadata,
+                kind: FlatKind::Index,
                 mirror_path: "compute/cuda/repos/debian13/x86_64",
                 filename: "InRelease",
             })
@@ -2620,7 +2620,7 @@ mod tests {
         // whichever request names the scope.
         let distribution = "a".repeat(128);
         let fixed_len = distribution.len() + "__binary-amd64_Packages.xz".len();
-        let max_len = MAX_DEBNAME_LEN;
+        let max_len = MAX_CACHE_NAME_LEN;
         let digest = "0".repeat(64);
         for xz_len in [max_len, max_len + 1] {
             let scope = format!(
@@ -2964,7 +2964,7 @@ mod tests {
             assert_eq!(
                 parse_request_path(&format!("apt/{filename}")),
                 Some(ResourceFile::Flat {
-                    kind: FlatKind::Metadata,
+                    kind: FlatKind::Index,
                     mirror_path: "apt",
                     filename,
                 })

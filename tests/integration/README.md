@@ -81,8 +81,8 @@ a file, log entry or extra request is absent.
 ## Testing cleanup
 
 - Backdating the modification time works for stale partial downloads.
-  Packages and by-hash files use birth time where available, and index
-  metadata uses the later of birth time and modification time. Linux
+  Packages and by-hash files use birth time where available, and other
+  indexes use the later of birth time and modification time. Linux
   `set_times` leaves birth time unchanged. To test expiry reliably, pass a
   future `now` in a [sweep unit test](../../src/cleanup/sweep.rs).
 - Cleanup can skip hashing a file when its verification marker still

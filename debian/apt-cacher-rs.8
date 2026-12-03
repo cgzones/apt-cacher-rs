@@ -8,7 +8,7 @@ apt\-cacher\-rs \- caching proxy for Debian style package repositories
 .B apt\-cacher\-rs
 is a caching HTTP proxy for APT-style package repositories, written in
 Rust. It sits between APT clients and upstream Debian or Ubuntu mirrors,
-transparently storing downloaded packages, indexes and metadata so that
+transparently storing downloaded packages and repository indexes so that
 subsequent requests are served from the local cache without re-fetching
 them over the network.
 

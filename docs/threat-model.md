@@ -65,7 +65,7 @@ Not guaranteed:
   timing;
 - a fixed bound on two structures of the database task: its cache of mirror
   rows, which grows with the distinct mirror paths clients name until cleanup
-  prunes stale rows, and the sends that wait while its queue is full.
+  purges stale rows, and the sends that wait while its queue is full.
 
 ## Web interface
 
@@ -151,7 +151,7 @@ Not guaranteed:
   unreadable index, a database error), cleanup keeps the packages. A scope
   whose compressed `Packages` cache name would exceed the cache's file-name
   limit registers no origin, so its index protects none of its packages. A flat
-  repository in a structured archive's pool goes by that archive's indexes
+  repository in a structured repository's pool goes by that repository's indexes
   when they complete. Otherwise cleanup reads the top directory's index
   first, then the index alongside the packages for any it did not list.
   A checksum mismatch against the first index that lists a package removes

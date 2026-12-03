@@ -1049,7 +1049,7 @@ fn build_cache_stats_html(
     let now = now_epoch();
     let total_download_count: i64 = mirrors.iter().map(|m| m.download_count).sum();
     let total_delivery_count: i64 = mirrors.iter().map(|m| m.delivery_count).sum();
-    // Floored at 0: the two counts are pruned independently, so more
+    // Floored at 0: the two counts are purged independently, so more
     // downloads than deliveries can be on record.
     let cache_hits = total_delivery_count
         .saturating_sub(total_download_count)
@@ -1091,9 +1091,9 @@ fn build_cache_stats_html(
         .kind(Kind::Live)
         .tip("From a walk of the mirror directories, cached for up to a minute.")
         .value(format_args!(
-            "{} debs / {} metadata / {} by-hash",
+            "{} debs / {} other / {} by-hash",
             Count::len(aggregate.deb_files),
-            Count::len(aggregate.metadata_files),
+            Count::len(aggregate.other_files),
             Count::len(aggregate.byhash_files)
         ));
     t.entry("Oldest Cached File")

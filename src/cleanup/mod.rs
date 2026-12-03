@@ -53,7 +53,7 @@ fn cache_tree_exists(path: &CachePath) -> bool {
         Ok(exists) => exists,
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
-            // Once-gated: one unreadable cache root would otherwise emit two
+            // Once-gated: one unreadable cache directory would otherwise emit two
             // lines per origin-less mirror row per cleanup run.
             warn_once_or_debug!(
                 "Failed to check whether the cache directory {path} exists; retaining its mirror row:  {}",
@@ -69,7 +69,7 @@ fn cache_tree_exists(path: &CachePath) -> bool {
 /// client demand; without this every probed index would cost a unit walk and
 /// an upstream fetch cascade per cleanup run forever.
 /// A DB failure is logged and skipped -- the per-mirror work must still run.
-async fn prune_stale_rows(database: &Database, config: &Config) {
+async fn purge_stale_rows(database: &Database, config: &Config) {
     let now_secs = coarsetime::Clock::now_since_epoch().as_secs();
     let cutoff = Duration::from_secs(now_secs.saturating_sub(RETENTION_TIME.as_secs()));
     match database.delete_stale_origins(cutoff).await {
@@ -229,7 +229,7 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
         }
     }
 
-    prune_stale_rows(&appstate.database, config).await;
+    purge_stale_rows(&appstate.database, config).await;
 
     // Invalidate here as well as at the tail: the mirror lookup below can
     // abort the run after the deletions above have landed.
@@ -254,7 +254,7 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
 
     // For each mirror, the paths of the other mirrors on the same
     // alias-resolved (cache_host, port) that live inside its path.  They bound
-    // the recursive flat walk so a parent mirror's cleanup does not age-evict
+    // the recursive flat walk so a parent mirror's cleanup does not age-sweep
     // files of a nested mirror, which has its own indexes and cleanup run.
     let nested_per_mirror = nested_paths_per_row(&mirrors);
 
@@ -370,7 +370,7 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
     }
 
     let elapsed = start.elapsed();
-    metrics::CLEANUP_EVICTIONS.increment_by(files_removed);
+    metrics::CLEANUP_SWEPT.increment_by(files_removed);
     metrics::CLEANUP_BYTES_RECLAIMED.increment_by(bytes_removed);
     metrics::CLEANUP_BYHASH_UNREFERENCED.increment_by(removed_unreferenced);
     publish_last_run(elapsed, files_removed, bytes_removed, failures);

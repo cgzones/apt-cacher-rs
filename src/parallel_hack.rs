@@ -80,7 +80,7 @@ pub(crate) fn log_nudge(conn_details: &ConnectionDetails, config: &Config, prefi
     debug!(
         "{prefix}Trying parallel download hack for client {} and file {} with code {} and retry after value {}",
         conn_details.client,
-        conn_details.debname,
+        conn_details.cache_name,
         config.experimental_parallel_hack_statuscode,
         config.experimental_parallel_hack_retryafter
     );

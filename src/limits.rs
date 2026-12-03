@@ -59,7 +59,7 @@ pub(crate) const MAX_COMPRESSED_PACKAGES_SIZE: NonZero<u64> = nonzero!(128 * 102
 
 /// Maximum size (bytes) of a `Release` / `InRelease` file ingested into the
 /// checksum registry, which is read into memory whole. Real Release files
-/// for Debian-scale archives are tens of KB.
+/// for Debian-scale repositories are tens of KB.
 pub(crate) const MAX_RELEASE_SIZE: NonZero<u64> = nonzero!(8 * 1024 * 1024);
 
 /// Maximum decompressed-to-compressed ratio tolerated for a `Packages` file.
@@ -78,8 +78,8 @@ pub(crate) const MAX_XZ_DICT_SIZE: NonZero<u64> = nonzero!(64 * 1024 * 1024);
 /// hyper-util's default keeps every one ever opened.
 pub(crate) const UPSTREAM_POOL_MAX_IDLE_PER_HOST: usize = 4;
 
-/// Maximum length (bytes) of a single line read from upstream metadata.
-pub(crate) const MAX_METADATA_LINE_LEN: usize = 8 * 1024;
+/// Maximum length (bytes) of a single line read from an upstream index.
+pub(crate) const MAX_INDEX_LINE_LEN: usize = 8 * 1024;
 
 /// Upper bound on the byte length of a CONNECT request's authority
 /// (`<host>:<port>`): an FQDN is capped at 253 bytes by RFC 1035 and a

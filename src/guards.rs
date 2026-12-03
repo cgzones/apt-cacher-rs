@@ -65,7 +65,7 @@ use crate::{
     integrity::{self, CommitError, RenamePlan},
     metrics,
     mirror_health::{self, MirrorFault},
-    partial_file::{self, TempPath},
+    partial_file::{self, DownloadPath},
     sticky,
     transfer_error::{DownloadFailure, ReportedDownloadFailure},
     upstream_head::ContentLength,
@@ -129,7 +129,7 @@ fn conclude(
         key.mirror,
         format_args!(
             "Aborted downloading file {} from mirror {}{consequence}",
-            key.debname, key.mirror,
+            key.cache_name, key.mirror,
         ),
     )
 }
@@ -166,7 +166,7 @@ pub(crate) struct DownloadWriteLease {
 }
 
 struct DownloadPartial {
-    guard: TempPath,
+    guard: DownloadPath,
     /// Taken when the last write has drained and the partial only needs a
     /// sync. Otherwise the commit job takes both fields, or the lease drops
     /// them in order before admitting a replacement writer.
@@ -219,7 +219,7 @@ impl DownloadWriteLease {
 
     /// For the commit job, once it runs. A job the runtime never ran leaves
     /// both here, where `Drop` releases them ahead of the retirement.
-    pub(crate) fn take_partial(&self) -> Option<(TempPath, QuotaReservation)> {
+    pub(crate) fn take_partial(&self) -> Option<(DownloadPath, QuotaReservation)> {
         let DownloadPartial { guard, reservation } = self.partial.lock().take()?;
         Some((guard, reservation.expect("commit owns a live reservation")))
     }
@@ -243,7 +243,7 @@ impl DownloadWriteLease {
             // version's validators.
             error!(
                 "Commit of {} from mirror {} found a non-Verifying status; leaving it untouched and publishing no cache metadata: {:?}",
-                self.key.debname,
+                self.key.cache_name,
                 self.key.mirror,
                 self.status.snapshot()
             );
@@ -299,7 +299,7 @@ impl Drop for DownloadWriteLease {
             // Resume tests wait for this line before starting a new request.
             trace!(
                 "Retired failed download of {} from mirror {} after partial salvage",
-                self.key.debname, self.key.mirror
+                self.key.cache_name, self.key.mirror
             );
         }
         if let Some((window, failures)) = self.throttled.get_mut().take() {
@@ -308,7 +308,7 @@ impl Drop for DownloadWriteLease {
             // above, so a request sent on seeing it reaches the gate.
             info!(
                 "Throttling downloads of {} from mirror {} for {} after checksum verification failure (consecutive failures: {failures})",
-                self.key.debname,
+                self.key.cache_name,
                 self.key.mirror,
                 HumanFmt::Time(window),
             );
@@ -440,7 +440,7 @@ impl InitBarrier {
     /// (`partial_file::DownloadTarget`), which every joiner shares.
     pub(crate) fn download(
         &mut self,
-        guard: TempPath,
+        guard: DownloadPath,
         reader: Arc<SharedCacheFile>,
         content_length: ContentLength,
         quota_reservation: QuotaReservation,
@@ -479,8 +479,8 @@ impl InitBarrier {
     }
 
     #[must_use]
-    pub(crate) fn debname(&self) -> &str {
-        &self.key.debname
+    pub(crate) fn cache_name(&self) -> &str {
+        &self.key.cache_name
     }
 
     #[must_use]
@@ -634,7 +634,7 @@ impl DownloadBarrier {
         if !data.status.begin_verify() {
             error!(
                 "Download barrier begin_rename reached with non-Download status for {} from mirror {}; leaving the status untouched: {:?}",
-                data.lease.key.debname,
+                data.lease.key.cache_name,
                 data.lease.key.mirror,
                 data.status.snapshot()
             );
@@ -732,7 +732,7 @@ impl FailedDownload {
                 Err(err) => {
                     error!(
                         "Failed to salvage download {} from mirror {}; the next request will check the partial's last synced length:  {}",
-                        self.data.lease.key.debname,
+                        self.data.lease.key.cache_name,
                         self.data.lease.key.mirror,
                         ErrorReport(&err)
                     );
@@ -777,7 +777,7 @@ pub(crate) struct RenameBarrier {
 }
 
 impl RenameBarrier {
-    /// Verify the finished temp file, rename it into the cache, publish
+    /// Verify the finished download file, rename it into the cache, publish
     /// `Finished` with its validators and retire the entry.
     ///
     /// All of it is one blocking job (`integrity::verify_and_rename`), which
@@ -853,11 +853,11 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn key(debname: &str) -> CacheEntryKey {
-        key_on("guards.test", debname)
+    fn key(cache_name: &str) -> CacheEntryKey {
+        key_on("guards.test", cache_name)
     }
 
-    fn key_on(host: &str, debname: &str) -> CacheEntryKey {
+    fn key_on(host: &str, cache_name: &str) -> CacheEntryKey {
         CacheEntryKey {
             mirror: Mirror::new(
                 WireHost::new(host).expect("valid host"),
@@ -865,7 +865,7 @@ mod tests {
                 "/debian".into(),
                 MirrorKind::Structured,
             ),
-            debname: debname.into(),
+            cache_name: cache_name.into(),
             layout: CacheLayout::StructuredPool,
         }
     }
@@ -1230,7 +1230,7 @@ mod tests {
             upstream_host: key.mirror.host().clone(),
             remapped_from: None,
             mirror: key.mirror.clone(),
-            debname: key.debname.clone(),
+            cache_name: key.cache_name.clone(),
             resource_kind: ResourceKind::Pool,
             origin_fields: None,
         }
@@ -1263,12 +1263,12 @@ mod tests {
     async fn downloading_into(
         active: &ActiveDownloads,
         key: &CacheEntryKey,
-        guard: TempPath,
+        guard: DownloadPath,
     ) -> DownloadBarrier {
         let details = details_for(key);
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
         let quota = CacheQuota::new(0, None)
-            .acquire(&details.client, length, 0, None, &key.debname)
+            .acquire(&details.client, length, 0, None, &key.cache_name)
             .await
             .expect("unlimited quota");
         InitBarrier::new(
@@ -1289,11 +1289,11 @@ mod tests {
 
     /// The guard of a kept partial that need not exist. Each call claims a
     /// path of its own: claims are process-wide, and tests may share a process.
-    fn partial_guard() -> TempPath {
+    fn partial_guard() -> DownloadPath {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = format!("test-{}.partial", NEXT.fetch_add(1, Ordering::Relaxed));
         let claim = PartialClaim::acquire(path.into()).expect("unclaimed test path");
-        TempPath::keeping(claim, CacheQuota::new(0, None))
+        DownloadPath::keeping(claim, CacheQuota::new(0, None))
     }
 
     /// No caller can hold the guard, so the claim on the partial ends with
@@ -1735,7 +1735,7 @@ mod tests {
         let identity = Arc::clone(&init.key);
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
         let quota = CacheQuota::new(0, None)
-            .acquire(&details.client, length, 0, None, &key.debname)
+            .acquire(&details.client, length, 0, None, &key.cache_name)
             .await
             .expect("unlimited quota");
         let (_settled, download) = init.download(

@@ -40,7 +40,7 @@ use crate::rate_checker::RateChecker;
 use crate::sendfile_conn::write_all_to_stream_rated;
 use crate::transfer_error::{ClientError, DeliveryFailure, UpstreamError};
 use crate::upstream_head::{
-    BodyFraming, RejectReason, UpstreamHead, is_followed_redirect, resolve_body_framing,
+    BodyFraming, ResponseRejection, UpstreamHead, is_followed_redirect, resolve_body_framing,
     well_formed_etag,
 };
 use crate::{
@@ -411,16 +411,16 @@ impl UpstreamResponse {
     /// the declared `Content-Length` fails closed as a 502, and the caller
     /// must not return the upstream connection to the pool (its socket
     /// still carries the unread remainder).
-    pub(super) fn check_relayable(&self, prefix_len: u64) -> Result<(), RejectReason> {
+    pub(super) fn check_relayable(&self, prefix_len: u64) -> Result<(), ResponseRejection> {
         if self.status_code.is_informational() {
-            return Err(RejectReason::InterimResponse {
+            return Err(ResponseRejection::InterimResponse {
                 status: self.status_code.as_u16(),
             });
         }
         if let BodyFraming::ContentLength(content_length) = self.framing
             && prefix_len > content_length
         {
-            return Err(RejectReason::InconsistentBodyFraming {
+            return Err(ResponseRejection::InconsistentBodyFraming {
                 content_length,
                 prefix_len,
             });
@@ -471,7 +471,7 @@ impl UpstreamResponse {
                         "splice proxy: upstream mirror {} {} for {}; discarding it",
                         conn_details.mirror,
                         invalid.detail(),
-                        conn_details.debname
+                        conn_details.cache_name
                     ),
                 );
             },

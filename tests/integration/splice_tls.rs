@@ -277,7 +277,7 @@ fn splice_tls_downloads_and_caches_deb() {
 
 #[test]
 fn splice_tls_serves_volatile_packages_gz() {
-    // Volatile metadata over HTTPS — exercises the same TLS read loop with a
+    // A volatile index over HTTPS — exercises the same TLS read loop with a
     // .gz response, tipping the proxy through the volatile cache pathway.
     // The 1.5 MB size far exceeds the 8 KiB header read-ahead buffer, so the
     // body cannot be consumed as a pure header-prefix read.

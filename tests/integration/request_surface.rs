@@ -590,7 +590,7 @@ fn http10_request_gets_valid_response() {
 fn byhash_short_hash_not_matched() {
     // A 40-char (SHA1-length) tail must NOT match the by-hash classifier
     // (which requires 64 or 128 hex chars). The request should fall through
-    // through as an uncached passthrough.
+    // as an uncached passthrough.
     let body = b"passthrough body for short-hash";
     let upstream = MockUpstream::status(200, body);
 

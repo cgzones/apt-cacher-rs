@@ -1,4 +1,4 @@
-//! `Content-Type` for a cached file, derived from its debname, and the
+//! `Content-Type` for a cached file, derived from its cache name, and the
 //! once-per-value warning when upstream announces a different type.
 
 use crate::{deb_mirror, warn_once_or_info};
@@ -43,17 +43,17 @@ fn content_type_matches(upstream: &str, expected: &str) -> bool {
 pub(crate) fn warn_on_content_type_mismatch(
     upstream: Option<&str>,
     mirror: &deb_mirror::Mirror,
-    debname: &str,
+    cache_name: &str,
 ) {
     let Some(upstream_ct) = upstream else {
         return;
     };
-    let expected = content_type_for_cached_file(debname);
+    let expected = content_type_for_cached_file(cache_name);
     if content_type_matches(upstream_ct, expected) {
         return;
     }
     warn_once_or_info!(
-        "Upstream Content-Type `{upstream_ct}` differs from the expected `{expected}` for {debname} from {mirror}; caching and serving the file anyway"
+        "Upstream Content-Type `{upstream_ct}` differs from the expected `{expected}` for {cache_name} from {mirror}; caching and serving the file anyway"
     );
 }
 
@@ -64,7 +64,7 @@ pub(crate) fn content_type_for_cached_file(filename: &str) -> &'static str {
     }
 
     // Match on the basename so both flat (`Packages`) and structured
-    // (`sid_main_binary-amd64_Packages`) debnames classify correctly.
+    // (`sid_main_binary-amd64_Packages`) cache names classify correctly.
     let basename = filename.rsplit_once('_').map_or(filename, |(_, b)| b);
     if matches!(basename, "InRelease" | "Release" | "Packages" | "Sources") {
         return "text/plain";
@@ -165,13 +165,13 @@ mod tests {
 
     #[test]
     fn content_type_for_text_manifests() {
-        // Flat-repo debnames (no distribution prefix).
+        // Flat-repo cache names (no distribution prefix).
         assert_eq!(content_type_for_cached_file("InRelease"), "text/plain");
         assert_eq!(content_type_for_cached_file("Release"), "text/plain");
         assert_eq!(content_type_for_cached_file("Packages"), "text/plain");
         assert_eq!(content_type_for_cached_file("Sources"), "text/plain");
 
-        // Structured-layout debnames (distribution / component / arch prefixes).
+        // Structured-layout cache names (distribution / component / arch prefixes).
         assert_eq!(content_type_for_cached_file("sid_InRelease"), "text/plain");
         assert_eq!(content_type_for_cached_file("sid_Release"), "text/plain");
         assert_eq!(

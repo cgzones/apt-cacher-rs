@@ -81,7 +81,7 @@ pub(crate) struct CacheDirLock {
     _file: std::fs::File,
 }
 
-/// Open one of the daemon's own files at the cache root, refusing anything
+/// Open one of the daemon's own files in the cache directory, refusing anything
 /// but a regular file. `options` carry `O_NONBLOCK`: a FIFO at the path would
 /// otherwise block startup in the open or a later read.
 fn open_regular(
@@ -103,11 +103,11 @@ fn open_regular(
     Ok(file)
 }
 
-/// A second instance sharing the cache would purge `.apt-cacher-rs.tmp/`
+/// A second instance sharing the cache would clear `.apt-cacher-rs.tmp/`
 /// under live downloads, double-count the quota, and run cleanup against
 /// files the other is serving.
-fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
-    let lock_path = cache_path.join(LOCK_FILENAME);
+fn lock_cache_dir(cache_dir: &Path) -> Result<CacheDirLock, SetupError> {
+    let lock_path = cache_dir.join(LOCK_FILENAME);
     let mut file = open_regular(
         nofollow_nonblock_options()
             .read(true)
@@ -141,7 +141,7 @@ fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
                 .and_then(|content| content.trim().parse::<u32>().ok())
                 .map_or_else(String::new, |pid| format!(" (process {pid})"));
             Err(SetupError::LockInUse {
-                path: cache_path.into(),
+                path: cache_dir.into(),
                 holder,
             })
         }
@@ -150,7 +150,7 @@ fn lock_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
 }
 
 /// Create the scratch directory, or accept the one already there. Not
-/// through a symlink: the purge would empty the directory it points at.
+/// through a symlink: clearing it would empty the directory it points at.
 fn create_scratch_dir(path: &Path) -> Result<(), SetupError> {
     match std::fs::create_dir(path) {
         Ok(()) => return Ok(()),
@@ -205,9 +205,9 @@ fn resolve_startup_path(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Check the effective paths before opening the log or purging the scratch
+/// Check the effective paths before opening the log or clearing the scratch
 /// directory. A path through a symlink stored in scratch also stops working
-/// once the purge removes that link, even when the target lives elsewhere.
+/// once the clearing removes that link, even when the target lives elsewhere.
 pub(crate) fn check_scratch_paths<'a>(
     cache_dir: &Path,
     paths: impl IntoIterator<Item = (&'static str, &'a Path)>,
@@ -272,23 +272,23 @@ pub(crate) fn task_setup() -> Result<CacheDirLock, SetupError> {
     prepare_cache_dir(&global_config().cache_directory)
 }
 
-fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
-    std::fs::create_dir_all(cache_path).map_err(SetupError::io("create directory", cache_path))?;
+fn prepare_cache_dir(cache_dir: &Path) -> Result<CacheDirLock, SetupError> {
+    std::fs::create_dir_all(cache_dir).map_err(SetupError::io("create directory", cache_dir))?;
 
     let mdata =
-        std::fs::metadata(cache_path).map_err(SetupError::io("inspect directory", cache_path))?;
+        std::fs::metadata(cache_dir).map_err(SetupError::io("inspect directory", cache_dir))?;
     if !mdata.file_type().is_dir() {
-        return Err(SetupError::NotADirectory(cache_path.into()));
+        return Err(SetupError::NotADirectory(cache_dir.into()));
     }
 
     // Locked before anything below mutates the cache (the xattr probe write,
-    // the `.apt-cacher-rs.tmp/` purge — destructive to a live instance's partial downloads).
-    let cache_lock = lock_cache_dir(cache_path)?;
+    // the `.apt-cacher-rs.tmp/` clearing — destructive to a live instance's partial downloads).
+    let cache_lock = lock_cache_dir(cache_dir)?;
     mdata.modified().map_err(SetupError::NoMtimeSupport)?;
     if let Err(err) = mdata.created() {
         warn!(
             "No file creation timestamp (btime) support on {}; volatile index files cannot have their freshness window refreshed and are revalidated upstream more often:  {}",
-            cache_path.log_path(),
+            cache_dir.log_path(),
             ErrorReport(&err)
         );
     }
@@ -302,7 +302,7 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
         const XATTR_PROBE: &str = "user.apt_cacher_rs.probe";
         const XATTR_PROBE_VALUE: &[u8] = b"probe";
 
-        let xattr_probe_path = cache_path.join(".xattr_probe");
+        let xattr_probe_path = cache_dir.join(".xattr_probe");
 
         // Never truncated: a hard link planted at the name would empty the
         // cached file it shares an inode with. The probe writes no data.
@@ -341,7 +341,7 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
             Err(err) => {
                 warn!(
                     "No extended file attribute support on {}; disabling ETag/Last-Modified revalidation and cleanup checksum memoization (mount the cache filesystem with user_xattr support):  {}",
-                    cache_path.log_path(),
+                    cache_dir.log_path(),
                     ErrorReport(&err)
                 );
                 disable_xattr_support();
@@ -349,19 +349,20 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
         }
     }
 
-    let cache_tmp_path = CachePaths::new(cache_path).scratch_dir();
+    let cache_tmp_path = CachePaths::new(cache_dir).scratch_dir();
     create_scratch_dir(&cache_tmp_path)?;
 
-    // Leftovers are partial downloads of a previous run that never committed.
-    let purged = remove_dir_contents(&cache_tmp_path)?;
-    if purged > 0 {
-        info!("Purged {purged} leftover entries from {cache_tmp_path}");
+    // Leftovers are scratch files of a previous run's downloads that never
+    // committed.
+    let removed = remove_dir_contents(&cache_tmp_path)?;
+    if removed > 0 {
+        info!("Removed {removed} leftover scratch entries from {cache_tmp_path}");
     }
 
     // Read after `main` exported its default, so this is the directory
     // SQLite will actually use.
     let sqlite_tmpdir = std::env::var_os("SQLITE_TMPDIR");
-    remove_legacy_scratch_dir(cache_path, sqlite_tmpdir.as_deref().map(Path::new));
+    remove_legacy_scratch_dir(cache_dir, sqlite_tmpdir.as_deref().map(Path::new));
 
     Ok(cache_lock)
 }
@@ -429,7 +430,7 @@ pub(crate) async fn warn_about_cache_mounts(paths: CachePaths<'_>, mirrors: &[Mi
     let destinations = mirrors
         .iter()
         .flat_map(|mirror| {
-            // A structured registration can also have flat metadata at
+            // A structured registration can also have flat indexes at
             // the same site, as reflected by the cleanup's layout choices.
             let site = mirror.site();
             let dists = (mirror.kind() == MirrorKind::Structured)
@@ -494,8 +495,8 @@ const LEGACY_SCRATCH_DIR: &str = "tmp";
 /// An operator may have pointed `SQLITE_TMPDIR` (`sqlite_tmpdir`) at the old
 /// directory; it is kept then, as SQLite would otherwise lose its only
 /// writable temp location on a hardened host.
-fn remove_legacy_scratch_dir(cache_path: &Path, sqlite_tmpdir: Option<&Path>) {
-    let path = cache_path.join(LEGACY_SCRATCH_DIR);
+fn remove_legacy_scratch_dir(cache_dir: &Path, sqlite_tmpdir: Option<&Path>) {
+    let path = cache_dir.join(LEGACY_SCRATCH_DIR);
     if sqlite_tmpdir.is_some_and(|tmpdir| same_dir(tmpdir, &path)) {
         info!(
             "Keeping former scratch directory {}: SQLITE_TMPDIR points at it",
@@ -649,7 +650,7 @@ mod tests {
         std::os::unix::fs::symlink(root.path(), &log_dir_link).expect("symlink");
         let log_path = log_dir_link.join("daemon.log");
         let err = check_scratch_paths(&cache, [("log_file", log_path.as_path())])
-            .expect_err("the purge would remove a link on the log path");
+            .expect_err("the clearing would remove a link on the log path");
         assert!(matches!(err, SetupError::PersistentPathInScratch { .. }));
 
         let outside_scratch = scratch.as_ref().join("../daemon.log");
@@ -669,7 +670,7 @@ mod tests {
         // target above is gone, whatever order `read_dir` yields.
         std::os::unix::fs::symlink(root.join("absent"), root.join("dangling")).expect("symlink");
 
-        assert_eq!(remove_dir_contents(root).expect("purge"), 4);
+        assert_eq!(remove_dir_contents(root).expect("clear"), 4);
         assert_eq!(
             std::fs::read_dir(root).expect("read dir").count(),
             0,
@@ -757,11 +758,11 @@ mod tests {
 
         let err = prepare_cache_dir(&cache).expect_err("a symlink must be refused");
         assert!(matches!(err, SetupError::ScratchNotADirectory(_)), "{err}");
-        assert!(target.join("keep").exists(), "the target is not purged");
+        assert!(target.join("keep").exists(), "the target is not cleared");
     }
 
     #[test]
-    fn a_scratch_dir_is_created_and_purged() {
+    fn a_scratch_dir_is_created_and_cleared() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let scratch = CachePaths::new(tmp.path()).scratch_dir();
         std::fs::create_dir(&scratch).expect("create scratch");
@@ -769,7 +770,7 @@ mod tests {
 
         let _lock = prepare_cache_dir(tmp.path()).expect("setup");
         assert!(scratch.is_dir());
-        assert!(!scratch.join("leftover").exists(), "leftovers are purged");
+        assert!(!scratch.join("leftover").exists(), "leftovers are cleared");
     }
 
     /// An outside change (`docs/threat-model.md`): the probe must not empty

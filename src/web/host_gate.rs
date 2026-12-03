@@ -9,7 +9,7 @@
 //! `Host`, so the web interface answers only to names that cannot be
 //! rebound: an IP literal, `localhost`, the system hostname and the
 //! operator's `webif_hostnames`. Everything else is a 421 Misdirected
-//! Request (`RejectReason::MisdirectedWebif`).
+//! Request (`RequestRejection::MisdirectedWebif`).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

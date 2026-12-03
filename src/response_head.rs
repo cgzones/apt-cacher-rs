@@ -64,19 +64,19 @@ enum ResponseKind {
     TunnelEstablished,
 }
 
-/// Framing of a representation-bearing response. Partial responses carry
+/// Framing of a representation-bearing response. Ranged responses carry
 /// their bounds; full responses may have an unknown streaming length.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Representation {
     Full(Option<u64>),
-    Partial(crate::http_range::ContentRange),
+    Ranged(crate::http_range::ContentRange),
 }
 
 impl From<&crate::cache_conditional::ServeParams> for Representation {
     fn from(params: &crate::cache_conditional::ServeParams) -> Self {
         params
             .content_range()
-            .map_or_else(|| Self::Full(Some(params.content_length())), Self::Partial)
+            .map_or_else(|| Self::Full(Some(params.content_length())), Self::Ranged)
     }
 }
 
@@ -206,7 +206,7 @@ impl<'a> ResponseHead<'a> {
     ) -> Self {
         let (status, content_length, content_range) = match representation {
             Representation::Full(length) => (StatusCode::OK, length, None),
-            Representation::Partial(range) => (
+            Representation::Ranged(range) => (
                 StatusCode::PARTIAL_CONTENT,
                 Some(range.span().get()),
                 Some(RangeHeader::Satisfied(range)),

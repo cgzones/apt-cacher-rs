@@ -94,8 +94,8 @@ use crate::{
     rate_checker::RateChecker,
     rate_log, relay_limiter,
     request_dispatch::{
-        ClientAcls, DispatchOutcome, PassthroughRequest, RejectReason, RequestKind, RequestTarget,
-        dispatch_request, preflight_method, preflight_target, preflight_via,
+        ClientAcls, DispatchOutcome, PassthroughRequest, RequestKind, RequestRejection,
+        RequestTarget, dispatch_request, preflight_method, preflight_target, preflight_via,
     },
     response_head::{ResponseHead, retry_after_secs},
     scheme_cache::{self, SchemeDecision, canonical_upstream_authority},
@@ -729,7 +729,7 @@ fn retain_relay_headers(headers: &mut http::HeaderMap) {
     headers.retain(|name, _| relayed.keeps(name.as_str()));
 }
 
-/// Finish an uncached passthrough: drop the upstream lines a relay must not
+/// Finish a relay: drop the upstream lines it must not
 /// forward ([`RelayedHeaders`]), account the upstream body, apply the client
 /// rate check and append our `Via`.
 ///
@@ -790,7 +790,7 @@ fn serve_unfinished_file(
 
     let cache_info = CacheInfo::with_meta(file.metadata(), upstream_metadata);
 
-    let content_type = content_type_for_cached_file(&conn_details.debname);
+    let content_type = content_type_for_cached_file(&conn_details.cache_name);
     let (tx, rx) = tokio::sync::mpsc::channel(64);
 
     // The feeder owns no delivery counters or summaries: queued bytes have
@@ -850,7 +850,7 @@ fn serve_unfinished_file(
             mechanism: Mechanism::Channel,
             size: exact_size,
             role,
-            partial: false,
+            ranged: false,
         },
     );
 
@@ -888,7 +888,7 @@ fn serve_cached_file(
         ServePlan::NotModified => {
             info!(
                 "Serving 304 Not Modified for cached file {} from mirror {}{} for client {} via hyper",
-                conn_details.debname, conn_details.mirror, aliased, conn_details.client
+                conn_details.cache_name, conn_details.mirror, aliased, conn_details.client
             );
 
             let head = ResponseHead::not_modified(
@@ -913,7 +913,7 @@ fn serve_cached_file(
 
     debug!(
         "Serving cached file {} from mirror {}{} for client {} via stream...",
-        conn_details.debname, conn_details.mirror, aliased, conn_details.client
+        conn_details.cache_name, conn_details.mirror, aliased, conn_details.client
     );
 
     let start = params.content_start();
@@ -925,7 +925,7 @@ fn serve_cached_file(
     // with every other joiner, so its file position belongs to nobody.
     let file = PositionalReader::new(cached, start);
 
-    let content_type = content_type_for_cached_file(&conn_details.debname);
+    let content_type = content_type_for_cached_file(&conn_details.cache_name);
 
     // Bound the reader to the (possibly range-trimmed) content length: an
     // unbounded stream over-reads past a closed range's end, and
@@ -944,7 +944,7 @@ fn serve_cached_file(
             mechanism: Mechanism::Stream,
             size: Some(content_length),
             role: Role::Cached,
-            partial: params.is_partial(),
+            ranged: params.is_ranged(),
         },
     );
 
@@ -1090,12 +1090,12 @@ async fn serve_cache_miss(
                     );
                     debug!(
                         "Serving file {} already in download from mirror {} for client {}...",
-                        conn_details.debname, conn_details.mirror, conn_details.client
+                        conn_details.cache_name, conn_details.mirror, conn_details.client
                     );
                 } else {
                     debug!(
                         "Serving file {} already in cache / download from mirror {} for client {}...",
-                        conn_details.debname, conn_details.mirror, conn_details.client
+                        conn_details.cache_name, conn_details.mirror, conn_details.client
                     );
                 }
                 let joined = await_serveable(&status, &conn_details).await;
@@ -1232,7 +1232,7 @@ async fn download_file_worker(
             .into());
         }
         // The unknown-length twin of the planner's `Content-Length: 0`
-        // reject (`RejectReason::ZeroContentLength` carries the rationale),
+        // reject (`ResponseRejection::ZeroContentLength` carries the rationale),
         // only detectable here at the end of the body: fail the download
         // rather than commit a 0-byte file. The 200 head is already out, so
         // the client sees an aborted transfer, not splice's 502.
@@ -1265,7 +1265,7 @@ async fn download_file(
 
     debug!(
         "Starting download of file {} from mirror {} for client {}...",
-        conn_details.debname, conn_details.mirror, conn_details.client
+        conn_details.cache_name, conn_details.mirror, conn_details.client
     );
 
     let mut bytes = 0;
@@ -1347,7 +1347,7 @@ async fn download_file(
     };
     info!(
         "Finished download of {volatile}file {} from mirror {}{} for client {} in {} ({}){}",
-        conn_details.debname,
+        conn_details.cache_name,
         conn_details.mirror,
         conn_details.alias_suffix(),
         conn_details.client,
@@ -1362,7 +1362,7 @@ async fn download_file(
 
     let cmd = DatabaseCommand::Transfer(DbCmdTransfer {
         mirror: conn_details.mirror.clone(),
-        debname: conn_details.debname.clone(),
+        cache_name: conn_details.cache_name.clone(),
         size: total_bytes,
         elapsed,
         client_ip: conn_details.client.ip(),
@@ -1723,7 +1723,7 @@ async fn serve_new_file_worker(
         &upstream,
         partial.fetch_mode(flavor, revalidate),
         &conn_details.mirror,
-        &conn_details.debname,
+        &conn_details.cache_name,
     )
     .await
     .map_err(|error| {
@@ -1753,7 +1753,7 @@ async fn serve_new_file_worker(
                 anomaly,
                 format_args!(
                     "Failed to resume {} from mirror {}: {}",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     anomaly.detail(partial.offset())
                 ),
@@ -1815,7 +1815,7 @@ async fn serve_new_file_worker(
                     "Upstream mirror {} {} for {}; discarding it",
                     conn_details.mirror,
                     invalid.detail(),
-                    conn_details.debname
+                    conn_details.cache_name
                 ),
             );
         },
@@ -1881,14 +1881,14 @@ async fn serve_new_file_worker(
             if fwd_response.status() == StatusCode::NOT_FOUND || cleanup_probe {
                 debug!(
                     "Request for file {} from mirror {} with URI `{req_uri}` failed with status {}",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     fwd_response.status()
                 );
             } else {
                 warn_once_or_info!(
                     "Request for file {} from mirror {} with URI `{req_uri}` failed with status {}; forwarding the response to the client",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     fwd_response.status()
                 );
@@ -1926,7 +1926,7 @@ async fn serve_new_file_worker(
                 GATES.for_reason(reason),
                 format_args!(
                     "Upstream response rejected for {} from mirror {}: {}; returning 502",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     reason.detail()
                 ),
@@ -1948,7 +1948,7 @@ async fn serve_new_file_worker(
                 let remaining_percent = remaining_nz.get() as f32 / total_nz.get() as f32 * 100.0;
                 info!(
                     "Resuming download of {} from mirror {} at {} ({} ({:.1}%) remaining of {} total)",
-                    conn_details.debname,
+                    conn_details.cache_name,
                     conn_details.mirror,
                     HumanFmt::Size(resume_offset),
                     HumanFmt::Size(remaining_nz.get()),
@@ -1975,7 +1975,7 @@ async fn serve_new_file_worker(
             total_content_length,
             prev_file_size,
             partial.reserved_partial(),
-            &conn_details.debname,
+            &conn_details.cache_name,
         )
         .await
     {
@@ -1994,10 +1994,10 @@ async fn serve_new_file_worker(
     warn_on_content_type_mismatch(
         upstream_content_type,
         &conn_details.mirror,
-        &conn_details.debname,
+        &conn_details.cache_name,
     );
 
-    let filename = Path::new(&conn_details.debname);
+    let filename = Path::new(&conn_details.cache_name);
     assert!(
         filename.is_relative(),
         "path construction must not contain absolute components"
@@ -2012,8 +2012,8 @@ async fn serve_new_file_worker(
     let (_parts, body) = fwd_response.into_parts();
     // Persist the validators (and the expected total, so a resume can detect
     // an upstream change) early, so they survive an interrupted download.
-    // Only a permanent `.partial` is ever resumed; a volatile temp file is
-    // removed on failure, so it skips the size.
+    // Only a permanent `.partial` is ever resumed; a volatile scratch file
+    // is removed on failure, so it skips the size.
     let expected_size = match (flavor, total_content_length) {
         (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
         (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
@@ -2035,7 +2035,7 @@ async fn serve_new_file_worker(
     if resume_offset > 0 {
         info!(
             "Resuming and serving file {} from mirror {} for client {} at {}...",
-            conn_details.debname,
+            conn_details.cache_name,
             conn_details.mirror,
             conn_details.client,
             HumanFmt::Size(resume_offset)
@@ -2043,7 +2043,7 @@ async fn serve_new_file_worker(
     } else {
         info!(
             "Downloading and serving new file {} from mirror {} for client {}...",
-            conn_details.debname, conn_details.mirror, conn_details.client
+            conn_details.cache_name, conn_details.mirror, conn_details.client
         );
     }
 
@@ -2321,10 +2321,10 @@ async fn serve_client_request(
 }
 
 /// The response to a shared pre-flight or dispatch rejection, ending the
-/// connection as [`RejectReason::closes_connection`] says, as in the
+/// connection as [`RequestRejection::closes_connection`] says, as in the
 /// sendfile backend.
 #[must_use]
-fn reject_response(reason: RejectReason) -> Response<ProxyCacheBody> {
+fn reject_response(reason: RequestRejection) -> Response<ProxyCacheBody> {
     let (status, msg) = reason.response_parts();
     if reason.closes_connection() {
         quick_response_closing(status, msg)
@@ -2381,7 +2381,7 @@ async fn dispatch_client_request(
             let req = strip_request_body(client, req);
             debug!(
                 "Serving file {} already in download from mirror {} for client {}...",
-                conn_details.debname, conn_details.mirror, conn_details.client
+                conn_details.cache_name, conn_details.mirror, conn_details.client
             );
             return serve_downloading_file(conn_details, &req, status, Role::Joiner).await;
         }

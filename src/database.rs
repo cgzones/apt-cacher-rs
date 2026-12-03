@@ -14,7 +14,7 @@ use sqlx::{
 use tracing::{debug, info, trace, warn};
 
 use crate::{
-    cache_layout::{MAX_DEBNAME_LEN, origin_index_name_len},
+    cache_layout::{MAX_CACHE_NAME_LEN, origin_index_name_len},
     cache_paths::MirrorSite,
     client_info::CLEANUP_CLIENT_ADDR,
     config::{Alias, DatabasePath, DomainName, WireHost},
@@ -53,7 +53,7 @@ fn duration_as_secs_i64(d: Duration) -> Result<i64, Error> {
 /// Whether a stored path field is `/`-joined segments none of which is
 /// empty, `.`, `..` or holds a control byte: what every row written through
 /// the request validators satisfies, and what a path joined below the cache
-/// root must.
+/// directory must.
 #[must_use]
 fn is_plain_relative_path(path: &str) -> bool {
     path.split('/').all(|segment| {
@@ -297,7 +297,7 @@ pub(crate) struct ClientStatEntry {
 
 #[derive(Debug)]
 pub(crate) struct TopPackageEntry {
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) delivery_count: i64,
     pub(crate) total_delivered: i64,
     pub(crate) package_size: i64,
@@ -328,7 +328,7 @@ pub(crate) struct BandwidthWindows {
 #[derive(Debug)]
 pub(crate) struct DeliveryRow {
     pub(crate) mirror_id: i64,
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) size: i64,
     pub(crate) duration: i64,
     pub(crate) partial: u8,
@@ -339,7 +339,7 @@ pub(crate) struct DeliveryRow {
 #[derive(Debug)]
 pub(crate) struct DownloadRow {
     pub(crate) mirror_id: i64,
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) size: i64,
     pub(crate) duration: i64,
     pub(crate) client_ip: [u8; 16],
@@ -940,7 +940,7 @@ impl Database {
         let mut by_size: Vec<(i64, TopPackageEntry)> = Vec::new();
         for row in rows {
             let entry = || TopPackageEntry {
-                debname: row.debname.clone(),
+                cache_name: row.debname.clone(),
                 delivery_count: row.delivery_count,
                 total_delivered: row.total_delivered,
                 package_size: row.package_size,
@@ -1152,7 +1152,7 @@ impl Database {
             );
             qb.push_values(chunk, |mut b, row| {
                 b.push_bind(row.mirror_id)
-                    .push_bind(&row.debname)
+                    .push_bind(&row.cache_name)
                     .push_bind(row.size)
                     .push_bind(row.duration)
                     .push_bind(row.partial)
@@ -1180,7 +1180,7 @@ impl Database {
             );
             qb.push_values(chunk, |mut b, row| {
                 b.push_bind(row.mirror_id)
-                    .push_bind(&row.debname)
+                    .push_bind(&row.cache_name)
                     .push_bind(row.size)
                     .push_bind(row.duration)
                     .push_bind(&row.client_ip[..]);
@@ -1274,7 +1274,7 @@ impl Database {
     /// ([`is_plain_relative_path`]).  Cascade to origins/downloads/deliveries.
     /// Origins whose distribution, component or architecture is not one
     /// either go too: those fields and the mirror path become directories
-    /// below the cache root that cleanup walks and sweeps, so a `..` in a
+    /// below the cache directory that cleanup walks and sweeps, so a `..` in a
     /// corrupted or hand-edited row would point it outside the cache.
     ///
     /// The host check is `DomainName::new` itself (not
@@ -1284,7 +1284,7 @@ impl Database {
     /// purge with it.
     ///
     /// Runs at startup and on every cleanup cycle: unlike the usage-row
-    /// scrub, `mirrors_v2` is bounded by the mirror count, so the scan stays
+    /// purge, `mirrors_v2` is bounded by the mirror count, so the scan stays
     /// cheap, and `flat_blocklist::init` needs the invariant it guarantees
     /// to hold continuously, not just after a restart.
     pub(crate) async fn cleanup_invalid_rows(&self) -> Result<(), Error> {
@@ -1304,7 +1304,7 @@ impl Database {
 
         let mut tx = self.conn.begin().await?;
 
-        // Origins an earlier version minted from a metadata directory that
+        // Origins an earlier version minted from an index directory that
         // merely shares `binary-<arch>`'s depth — Ubuntu's `cnf`, the
         // `uefi`/`signed` trees. Cleanup fetches a `Packages` for every active
         // origin, and that 404 bails the mirror's whole sweep; nothing
@@ -1345,7 +1345,7 @@ impl Database {
                 &origin.component,
                 &origin.architecture,
             );
-            if path_safe && name_len <= MAX_DEBNAME_LEN {
+            if path_safe && name_len <= MAX_CACHE_NAME_LEN {
                 continue;
             }
             let fields = format!(
@@ -1356,7 +1356,7 @@ impl Database {
             );
             if path_safe {
                 warn!(
-                    "Removing origin id={} whose {name_len}-byte `Packages.xz` cache name exceeds {MAX_DEBNAME_LEN} bytes ({fields})",
+                    "Removing origin id={} whose {name_len}-byte `Packages.xz` cache name exceeds {MAX_CACHE_NAME_LEN} bytes ({fields})",
                     origin.id
                 );
             } else {
@@ -1424,7 +1424,7 @@ impl Database {
     /// `decide_request` on; this runs at startup for rows an earlier version
     /// wrote, and after an alias is added to the configuration.  Without it
     /// two rows would each reconcile the one shared tree against only their
-    /// own indices and grace-sweep each other's debs.  Returns the number of
+    /// own indexes and grace-sweep each other's debs.  Returns the number of
     /// rows folded or renamed.
     pub(crate) async fn merge_alias_rows(&self, aliases: &[Alias]) -> Result<usize, Error> {
         let mut merged = 0usize;
@@ -2091,7 +2091,7 @@ mod retention_tests {
             assert_eq!(
                 db.delete_stale_origins(Duration::from_secs(85))
                     .await
-                    .expect("prune"),
+                    .expect("purge"),
                 2
             );
             let surviving: i64 =
@@ -2099,7 +2099,7 @@ mod retention_tests {
                     .fetch_one(&db.conn)
                     .await
                     .expect("active scope");
-            assert_eq!(surviving, 1, "recent alias activity must survive pruning");
+            assert_eq!(surviving, 1, "recent alias activity must survive purging");
         }
     }
 
@@ -2169,10 +2169,10 @@ mod retention_tests {
         };
         // Bytes outside the distribution in its `…_Packages.xz` name.
         let fixed_len = "_c_binary-amd64_Packages.xz".len();
-        let at_cap = "a".repeat(MAX_DEBNAME_LEN - fixed_len);
-        let over_cap = "a".repeat(MAX_DEBNAME_LEN - fixed_len + 1);
+        let at_cap = "a".repeat(MAX_CACHE_NAME_LEN - fixed_len);
+        let over_cap = "a".repeat(MAX_CACHE_NAME_LEN - fixed_len + 1);
         // Fits in chars, not in bytes.
-        let multibyte = "\u{e9}".repeat(MAX_DEBNAME_LEN - fixed_len);
+        let multibyte = "\u{e9}".repeat(MAX_CACHE_NAME_LEN - fixed_len);
         db.batch_upsert_origins(&[row(at_cap.clone()), row(over_cap), row(multibyte)])
             .await
             .expect("seed origins");
@@ -2188,9 +2188,9 @@ mod retention_tests {
     }
 
     #[tokio::test]
-    async fn usage_row_scrub_is_startup_only() {
+    async fn usage_row_purge_is_startup_only() {
         let (_dir, db) = Database::temp().await;
-        let mirror_id = insert_mirror(&db, "scrub").await;
+        let mirror_id = insert_mirror(&db, "purge").await;
 
         // A row an older version could have written: client_ip is not 16 bytes.
         query(
@@ -2212,7 +2212,7 @@ mod retention_tests {
 
         db.cleanup_invalid_usage_rows()
             .await
-            .expect("startup scrub");
+            .expect("startup purge");
         assert_eq!(
             count_downloads(&db).await,
             0,
@@ -2220,13 +2220,13 @@ mod retention_tests {
         );
     }
 
-    async fn insert_delivery(db: &Database, mirror_id: i64, debname: &str, size: i64, ts: i64) {
+    async fn insert_delivery(db: &Database, mirror_id: i64, cache_name: &str, size: i64, ts: i64) {
         query(
             "INSERT INTO deliveries (mirror_id, debname, size, duration, partial, client_ip, timestamp) \
              VALUES (?, ?, ?, 1, 0, X'00000000000000000000ffff7f000001', ?)",
         )
         .bind(mirror_id)
-        .bind(debname)
+        .bind(cache_name)
         .bind(size)
         .bind(ts)
         .execute(&db.conn)
@@ -2234,13 +2234,13 @@ mod retention_tests {
         .expect("insert delivery");
     }
 
-    async fn insert_download(db: &Database, mirror_id: i64, debname: &str, size: i64, ts: i64) {
+    async fn insert_download(db: &Database, mirror_id: i64, cache_name: &str, size: i64, ts: i64) {
         query(
             "INSERT INTO downloads (mirror_id, debname, size, duration, client_ip, timestamp) \
              VALUES (?, ?, ?, 1, X'00000000000000000000ffff7f000001', ?)",
         )
         .bind(mirror_id)
-        .bind(debname)
+        .bind(cache_name)
         .bind(size)
         .bind(ts)
         .execute(&db.conn)
@@ -2249,7 +2249,7 @@ mod retention_tests {
     }
 
     fn names(entries: &[TopPackageEntry]) -> Vec<&str> {
-        entries.iter().map(|e| e.debname.as_str()).collect()
+        entries.iter().map(|e| e.cache_name.as_str()).collect()
     }
 
     #[tokio::test]

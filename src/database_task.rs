@@ -21,8 +21,8 @@ static QUEUE_OBSERVER: queue::QueueObserver<'static> =
 /// Which per-transfer table a [`DbCmdTransfer`] is recorded in.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum TransferKind {
-    /// A body shipped to a client (`deliveries`); `partial` marks a 206.
-    Delivery { partial: bool },
+    /// A body shipped to a client (`deliveries`); `ranged` marks a 206.
+    Delivery { ranged: bool },
     /// A body fetched from upstream and committed to the cache (`downloads`).
     Download,
 }
@@ -30,7 +30,7 @@ pub(crate) enum TransferKind {
 impl TransferKind {
     fn noun(self) -> &'static str {
         match self {
-            Self::Delivery { partial: _ } => "delivery",
+            Self::Delivery { ranged: _ } => "delivery",
             Self::Download => "download",
         }
     }
@@ -40,7 +40,7 @@ impl TransferKind {
 /// column but `partial`.
 pub(crate) struct DbCmdTransfer {
     pub(crate) mirror: Mirror,
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) size: u64,
     pub(crate) elapsed: StdDuration,
     pub(crate) client_ip: IpAddr,
@@ -238,7 +238,7 @@ async fn stage(
                 metrics::DB_OPERATION_FAILED.increment();
                 error!(
                     "Transfer size/duration conversion overflowed for {} from mirror {}; dropping the {noun} record",
-                    c.debname, c.mirror
+                    c.cache_name, c.mirror
                 );
                 return;
             };
@@ -247,9 +247,9 @@ async fn stage(
                 Err(err) => {
                     metrics::DB_OPERATION_FAILED.increment();
                     error!(
-                        "Failed to resolve the mirror id for a {noun} of {debname} from mirror {mirror}; dropping the {noun} record:  {}",
+                        "Failed to resolve the mirror id for a {noun} of {cache_name} from mirror {mirror}; dropping the {noun} record:  {}",
                         SqlxErrorReport(&err),
-                        debname = c.debname,
+                        cache_name = c.cache_name,
                         mirror = c.mirror
                     );
                     return;
@@ -257,17 +257,17 @@ async fn stage(
             };
             let client_ip = ip_to_octets(c.client_ip);
             match c.kind {
-                TransferKind::Delivery { partial } => buf.deliveries.push(DeliveryRow {
+                TransferKind::Delivery { ranged } => buf.deliveries.push(DeliveryRow {
                     mirror_id,
-                    debname: c.debname,
+                    cache_name: c.cache_name,
                     size,
                     duration,
-                    partial: u8::from(partial),
+                    partial: u8::from(ranged),
                     client_ip,
                 }),
                 TransferKind::Download => buf.downloads.push(DownloadRow {
                     mirror_id,
-                    debname: c.debname,
+                    cache_name: c.cache_name,
                     size,
                     duration,
                     client_ip,
@@ -626,12 +626,12 @@ mod tests {
     fn transfer(index: u64) -> DatabaseCommand {
         DatabaseCommand::Transfer(DbCmdTransfer {
             mirror: mirror(),
-            debname: format!("test_{index}_amd64.deb"),
+            cache_name: format!("test_{index}_amd64.deb"),
             size: index + 1,
             elapsed: StdDuration::from_millis(1),
             client_ip: Ipv4Addr::LOCALHOST.into(),
             kind: if index.is_multiple_of(2) {
-                TransferKind::Delivery { partial: false }
+                TransferKind::Delivery { ranged: false }
             } else {
                 TransferKind::Download
             },

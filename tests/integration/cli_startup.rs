@@ -205,7 +205,7 @@ fn startup_clears_cache_tmp_directory() {
 }
 
 #[test]
-fn startup_rejects_log_override_in_scratch_before_opening_or_purging_it() {
+fn startup_rejects_log_override_in_scratch_before_opening_or_clearing_it() {
     let tmp = TempDir::new().expect("tmpdir");
     let cache = tmp.path().join("cache");
     let scratch = cache.join(".apt-cacher-rs.tmp");
@@ -261,7 +261,7 @@ fn startup_preserves_tmp_hosts_aliases_and_ambiguous_legacy_leftovers() {
                 .join("tmp/debian/foo_1_amd64.deb")
                 .exists()
         );
-        assert!(!server.log_has("Purged 1 leftover entries"));
+        assert!(!server.log_has("Removed 1 leftover scratch entries"));
         let server = TestServerBuilder::new()
             .allowed_mirrors(&["tmp", "mirror.example"])
             .config("https_upgrade_mode = 'Never'\naliases = [['tmp', ['mirror.example']]]")
@@ -345,7 +345,7 @@ fn startup_scans_existing_mirror_dir() {
 #[test]
 fn startup_scan_warns_on_anomalous_cache_entries() {
     // task_cache_scan must warn (and keep running) on non-directory entries
-    // at the cache root: stray regular files, symlinks, and FIFOs each take
+    // in the cache directory: stray regular files, symlinks, and FIFOs each take
     // a dedicated anomaly branch.
     let server = TestServerBuilder::new()
         .prepare_cache(|cache| {
@@ -369,14 +369,14 @@ fn startup_scan_warns_on_anomalous_cache_entries() {
 
     // The three needles above stop at the `{path}` placeholder, and the symlink
     // one is also emitted for mirror directories and their sub-directories. Pin
-    // the cache-root arm by requiring the kind and the cache-root consequence
+    // the cache-directory arm by requiring the kind and the cache-directory consequence
     // clause on the SAME line (the path sits between them).
     assert!(
         server.log_snapshot().iter().any(|line| {
             line.contains("Unrecognized symlink entry `")
                 && line.contains(" in the cache directory; not counting it")
         }),
-        "the symlink warn must come from the cache-root scan arm"
+        "the symlink warn must come from the cache-directory scan arm"
     );
 
     // The server must still serve requests despite the anomalies.

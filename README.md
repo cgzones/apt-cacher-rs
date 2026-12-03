@@ -71,7 +71,7 @@ Alternatively, `reject_pdiff_requests = true` makes the proxy answer patch reque
 Newer APT releases may drop that fallback, which is why caching is the default and the client setting is the more durable way to avoid pdiffs.
 
 To cache packages from a repository whose source URL uses *https://*, change that URL to *http://*.
-This leaves the connection from the client to the proxy unencrypted, but APT still rejects altered packages: it authenticates the signed repository metadata and checks each download against the hashes listed there (individual `.deb` packages normally carry no GPG signature).
+This leaves the connection from the client to the proxy unencrypted, but APT still rejects altered packages: it authenticates the signed `Release` files and checks each download against the hashes listed there (individual `.deb` packages normally carry no GPG signature).
 The proxy's default `https_upgrade_mode = 'Auto'` tries HTTPS first. An attacker can force an HTTP fallback on first contact. Once the proxy remembers verified HTTPS for a mirror host and port, subsequent requests require HTTPS until restart.
 `https_upgrade_mode = 'Always'` requires upstream HTTPS, except for hosts listed in `http_only_mirrors`.
 Either mode protects only the proxy-to-mirror connection.
@@ -88,8 +88,8 @@ As a defence against DNS rebinding the web interface only answers requests addre
 
 ## Cleanup
 
-Packages in the cache that are no longer referenced by any known upstream repository are pruned every 24h, unless they have been downloaded less than 3 days ago.
-The list of known upstream repositories is gathered by inspecting proxied package list requests (i.e. by *apt update*).
+Packages in the cache that are no longer referenced by any known mirror are removed every 24h, unless they have been downloaded less than 3 days ago.
+The list of known mirrors is gathered by inspecting proxied package list requests (i.e. by *apt update*).
 The cleanup can also be manually triggered by sending the signal `USR2` to the `apt-cacher-rs` process.
 
 `apt-cacher-rs` also reacts to these maintenance signals:

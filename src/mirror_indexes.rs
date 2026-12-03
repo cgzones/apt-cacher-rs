@@ -41,7 +41,7 @@ const MAX_DISTRIBUTIONS: usize = 64;
 
 /// A newest index re-served older than this marks the mirror as behind (at
 /// only another distribution's later confirmation, as unconfirmed): two weeks is
-/// long past any archive's publishing cycle, yet short of a
+/// long past any large repository's publishing cycle, yet short of a
 /// rarely-publishing vendor repository's quiet spell being mistaken for a
 /// sync failure every week.
 const BEHIND_AFTER_SECS: u64 = 14 * 24 * 60 * 60;

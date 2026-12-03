@@ -8,7 +8,7 @@ use tokio::io::AsyncBufRead;
 
 use crate::{
     decimal::parse_digits,
-    limits::{CappedLine, MAX_METADATA_LINE_LEN, read_line_capped},
+    limits::{CappedLine, MAX_INDEX_LINE_LEN, read_line_capped},
     sticky, warn_once, warn_once_or_debug,
 };
 
@@ -18,10 +18,7 @@ use crate::{
 /// `Description:` is harmless.
 fn field_text(value: &[u8]) -> io::Result<&str> {
     std::str::from_utf8(value).map_err(|_err @ Utf8Error { .. }| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "metadata line is not valid UTF-8",
-        )
+        io::Error::new(io::ErrorKind::InvalidData, "index line is not valid UTF-8")
     })
 }
 
@@ -41,7 +38,7 @@ fn filename_value(value: &str) -> Result<&str, &str> {
 }
 
 /// `apt-ftparchive packages .` (and `apt-ftparchive release .`) writes the
-/// directory argument verbatim, so whole flat archives publish every
+/// directory argument verbatim, so whole flat repositories publish every
 /// `Filename:` as `./<deb>`, while the cleanup candidate map and the
 /// checksum registry are keyed by the path relative to the mirror root.
 ///
@@ -373,7 +370,7 @@ impl Stanza {
 /// yielded at all: which of two values a consumer would pick is exactly what
 /// a crafted index relies on, so neither is trusted.
 ///
-/// A line over [`MAX_METADATA_LINE_LEN`] counts as non-blank (multi-kilobyte
+/// A line over [`MAX_INDEX_LINE_LEN`] counts as non-blank (multi-kilobyte
 /// `Provides:`/`Depends:` fields are legitimate) so the stanza is not
 /// flushed prematurely; a trailing stanza without a closing blank line is
 /// flushed at EOF. A blank line is one of `u8::is_ascii_whitespace` bytes
@@ -405,7 +402,7 @@ impl<R: AsyncBufRead + Unpin> StanzaStream<R> {
         self.stanza.reset();
         loop {
             let read =
-                read_line_capped(&mut self.reader, &mut self.line_buf, MAX_METADATA_LINE_LEN).await;
+                read_line_capped(&mut self.reader, &mut self.line_buf, MAX_INDEX_LINE_LEN).await;
             match read {
                 Ok(CappedLine::Eof) => {
                     self.done.set();
@@ -581,7 +578,7 @@ pub(crate) fn parse_release_digests<'a, T>(
 }
 
 /// The dates in a `Release`/`InRelease` header paragraph, as unix seconds:
-/// `Date:` (when the archive generated it) and `Valid-Until:` (after which
+/// `Date:` (when the repository generated it) and `Valid-Until:` (after which
 /// apt refuses it). Either is `None` when missing or unparsable.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ReleaseHeader {
@@ -1067,7 +1064,7 @@ mod tests {
 
     #[tokio::test]
     async fn stanza_stream_overlong_line_does_not_split_a_stanza() {
-        let long = "x".repeat(MAX_METADATA_LINE_LEN + 1);
+        let long = "x".repeat(MAX_INDEX_LINE_LEN + 1);
         let input = format!(
             "Filename: pool/a.deb\nProvides: {long}\nSHA256: {}\n\n",
             hex_encode(&[0x11; 32]),
@@ -1260,7 +1257,7 @@ mod tests {
             let mut stream = StanzaStream::new(&input[..], Stanza::new());
             let err = stream.next().await.expect_err("not UTF-8");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{input:?}");
-            assert_eq!(err.to_string(), "metadata line is not valid UTF-8");
+            assert_eq!(err.to_string(), "index line is not valid UTF-8");
             assert!(stream.next().await.expect("ended").is_none());
         }
     }
@@ -1518,7 +1515,7 @@ mod tests {
         // ... but a basename past NAME_MAX, up to the 8 KiB line cap, does.
         for name in [
             over_cap,
-            "a".repeat(MAX_METADATA_LINE_LEN - "Filename: pool/".len()),
+            "a".repeat(MAX_INDEX_LINE_LEN - "Filename: pool/".len()),
         ] {
             assert_eq!(
                 stanza_with_filename(&format!("pool/{name}")).registry_key(),

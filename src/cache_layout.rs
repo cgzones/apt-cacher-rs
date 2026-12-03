@@ -6,8 +6,8 @@
 //! Two branches, chosen by [`CacheLayout::is_flat`]:
 //!
 //! ```text
-//! Structured: {cache_directory}/{host[:port]}/{mirror_path}/{subdir?}/{debname}
-//! Flat:       {cache_directory}/{host[:port]}/flat/{mirror_path}/{by-hash?}/{debname}
+//! Structured: {cache_directory}/{host[:port]}/{mirror_path}/{subdir?}/{cache_name}
+//! Flat:       {cache_directory}/{host[:port]}/flat/{mirror_path}/{by-hash?}/{cache_name}
 //! ```
 //!
 //! Flat repositories anchor at the host-level `flat/` sibling rather than
@@ -17,7 +17,7 @@
 //!
 //! # Per-variant mapping
 //!
-//! | `ResourceFile` variant       | host-level anchor | mirror subdir            | `debname` shape                                | `cached_flavor` |
+//! | `ResourceFile` variant       | host-level anchor | mirror subdir            | `cache_name` shape                                | `cached_flavor` |
 //! |------------------------------|-------------------|--------------------------|------------------------------------------------|-----------------|
 //! | `Pool`                       | `{mirror_path}`   | `None`                   | `{filename}`                                   | `Permanent`     |
 //! | `Release`                    | `{mirror_path}`   | `Some("dists")`          | `{distribution}_{filename}`                    | `Volatile`      |
@@ -26,13 +26,13 @@
 //! | `Icon`/`Sources`/`Translation` | `{mirror_path}` | `Some("dists")`          | `{distribution}_{component}_{filename}`        | `Volatile`      |
 //! | `ByHash`                     | `{mirror_path}`   | `Some("dists/by-hash")`  | `{filename}` (hex hash)                        | `Permanent`     |
 //! | `Pdiff`                      | `{mirror_path}`   | `Some("dists")`          | `{distribution}_{component}[_{architecture}]_{index}.diff_{patch}` | `Permanent` |
-//! | `Flat { Metadata }`          | `flat/{mirror_path}` | `None`                | `{filename}`                                   | `Volatile`      |
+//! | `Flat { Index }`             | `flat/{mirror_path}` | `None`                | `{filename}`                                   | `Volatile`      |
 //! | `Flat { Pool }`              | `flat/{mirror_path}` | `None`                | `{filename}`                                   | `Permanent`     |
 //! | `Flat { ByHash }`            | `flat/{mirror_path}` | `Some("by-hash")`     | `{filename}` (hex hash)                        | `Permanent`     |
 //!
 //! Pool flattens the deeply-nested URL path to a single filename per mirror
 //! (the URL's `pool/main/<l>/<pkg>/` components are dropped).
-//! Release/Packages/etc. prefix `debname` with `{distribution}_…` to
+//! Release/Packages/etc. prefix `cache_name` with `{distribution}_…` to
 //! disambiguate per-distribution copies that share the same on-disk
 //! `mirror_path`.  The joined fields therefore never hold a `_` of their
 //! own: such a request is relayed uncached
@@ -82,7 +82,7 @@ use crate::{
 // ---------------------------------------------------------------------------
 
 /// Whether a cached resource is permanent (`.deb` / by-hash / pdiff patch)
-/// or volatile (refresh-checked metadata like `Release` / `Packages*`).
+/// or volatile (revalidated indexes like `Release` / `Packages*`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CachedFlavor {
     Permanent,
@@ -112,12 +112,12 @@ pub(crate) enum ResourceKind {
     Sources,
     /// `dists/.../i18n/Translation-*`.
     Translation,
-    /// `dists/.../dep11/icons-*` / component metadata.
+    /// `dists/.../dep11/icons-*` / component data.
     Icon,
     /// Structured content-addressed `dists/.../by-hash/SHA*/<hex>`.
     ByHash(HashAlgo, ByHashContent),
-    /// Flat-repository metadata file (`Packages*`, `Release`, ...).
-    FlatMetadata,
+    /// Flat-repository index file (`Packages*`, `Release`, ...).
+    FlatIndex,
     /// Flat-repository `.deb` pool file.
     FlatPool,
     /// Flat-repository content-addressed `by-hash/SHA*/<hex>`.
@@ -170,7 +170,7 @@ impl ResourceKind {
             | Self::Sources
             | Self::Translation
             | Self::Icon
-            | Self::FlatMetadata => CachedFlavor::Volatile,
+            | Self::FlatIndex => CachedFlavor::Volatile,
         }
     }
 
@@ -186,7 +186,7 @@ impl ResourceKind {
             | Self::Icon
             | Self::Pdiff => CacheLayout::Dists,
             Self::ByHash(..) => CacheLayout::DistsByHash,
-            Self::FlatMetadata | Self::FlatPool => CacheLayout::Flat,
+            Self::FlatIndex | Self::FlatPool => CacheLayout::Flat,
             Self::FlatByHash(..) => CacheLayout::FlatByHash,
         }
     }
@@ -202,15 +202,15 @@ impl ResourceKind {
             | Self::Sources
             | Self::Translation
             | Self::Icon
-            | Self::FlatMetadata => LookupBucket::Index,
+            | Self::FlatIndex => LookupBucket::Index,
         }
     }
 }
 
 /// The hit/miss counter family a cache lookup is counted in.  The two
 /// permanent buckets split `CACHE_HITS` / `CACHE_MISSES`, because their
-/// remedies differ: a package miss rate points at clients naming one archive
-/// under different mirrors (`aliases`), a by-hash one at index churn.
+/// remedies differ: a package miss rate points at clients naming one repository
+/// under different host names (`aliases`), a by-hash one at index churn.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum LookupBucket {
     /// A `.deb` from a structured or flat pool: `PACKAGE_HITS` /
@@ -262,9 +262,9 @@ pub(crate) enum FetchRole {
 }
 
 /// On-disk cache layout for a request.  Doubles as the discriminator on
-/// the `(mirror, debname)` keys for [`crate::active_downloads`] and
+/// the `(mirror, cache_name)` keys for [`crate::active_downloads`] and
 /// [`crate::cache_metadata`] — without it, a flat-pool file and a
-/// structured-pool file with the same `debname` under the same mirror
+/// structured-pool file with the same `cache_name` under the same mirror
 /// path would collide on those keys (different files on disk, same
 /// in-memory bookkeeping).
 #[derive(Copy, Clone, Debug, Eq, Hash, PartialEq)]
@@ -275,7 +275,7 @@ pub(crate) enum CacheLayout {
     Dists,
     /// Structured by-hash tree: `<host>/<mirror>/dists/by-hash/`.
     DistsByHash,
-    /// Flat repository (metadata or pool): `<host>/flat/<mirror>/`.
+    /// Flat repository (indexes or pool): `<host>/flat/<mirror>/`.
     Flat,
     /// Flat repository, by-hash subtree: `<host>/flat/<mirror>/by-hash/`.
     FlatByHash,
@@ -314,7 +314,7 @@ impl CacheLayout {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CacheEntryKey {
     pub(crate) mirror: Mirror,
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) layout: CacheLayout,
 }
 
@@ -323,12 +323,12 @@ impl CacheEntryKey {
     pub(crate) fn as_ref(&self) -> CacheEntryKeyRef<'_> {
         let Self {
             mirror,
-            debname,
+            cache_name,
             layout,
         } = self;
         CacheEntryKeyRef {
             mirror,
-            debname,
+            cache_name,
             layout: *layout,
         }
     }
@@ -336,20 +336,20 @@ impl CacheEntryKey {
 
 /// Borrow-only counterpart to [`CacheEntryKey`], paired with it via
 /// [`hashbrown::Equivalent`] so hot-path lookups never clone `Mirror` or
-/// `debname`; only a cold-path insert materialises the owned form.
+/// `cache_name`; only a cold-path insert materialises the owned form.
 #[derive(Clone, Copy, Debug, Hash)]
 pub(crate) struct CacheEntryKeyRef<'a> {
     pub(crate) mirror: &'a Mirror,
-    pub(crate) debname: &'a str,
+    pub(crate) cache_name: &'a str,
     pub(crate) layout: CacheLayout,
 }
 
 impl<'a> CacheEntryKeyRef<'a> {
     #[must_use]
-    pub(crate) fn new(mirror: &'a Mirror, debname: &'a str, layout: CacheLayout) -> Self {
+    pub(crate) fn new(mirror: &'a Mirror, cache_name: &'a str, layout: CacheLayout) -> Self {
         Self {
             mirror,
-            debname,
+            cache_name,
             layout,
         }
     }
@@ -358,12 +358,12 @@ impl<'a> CacheEntryKeyRef<'a> {
     pub(crate) fn to_owned(self) -> CacheEntryKey {
         let Self {
             mirror,
-            debname,
+            cache_name,
             layout,
         } = self;
         CacheEntryKey {
             mirror: mirror.clone(),
-            debname: debname.to_owned(),
+            cache_name: cache_name.to_owned(),
             layout,
         }
     }
@@ -373,15 +373,15 @@ impl Equivalent<CacheEntryKey> for CacheEntryKeyRef<'_> {
     fn equivalent(&self, key: &CacheEntryKey) -> bool {
         let &Self {
             mirror,
-            debname,
+            cache_name,
             layout,
         } = self;
         let CacheEntryKey {
             mirror: kmirror,
-            debname: kdebname,
+            cache_name: kcache_name,
             layout: klayout,
         } = key;
-        mirror == kmirror && debname == kdebname && layout == *klayout
+        mirror == kmirror && cache_name == kcache_name && layout == *klayout
     }
 }
 
@@ -405,7 +405,7 @@ pub(crate) struct ConnectionDetails {
     /// The host the client named when `remaps` lists it: neither the cache
     /// identity nor the dial carries it, so only the log lines keep it.
     pub(crate) remapped_from: Option<WireHost>,
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) resource_kind: ResourceKind,
     /// The `Origin` this request would register, for real-arch index
     /// requests only -- a `Packages*` URL, or the architecture-scoped
@@ -524,7 +524,7 @@ impl ConnectionDetails {
 
     #[must_use]
     pub(crate) fn key(&self) -> CacheEntryKeyRef<'_> {
-        CacheEntryKeyRef::new(&self.mirror, &self.debname, self.layout())
+        CacheEntryKeyRef::new(&self.mirror, &self.cache_name, self.layout())
     }
 
     /// The on-disk identity of this request's mirror.  `InitBarrier::site`
@@ -562,7 +562,7 @@ impl ConnectionDetails {
 
     #[must_use]
     pub(crate) fn cache_file_path(&self) -> CachePath {
-        CachePaths::global().entry_file(self.layout(), self.site(), Path::new(&self.debname))
+        CachePaths::global().entry_file(self.layout(), self.site(), Path::new(&self.cache_name))
     }
 }
 
@@ -621,7 +621,7 @@ impl ValidateKind {
     }
 
     /// Whether the `dists/` cache names join this field to its neighbours
-    /// with `_` ([`dists_debname`] and siblings).  Such a field must not hold
+    /// with `_` ([`dists_cache_name`] and siblings).  Such a field must not hold
     /// a `_` itself, or two URLs could spell one cache name.
     #[must_use]
     const fn joined_with_underscore(self) -> bool {
@@ -665,22 +665,22 @@ impl std::fmt::Display for ValidateKind {
 /// can hold.
 pub(crate) const NAME_MAX: usize = 255;
 
-/// The longest `debname` the cache can store: [`NAME_MAX`] less the longest
-/// suffix a download's temporary file appends to it (`.partial`;
+/// The longest `cache_name` the cache can store: [`NAME_MAX`] less the longest
+/// suffix a download file appends to it (`.partial`;
 /// `partial_file::create_scratch_file`'s random `.XXXXXX` extension is a byte
 /// shorter).  Every field of a `dists/` name is within its own cap, but
 /// joined they can exceed this; the dispatcher relays such a request
 /// uncached rather than fail to create its file.
-pub(crate) const MAX_DEBNAME_LEN: usize = NAME_MAX - PARTIAL_SUFFIX.len();
+pub(crate) const MAX_CACHE_NAME_LEN: usize = NAME_MAX - PARTIAL_SUFFIX.len();
 
-/// Flatten an architecture-scoped `dists/` index into its cache debname.
+/// Flatten an architecture-scoped `dists/` index into its cache name.
 ///
 /// [`classify_request`] mints the name for a client request, and
-/// `cleanup::packages::DebnameKind` for the index fetches cleanup issues
+/// `cleanup::packages::PackagesIndex` for the index fetches cleanup issues
 /// itself.  If the two disagreed, cleanup would cache every index under a
 /// path the serve path never reads.
 #[must_use]
-pub(crate) fn dists_debname(
+pub(crate) fn dists_cache_name(
     distribution: &str,
     component: &str,
     architecture: &str,
@@ -690,8 +690,8 @@ pub(crate) fn dists_debname(
 }
 
 /// The length of the scope's longest `Packages` cache name, the `.xz` one
-/// [`dists_debname`] builds.  Cleanup fetches an origin's index through the
-/// cache, so an origin whose name exceeds [`MAX_DEBNAME_LEN`] is never
+/// [`dists_cache_name`] builds.  Cleanup fetches an origin's index through the
+/// cache, so an origin whose name exceeds [`MAX_CACHE_NAME_LEN`] is never
 /// recorded.
 #[must_use]
 pub(crate) const fn origin_index_name_len(
@@ -704,31 +704,31 @@ pub(crate) const fn origin_index_name_len(
     distribution.len() + component.len() + architecture.len() + SEPARATORS + LONGEST_FILENAME.len()
 }
 
-/// The cache debname of a distribution's `Release`, `InRelease` or `Release.gpg`.
+/// The cache name of a distribution's `Release`, `InRelease` or `Release.gpg`.
 /// [`classify_request`] mints it for a request and the startup digest
 /// registration (`integrity::ingest_cached_distribution`) to find the cached file:
 /// if the two disagreed, the pass would find no `Release` and register
 /// nothing.
 #[must_use]
-pub(crate) fn dists_release_debname(distribution: &str, filename: &str) -> String {
+pub(crate) fn dists_release_cache_name(distribution: &str, filename: &str) -> String {
     format!("{distribution}_{filename}")
 }
 
 const PDIFF_SEPARATOR: &str = ".diff_";
 
-/// Whether the cache name `debname` is that of a cached pdiff patch
+/// Whether the cache name `cache_name` is that of a cached pdiff patch
 /// (`…<index>.diff_T-<ts>-F-<ts>.gz`, see [`ResourceFile::Pdiff`]).  The
 /// classifier refuses any other resource decoding to such a name, and
 /// cleanup gives these files their own, shorter retention.
 #[must_use]
-pub(crate) fn is_cached_pdiff_patch(debname: &str) -> bool {
+pub(crate) fn is_cached_pdiff_patch(cache_name: &str) -> bool {
     // A patch name has one length, so the tail is cut rather than searched
     // for: nearly every name asked about (each `Translation-*` request,
     // each file of a `dists/` sweep) is shorter and leaves on the compare.
-    debname
+    cache_name
         .len()
         .checked_sub(PDIFF_PATCH_NAME_LEN)
-        .and_then(|at| debname.split_at_checked(at))
+        .and_then(|at| cache_name.split_at_checked(at))
         .is_some_and(|(head, patch)| head.ends_with(PDIFF_SEPARATOR) && is_pdiff_patch_name(patch))
 }
 
@@ -740,7 +740,7 @@ pub(crate) struct RequestClass {
     /// the request's mirror (active-downloads key, DB commands, rename plan)
     /// carries.
     pub(crate) mirror_path: Arc<str>,
-    pub(crate) debname: String,
+    pub(crate) cache_name: String,
     pub(crate) resource_kind: ResourceKind,
     pub(crate) origin_fields: Option<OriginFields>,
     /// The scope names an origin whose index the cache cannot store, so
@@ -759,7 +759,7 @@ impl RequestClass {
     /// Validate the constructed storage identity separately from URL field
     /// classification, so request policy can give query handling precedence.
     pub(crate) fn validate_storage(&self) -> Result<(), StorageError> {
-        if self.debname.len() > MAX_DEBNAME_LEN {
+        if self.cache_name.len() > MAX_CACHE_NAME_LEN {
             return Err(StorageError::NameTooLong);
         }
         if !self.resource_kind.layout().is_flat()
@@ -816,7 +816,7 @@ pub(crate) enum ClassifyError<'a> {
     /// filename, so `dists/sid/main/Translation-en/Packages` would share
     /// `sid_main_Translation-en_Packages` with the Translation file
     /// `dists/sid/main/i18n/Translation-en_Packages`.  Relayed uncached like
-    /// [`Self::JoinedFieldUnderscore`]; no archive puts a `Packages` index
+    /// [`Self::JoinedFieldUnderscore`]; no repository puts a `Packages` index
     /// anywhere else.
     PackagesOutsideArchitecture { architecture: Cow<'a, str> },
 }
@@ -826,7 +826,7 @@ pub(crate) enum ClassifyError<'a> {
 // ---------------------------------------------------------------------------
 
 /// Decode + validate every URL-borne field in `resource`, then derive the
-/// on-disk classification (`debname`, `resource_kind`).  `client` only
+/// on-disk classification (`cache_name`, `resource_kind`).  `client` only
 /// labels trace logs.
 pub(crate) fn classify_request<'a>(
     resource: &'a ResourceFile<'_>,
@@ -852,7 +852,7 @@ pub(crate) fn classify_request<'a>(
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname: filename.into_owned(),
+                cache_name: filename.into_owned(),
                 resource_kind: ResourceKind::Pool,
                 origin_fields: None,
                 origin_too_long: false,
@@ -873,7 +873,7 @@ pub(crate) fn classify_request<'a>(
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname: dists_release_debname(&distribution, &filename),
+                cache_name: dists_release_cache_name(&distribution, &filename),
                 resource_kind: ResourceKind::Release,
                 origin_fields: None,
                 origin_too_long: false,
@@ -921,7 +921,7 @@ pub(crate) fn classify_request<'a>(
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname: filename.into_owned(),
+                cache_name: filename.into_owned(),
                 resource_kind: ResourceKind::ByHash(*algorithm, content),
                 origin_too_long: origin.is_err(),
                 origin_fields: origin.unwrap_or_default(),
@@ -983,11 +983,11 @@ pub(crate) fn classify_request<'a>(
                 "Decoded mirror path: `{mirror_path}`; Decoded distribution: `{distribution}`; Decoded component: `{component}`; Decoded architecture: `{architecture}`; Decoded filename: `{filename}` (client {client})"
             );
 
-            // A per-component Release is metadata about the indices, never
+            // A per-component Release describes the other indexes, never
             // a per-binary origin.
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname: dists_debname(&distribution, &component, &architecture, &filename),
+                cache_name: dists_cache_name(&distribution, &component, &architecture, &filename),
                 resource_kind: ResourceKind::ComponentRelease,
                 origin_fields: None,
                 origin_too_long: false,
@@ -1014,13 +1014,13 @@ pub(crate) fn classify_request<'a>(
                 return Err(ClassifyError::PackagesOutsideArchitecture { architecture });
             }
 
-            let debname = dists_debname(&distribution, &component, &architecture, &filename);
+            let cache_name = dists_cache_name(&distribution, &component, &architecture, &filename);
 
             let origin = OriginFields::of_scope(distribution, component, architecture);
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname,
+                cache_name,
                 resource_kind: ResourceKind::Packages,
                 origin_too_long: origin.is_err(),
                 origin_fields: origin.unwrap_or_default(),
@@ -1050,20 +1050,20 @@ pub(crate) fn classify_request<'a>(
             // It also carries the index's origin: a client updating by
             // pdiff never fetches the full `Packages`, so without it the
             // origin would expire and cleanup sweep the debs still in use.
-            let (debname, origin) = match architecture {
+            let (cache_name, origin) = match architecture {
                 Some(architecture) => {
                     let architecture = decode_validate(architecture, ValidateKind::Architecture)?;
                     if !is_packages_directory(&architecture) {
                         return Err(ClassifyError::PackagesOutsideArchitecture { architecture });
                     }
-                    let debname = dists_debname(
+                    let cache_name = dists_cache_name(
                         &distribution,
                         &component,
                         &architecture,
                         format_args!("{index}{PDIFF_SEPARATOR}{patch}"),
                     );
                     (
-                        debname,
+                        cache_name,
                         OriginFields::of_scope(distribution, component, architecture),
                     )
                 }
@@ -1075,7 +1075,7 @@ pub(crate) fn classify_request<'a>(
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname,
+                cache_name,
                 resource_kind: ResourceKind::Pdiff,
                 origin_too_long: origin.is_err(),
                 origin_fields: origin.unwrap_or_default(),
@@ -1094,7 +1094,7 @@ pub(crate) fn classify_request<'a>(
             );
 
             let resource_kind = match kind {
-                FlatKind::Metadata => ResourceKind::FlatMetadata,
+                FlatKind::Index => ResourceKind::FlatIndex,
                 FlatKind::Pool => {
                     // `parse_request_path` checked the *raw* URL segment,
                     // which a percent-encoded `_` can get past (see
@@ -1113,7 +1113,7 @@ pub(crate) fn classify_request<'a>(
 
             Ok(RequestClass {
                 mirror_path: Arc::from(mirror_path),
-                debname: filename.into_owned(),
+                cache_name: filename.into_owned(),
                 resource_kind,
                 origin_fields: None,
                 origin_too_long: false,
@@ -1124,7 +1124,7 @@ pub(crate) fn classify_request<'a>(
 
 /// Decode + validate a component-scoped `dists/` index.  `Icon`, `Sources`
 /// and `Translation` share the field set, the `{distribution}_{component}_{filename}`
-/// debname and the rule that such an index is never a per-binary origin.
+/// cache name and the rule that such an index is never a per-binary origin.
 fn classify_component_scoped<'a>(
     mirror_path: &'a str,
     distribution: &'a str,
@@ -1142,12 +1142,12 @@ fn classify_component_scoped<'a>(
         "Decoded mirror path: `{mirror_path}`; Decoded distribution: `{distribution}`; Decoded component: `{component}`; Decoded filename: `{filename}` (client {client})"
     );
 
-    let debname = format!("{distribution}_{component}_{filename}");
+    let cache_name = format!("{distribution}_{component}_{filename}");
     // A filename that decodes to a cached pdiff patch's name
     // (`Translation-en%2Ediff_T-…`) would share the patch's file as a
     // volatile entry: refuse it like any name that would cache one resource
     // under another's.
-    if is_cached_pdiff_patch(&debname) {
+    if is_cached_pdiff_patch(&cache_name) {
         return Err(ClassifyError::InvalidValue {
             kind: ValidateKind::Filename,
             decoded: filename,
@@ -1156,7 +1156,7 @@ fn classify_component_scoped<'a>(
 
     Ok(RequestClass {
         mirror_path: Arc::from(mirror_path),
-        debname,
+        cache_name,
         resource_kind,
         origin_fields: None,
         origin_too_long: false,
@@ -1215,7 +1215,7 @@ mod tests {
     use crate::{deb_mirror::parse_request_path, test_support::local_client};
 
     #[test]
-    fn origin_index_name_len_matches_the_xz_debname() {
+    fn origin_index_name_len_matches_the_xz_cache_name() {
         use crate::limits::PackagesCompression;
 
         /// Fails to compile for a new format, so it cannot escape the loop
@@ -1227,7 +1227,7 @@ mod tests {
         }
 
         let (distribution, component, architecture) = ("sid", "main", "binary-amd64");
-        let xz_name = dists_debname(distribution, component, architecture, "Packages.xz");
+        let xz_name = dists_cache_name(distribution, component, architecture, "Packages.xz");
         assert_eq!(
             origin_index_name_len(distribution, component, architecture),
             xz_name.len()
@@ -1238,7 +1238,7 @@ mod tests {
             PackagesCompression::Xz,
         ] {
             listed(compression);
-            let name = dists_debname(
+            let name = dists_cache_name(
                 distribution,
                 component,
                 architecture,
@@ -1260,8 +1260,8 @@ mod tests {
             let res = parse_request_path(path).expect(path);
             classify_request(&res, &local_client()).expect(path)
         };
-        for xz_len in [MAX_DEBNAME_LEN, MAX_DEBNAME_LEN + 1] {
-            let refused = xz_len > MAX_DEBNAME_LEN;
+        for xz_len in [MAX_CACHE_NAME_LEN, MAX_CACHE_NAME_LEN + 1] {
+            let refused = xz_len > MAX_CACHE_NAME_LEN;
             let scope = format!(
                 "debian/dists/{distribution}/{}/binary-amd64",
                 "b".repeat(xz_len - fixed_len)
@@ -1296,7 +1296,7 @@ mod tests {
             | ResourceKind::Translation
             | ResourceKind::Icon
             | ResourceKind::ByHash(..)
-            | ResourceKind::FlatMetadata
+            | ResourceKind::FlatIndex
             | ResourceKind::FlatPool
             | ResourceKind::FlatByHash(..)
             | ResourceKind::Pdiff => {}
@@ -1313,7 +1313,7 @@ mod tests {
         ResourceKind::Translation,
         ResourceKind::Icon,
         ResourceKind::ByHash(HashAlgo::Sha256, ByHashContent::Other),
-        ResourceKind::FlatMetadata,
+        ResourceKind::FlatIndex,
         ResourceKind::FlatPool,
         ResourceKind::FlatByHash(HashAlgo::Sha256, ByHashContent::MaybePackages),
         ResourceKind::Pdiff,
@@ -1352,7 +1352,7 @@ mod tests {
         };
         let class = classify_request(&res, &local_client()).unwrap();
         assert_eq!(&*class.mirror_path, "debian");
-        assert_eq!(class.debname, "firefox-esr_115.9.1esr-1_amd64.deb");
+        assert_eq!(class.cache_name, "firefox-esr_115.9.1esr-1_amd64.deb");
         assert_eq!(class.resource_kind, ResourceKind::Pool);
         assert!(class.origin_fields.is_none());
     }
@@ -1378,7 +1378,7 @@ mod tests {
             filename: "InRelease",
         };
         let class = classify_request(&res, &local_client()).unwrap();
-        assert_eq!(class.debname, "sid_InRelease");
+        assert_eq!(class.cache_name, "sid_InRelease");
         assert_eq!(class.resource_kind, ResourceKind::Release);
         assert!(class.origin_fields.is_none());
     }
@@ -1393,7 +1393,7 @@ mod tests {
             filename: "Packages.gz",
         };
         let class = classify_request(&res, &local_client()).unwrap();
-        assert_eq!(class.debname, "sid_main_binary-amd64_Packages.gz");
+        assert_eq!(class.cache_name, "sid_main_binary-amd64_Packages.gz");
         assert_eq!(class.resource_kind, ResourceKind::Packages);
         let origin = class
             .origin_fields
@@ -1432,7 +1432,7 @@ mod tests {
         };
         let class = classify_request(&res, &local_client()).unwrap();
         assert_eq!(
-            class.debname,
+            class.cache_name,
             "4f8878062744fae5ff91f1ad0f3efecc760514381bf029d06bdf7023cfc379ba"
         );
         assert_eq!(
@@ -1507,7 +1507,7 @@ mod tests {
             filename: "icons-128x128.tar.gz",
         };
         let class = classify_request(&icon, &local_client()).unwrap();
-        assert_eq!(class.debname, "sid_main_icons-128x128.tar.gz");
+        assert_eq!(class.cache_name, "sid_main_icons-128x128.tar.gz");
         assert_eq!(class.resource_kind.layout(), CacheLayout::Dists);
 
         let sources = ResourceFile::Sources {
@@ -1517,7 +1517,7 @@ mod tests {
             filename: "Sources.gz",
         };
         let class = classify_request(&sources, &local_client()).unwrap();
-        assert_eq!(class.debname, "sid_main_Sources.gz");
+        assert_eq!(class.cache_name, "sid_main_Sources.gz");
 
         let translation = ResourceFile::Translation {
             mirror_path: "debian",
@@ -1526,19 +1526,19 @@ mod tests {
             filename: "Translation-en.bz2",
         };
         let class = classify_request(&translation, &local_client()).unwrap();
-        assert_eq!(class.debname, "sid_main_Translation-en.bz2");
+        assert_eq!(class.cache_name, "sid_main_Translation-en.bz2");
     }
 
     #[test]
-    fn classify_flat_metadata() {
+    fn classify_flat_index() {
         let res = ResourceFile::Flat {
-            kind: FlatKind::Metadata,
+            kind: FlatKind::Index,
             mirror_path: "apt",
             filename: "InRelease",
         };
         let class = classify_request(&res, &local_client()).unwrap();
-        assert_eq!(class.debname, "InRelease");
-        assert_eq!(class.resource_kind, ResourceKind::FlatMetadata);
+        assert_eq!(class.cache_name, "InRelease");
+        assert_eq!(class.resource_kind, ResourceKind::FlatIndex);
     }
 
     #[test]
@@ -1549,7 +1549,7 @@ mod tests {
             filename: "twilio-cli_5.0.0_amd64.deb",
         };
         let class = classify_request(&res, &local_client()).unwrap();
-        assert_eq!(class.debname, "twilio-cli_5.0.0_amd64.deb");
+        assert_eq!(class.cache_name, "twilio-cli_5.0.0_amd64.deb");
         assert_eq!(class.resource_kind, ResourceKind::FlatPool);
     }
 
@@ -1670,7 +1670,7 @@ mod tests {
             );
         }
         let res = ResourceFile::Flat {
-            kind: FlatKind::Metadata,
+            kind: FlatKind::Index,
             mirror_path: "a%2Fb",
             filename: "Packages.gz",
         };
@@ -1710,7 +1710,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_pdiff_patch_debnames() {
+    fn cached_pdiff_patch_cache_names() {
         let p = "T-2024-09-24-2005.48-F-2024-09-23-2021.00.gz";
         for ok in [
             format!("sid_main_binary-amd64_Packages.diff_{p}"),
@@ -1737,7 +1737,7 @@ mod tests {
         // A client updating by pdiff never fetches the full `Packages`, so
         // a `Packages` patch must carry its architecture's origin or the
         // origin expires and cleanup sweeps the debs it still references.
-        for (dir, debname, origin_arch) in [
+        for (dir, cache_name, origin_arch) in [
             (
                 "binary-amd64/Packages.diff",
                 "sid_main_binary-amd64_Packages.diff_",
@@ -1761,10 +1761,10 @@ mod tests {
             let path = format!("debian/dists/sid/main/{dir}/{P}");
             let res = parse_request_path(&path).expect("parses");
             let class = classify_request(&res, &local_client()).expect(&path);
-            assert_eq!(class.debname, format!("{debname}{P}"), "{path}");
+            assert_eq!(class.cache_name, format!("{cache_name}{P}"), "{path}");
             // Cleanup's retention and the collision guard recognise the
             // patch by the name minted here.
-            assert!(is_cached_pdiff_patch(&class.debname), "{path}");
+            assert!(is_cached_pdiff_patch(&class.cache_name), "{path}");
             assert_eq!(class.resource_kind, ResourceKind::Pdiff, "{path}");
             let expected = origin_arch.map(|architecture| OriginFields {
                 distribution: "sid".to_owned(),
@@ -1852,7 +1852,7 @@ mod tests {
                 Permanent,
                 DistsByHash,
             ),
-            (ResourceKind::FlatMetadata, Volatile, Flat),
+            (ResourceKind::FlatIndex, Volatile, Flat),
             (ResourceKind::FlatPool, Permanent, Flat),
             (
                 ResourceKind::FlatByHash(HashAlgo::Sha256, ByHashContent::Other),
@@ -1876,9 +1876,9 @@ mod tests {
             filename: "Release",
         };
         let class = classify_request(&res, &local_client()).unwrap();
-        assert_eq!(class.debname, "trixie_main_binary-amd64_Release");
+        assert_eq!(class.cache_name, "trixie_main_binary-amd64_Release");
         assert_eq!(class.resource_kind, ResourceKind::ComponentRelease);
-        // A per-component Release is metadata about the indices, never a
+        // A per-component Release describes the other indexes, never a
         // per-binary origin - not even for a real architecture.
         assert!(class.origin_fields.is_none());
     }
@@ -1886,7 +1886,7 @@ mod tests {
     #[test]
     fn classify_decodes_each_field_separately() {
         // `%69` decodes to `i`; the decoded values are what reach the mirror
-        // path and the debname.
+        // path and the cache name.
         let res = ResourceFile::Release {
             mirror_path: "deb%69an",
             distribution: "s%69d",
@@ -1894,7 +1894,7 @@ mod tests {
         };
         let class = classify_request(&res, &local_client()).unwrap();
         assert_eq!(&*class.mirror_path, "debian");
-        assert_eq!(class.debname, "sid_InRelease");
+        assert_eq!(class.cache_name, "sid_InRelease");
     }
 
     #[test]
@@ -1957,7 +1957,7 @@ mod tests {
         ] {
             let res = parse_request_path(path).expect("parses as a pool file");
             let class = classify_request(&res, &local_client()).expect(path);
-            assert_eq!(class.debname, "libgtk-3-0_3.24.41-1_amd64.deb", "{path}");
+            assert_eq!(class.cache_name, "libgtk-3-0_3.24.41-1_amd64.deb", "{path}");
         }
     }
 
@@ -2063,7 +2063,7 @@ mod tests {
         let res =
             parse_request_path("debian/dists/sid/main/i18n/Translation-en_GB.xz").expect("parses");
         let class = classify_request(&res, &local_client()).expect("classifies");
-        assert_eq!(class.debname, "sid_main_Translation-en_GB.xz");
+        assert_eq!(class.cache_name, "sid_main_Translation-en_GB.xz");
     }
 
     /// Regression (cache-name collision): a `Packages` index joins its
@@ -2108,14 +2108,14 @@ mod tests {
         let res = parse_request_path("debian/dists/sid/main/i18n/Translation-en_Packages")
             .expect("parses");
         let class = classify_request(&res, &local_client()).expect("classifies");
-        assert_eq!(class.debname, "sid_main_Translation-en_Packages");
+        assert_eq!(class.cache_name, "sid_main_Translation-en_Packages");
         assert_eq!(class.resource_kind, ResourceKind::Translation);
 
         for arch in ["binary-amd64", "binary-all", "dep11", "i18n", "source"] {
             let path = format!("debian/dists/sid/main/{arch}/Packages.xz");
             let res = parse_request_path(&path).expect("parses");
             let class = classify_request(&res, &local_client()).expect(&path);
-            assert_eq!(class.debname, format!("sid_main_{arch}_Packages.xz"));
+            assert_eq!(class.cache_name, format!("sid_main_{arch}_Packages.xz"));
             assert_eq!(class.resource_kind, ResourceKind::Packages);
         }
     }
@@ -2123,7 +2123,7 @@ mod tests {
     #[test]
     fn name_max_is_the_platform_limit() {
         assert_eq!(Ok(NAME_MAX), usize::try_from(nix::libc::NAME_MAX));
-        assert_eq!(MAX_DEBNAME_LEN + ".partial".len(), NAME_MAX);
+        assert_eq!(MAX_CACHE_NAME_LEN + ".partial".len(), NAME_MAX);
     }
 
     /// [`ValidateKind`] carries both a label and the validator to apply; this

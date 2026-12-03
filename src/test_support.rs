@@ -13,7 +13,7 @@ use crate::{
     fs_open::SharedCacheFile,
     guards::DownloadBarrier,
     partial_claim::PartialClaim,
-    partial_file::TempPath,
+    partial_file::DownloadPath,
     precise_instant::PreciseInstant,
 };
 
@@ -28,16 +28,16 @@ pub(crate) fn structured_mirror(host: &str, path: &str) -> Mirror {
 
 pub(crate) fn structured_pool_key<'a>(
     mirror: &'a Mirror,
-    debname: &'a str,
+    cache_name: &'a str,
 ) -> CacheEntryKeyRef<'a> {
-    CacheEntryKeyRef::new(mirror, debname, CacheLayout::StructuredPool)
+    CacheEntryKeyRef::new(mirror, cache_name, CacheLayout::StructuredPool)
 }
 
 pub(crate) fn local_client() -> ClientInfo {
     ClientInfo::new(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
 }
 
-pub(crate) fn connection_details(debname: &str) -> ConnectionDetails {
+pub(crate) fn connection_details(cache_name: &str) -> ConnectionDetails {
     let mirror = structured_mirror("fixture.test", "/debian");
     ConnectionDetails {
         client: local_client(),
@@ -45,7 +45,7 @@ pub(crate) fn connection_details(debname: &str) -> ConnectionDetails {
         upstream_host: mirror.host().clone(),
         remapped_from: None,
         mirror,
-        debname: debname.to_owned(),
+        cache_name: cache_name.to_owned(),
         resource_kind: ResourceKind::Pool,
         origin_fields: None,
     }
@@ -187,10 +187,10 @@ pub(crate) fn kept_partial(
     path: &CachePath,
     quota: &CacheQuota,
     adopted: u64,
-) -> (TempPath, ReservedPartial) {
+) -> (DownloadPath, ReservedPartial) {
     let claim = PartialClaim::acquire(path.clone()).expect("unclaimed test path");
     (
-        TempPath::keeping(claim.clone(), quota.clone()),
+        DownloadPath::keeping(claim.clone(), quota.clone()),
         ReservedPartial::new(claim, adopted),
     )
 }
@@ -208,7 +208,7 @@ pub(crate) fn shared_cache_file(content: &[u8]) -> std::sync::Arc<SharedCacheFil
 /// Register a cache writer with a 1 MiB reservation for cancellation tests.
 pub(crate) async fn download_barrier(
     details: &ConnectionDetails,
-    guard: TempPath,
+    guard: DownloadPath,
     quota: &CacheQuota,
     partial: Option<ReservedPartial>,
 ) -> (ActiveDownloads, DownloadBarrier) {
@@ -218,7 +218,7 @@ pub(crate) async fn download_barrier(
     let active = ActiveDownloads::new();
     let length = ContentLength::Exact(crate::nonzero!(1024 * 1024));
     let reservation = quota
-        .acquire(&details.client, length, 0, partial, &details.debname)
+        .acquire(&details.client, length, 0, partial, &details.cache_name)
         .await
         .unwrap();
     let origination = active.originate_uncapped(details.key());

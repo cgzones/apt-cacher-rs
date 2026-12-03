@@ -93,13 +93,13 @@ static RELEASE_WALK: WalkContext = WalkContext {
 /// `failed` is set when a cache I/O failure, already logged, was the cause
 /// (`UnitStats::failed`).
 pub(super) async fn build_byhash_reference_set(
-    cache_root: &Path,
+    cache_dir: &Path,
     release_dir: &CachePath,
     layout: CacheLayout,
     expected_dists: &[&str],
     failed: &mut bool,
 ) -> Option<ByHashReferenceSet> {
-    let mut walker = Walker::below(cache_root, release_dir, &RELEASE_WALK, ());
+    let mut walker = Walker::below(cache_dir, release_dir, &RELEASE_WALK, ());
 
     let mut set = ByHashReferenceSet {
         sha256: HashSet::new(),

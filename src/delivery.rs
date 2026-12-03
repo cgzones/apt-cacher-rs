@@ -114,7 +114,7 @@ pub(crate) struct ServeOutcome {
     /// Bytes actually shipped.
     pub(crate) transferred: u64,
     /// A 206 delivery (recorded on the `deliveries` row).
-    pub(crate) partial: bool,
+    pub(crate) ranged: bool,
     /// Client-side transfer window (from the first body byte).
     pub(crate) elapsed: Duration,
     pub(crate) end: DeliveryEnd,
@@ -134,7 +134,7 @@ pub(crate) fn finish_cached_serve(
     let ServeOutcome {
         size,
         transferred,
-        partial,
+        ranged,
         elapsed,
         end,
     } = outcome;
@@ -153,7 +153,7 @@ pub(crate) fn finish_cached_serve(
         metrics::SERVED_TOTAL.increment();
         info!(
             "Served {what} {volatile}file {} from mirror {}{aliased} for {who} {} in {} via {via} ({})",
-            cd.debname,
+            cd.cache_name,
             cd.mirror,
             cd.client,
             HumanFmt::Time(in_time),
@@ -161,11 +161,11 @@ pub(crate) fn finish_cached_serve(
         );
         return Some(DbCmdTransfer {
             mirror: cd.mirror.clone(),
-            debname: cd.debname.clone(),
+            cache_name: cd.cache_name.clone(),
             size,
             elapsed,
             client_ip: cd.client.ip(),
-            kind: TransferKind::Delivery { partial },
+            kind: TransferKind::Delivery { ranged },
         });
     };
 
@@ -176,7 +176,7 @@ pub(crate) fn finish_cached_serve(
     };
     let _reported = abort.conclude(Some(&cd.client), format_args!(
         "Aborted serving {what} {volatile}file {} from mirror {}{aliased} for {who} {} in {} via {via} ({segment})",
-        cd.debname,
+        cd.cache_name,
         cd.mirror,
         cd.client,
         HumanFmt::Time(in_time),
@@ -213,7 +213,7 @@ mod tests {
             ServeOutcome {
                 size: 10,
                 transferred: 4,
-                partial: false,
+                ranged: false,
                 elapsed: Duration::from_millis(5),
                 end: DeliveryEnd::Aborted(failure),
             }

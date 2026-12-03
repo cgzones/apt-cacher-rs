@@ -26,7 +26,7 @@ use crate::{
 /// Why a download could not be committed to the cache. Every variant retires
 /// the active-downloads entry and skips the DB records;
 /// [`Self::ChecksumMismatch`] additionally arms the verify throttle and
-/// unlinks the temp file, [`Self::Flush`] unlinks it too, all in
+/// unlinks the download file, [`Self::Flush`] unlinks it too, all in
 /// [`verify_and_rename`]'s job, while the two transient variants keep it for
 /// a later resume.
 ///
@@ -36,14 +36,14 @@ use crate::{
 pub(crate) enum CommitError {
     #[error("checksum mismatch")]
     ChecksumMismatch,
-    /// Reading the temp file back for verification, or the `fstat` that ties
+    /// Reading the download file back for verification, or the `fstat` that ties
     /// the rename to the verified file, failed. Fail-closed. Counted
     /// (`CACHE_IO_FAILURE`) and logged where it arises. Also a job cancelled
     /// by runtime shutdown, which is logged but not counted as an I/O failure.
     #[error("verification I/O error")]
     VerifyIo(#[source] std::io::Error),
     /// The `fsync` before the rename failed. Fail-closed, counted and logged
-    /// where it arises. The temp file is removed, not kept: after a failed
+    /// where it arises. The download file is removed, not kept: after a failed
     /// flush the kernel may have dropped pages it could not write while the
     /// page cache still reads back whole, so a resume could build on bytes
     /// that never reached the disk.
@@ -56,7 +56,7 @@ pub(crate) enum CommitError {
     Rename(#[source] std::io::Error),
 }
 
-/// What the downloaded temp file is verified against.
+/// What the download file is verified against.
 enum VerifyKind {
     /// For a by-hash resource the algorithm is the one from the `<algo>` URL
     /// path segment, never inferred from the digest length; for a
@@ -67,7 +67,7 @@ enum VerifyKind {
     /// digest did not agree. Cached unverified and counted as a coverage gap
     /// (`CHECKSUM_UNVERIFIED`).
     Unknown,
-    /// Not verifiable by this module today (other metadata, flat-pool .debs
+    /// Not verifiable by this module today (other indexes, flat-pool .debs
     /// with Layer-B path-alignment deferred): cached unverified *without*
     /// counting a coverage gap.
     Unverifiable,
@@ -93,17 +93,17 @@ fn byhash_verify_kind(algo: HashAlgo, filename: &str) -> VerifyKind {
 /// Verify through the finished descriptor and return its identity for the
 /// rename. Even an unverified download needs the metadata check. The writer
 /// has finished, so size and mtime stay valid through hashing and stamping.
-fn verify_temp_file(
+fn verify_download_file(
     file: &std::fs::File,
-    temp_path: &Path,
+    download_path: &Path,
     kind: VerifyKind,
     streamed: Option<StreamedDigest>,
 ) -> Result<Metadata, CommitError> {
     let meta = file.metadata().map_err(|err| {
         metrics::CACHE_IO_FAILURE.increment();
         error!(
-            "Failed to stat temp file {} before rename; discarding the download, not caching:  {}",
-            temp_path.log_path(),
+            "Failed to stat download file {} before rename; discarding the download, not caching:  {}",
+            download_path.log_path(),
             ErrorReport(&err)
         );
         CommitError::VerifyIo(err)
@@ -118,16 +118,17 @@ fn verify_temp_file(
     };
 
     let algo = expected.algo();
-    let computed = download_digest(file, meta.len(), temp_path, algo, streamed).map_err(|err| {
-        metrics::CACHE_IO_FAILURE.increment();
-        error!(
-            "Failed to read {} for {} verification; discarding the download, not caching:  {}",
-            temp_path.log_path(),
-            algo.as_str(),
-            ErrorReport(&err),
-        );
-        CommitError::VerifyIo(err)
-    })?;
+    let computed =
+        download_digest(file, meta.len(), download_path, algo, streamed).map_err(|err| {
+            metrics::CACHE_IO_FAILURE.increment();
+            error!(
+                "Failed to read {} for {} verification; discarding the download, not caching:  {}",
+                download_path.log_path(),
+                algo.as_str(),
+                ErrorReport(&err),
+            );
+            CommitError::VerifyIo(err)
+        })?;
     if computed != expected {
         metrics::CHECKSUM_MISMATCH.increment();
         return Err(CommitError::ChecksumMismatch);
@@ -136,7 +137,7 @@ fn verify_temp_file(
     metrics::CHECKSUM_VERIFIED.increment();
     // The writer is done and rename preserves the inode and mtime. A
     // best-effort stamp here saves cleanup a cold read of the entire file.
-    verified_marker::stamp(file, temp_path, FileIdentity::of(&meta), &expected);
+    verified_marker::stamp(file, download_path, FileIdentity::of(&meta), &expected);
     Ok(meta)
 }
 
@@ -181,7 +182,7 @@ pub(crate) struct RenamePlan {
     pub(crate) resource_kind: ResourceKind,
     /// The download's cache entry, shared with its write lease.
     ///
-    /// `debname` is the on-disk leaf name. For a by-hash resource this is the
+    /// `cache_name` is the on-disk leaf name. For a by-hash resource this is the
     /// hex digest; for `Pool` it is the basename used directly as the
     /// registry-lookup key; for other kinds it is kept only for log context.
     ///
@@ -217,7 +218,7 @@ enum DigestSource<'a> {
 /// must agree about which digest decides a download.
 fn digest_source<'a>(
     resource_kind: ResourceKind,
-    debname: &'a str,
+    cache_name: &'a str,
     raw_uri_path: &'a str,
     verify_enabled: bool,
 ) -> DigestSource<'a> {
@@ -231,7 +232,7 @@ fn digest_source<'a>(
         // Layer B: a pool .deb's key is its bare basename, the form
         // `package_slot` registers. Flat-pool downloads are
         // not verified this way, so no flat variant is needed.
-        ResourceKind::Pool => DigestSource::Registry(Cow::Borrowed(debname)),
+        ResourceKind::Pool => DigestSource::Registry(Cow::Borrowed(cache_name)),
         // Layer C: the full host-relative URI path, normalized like the
         // `release_dir` `ingest_release_file` inserted it under
         // ("<release_dir>/<rel>").
@@ -244,7 +245,7 @@ fn digest_source<'a>(
         | ResourceKind::Sources
         | ResourceKind::Translation
         | ResourceKind::Icon
-        | ResourceKind::FlatMetadata
+        | ResourceKind::FlatIndex
         | ResourceKind::FlatPool
         | ResourceKind::Pdiff => DigestSource::Absent,
     }
@@ -252,10 +253,10 @@ fn digest_source<'a>(
 
 /// Which digest, if any, a download will be verified against, decided from
 /// the request alone so a body loop can hash incrementally and spare
-/// [`verify_temp_file`] its re-read of the finished file.
+/// [`verify_download_file`] its re-read of the finished file.
 ///
 /// A [`DigestSource::Registry`] kind is not simply `Some(Sha256)`: when the
-/// lookup misses (the ordinary state on a cold cache) `verify_temp_file`
+/// lookup misses (the ordinary state on a cold cache) `verify_download_file`
 /// hashes nothing, so a several-hundred-megabyte `.deb` would be hashed
 /// inline on the worker for a digest nothing ever compares. A disagreement
 /// with the commit-time decision (the registry gained or lost the digest in
@@ -266,13 +267,13 @@ fn digest_source<'a>(
 pub(crate) fn stream_hash_algo_for_download(
     resource_kind: ResourceKind,
     raw_uri_path: &str,
-    debname: &str,
+    cache_name: &str,
     authority: &str,
     mirror_path: &str,
 ) -> Option<HashAlgo> {
     match digest_source(
         resource_kind,
-        debname,
+        cache_name,
         raw_uri_path,
         global_config().verify_checksums,
     ) {
@@ -300,7 +301,7 @@ fn log_registry_miss(plan: &RenamePlan, key: &str, miss: RegistryMiss) {
         plan.key.mirror.format_authority(),
         plan.key.mirror.path(),
         key.escape_debug(),
-        plan.key.debname
+        plan.key.cache_name
     );
 }
 
@@ -318,15 +319,15 @@ fn registry_verify_kind(plan: &RenamePlan, key: &str) -> VerifyKind {
     )
 }
 
-/// `rename(2)` the finished temp file into the cache, creating the
+/// `rename(2)` the finished download file into the cache, creating the
 /// destination directory only when it turns out to be missing, so the
 /// steady state costs no `mkdir`.
 ///
-/// `rename(2)` reports `ENOENT` for a missing *source* too, so a lost temp
+/// `rename(2)` reports `ENOENT` for a missing *source* too, so a lost download
 /// file costs one wasted `mkdir` before failing with the same errno. A
 /// `create_dir_all` failure surfaces through `CommitError::Rename`.
-fn rename_into_cache(temp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
-    match std::fs::rename(temp_path, dest_path) {
+fn rename_into_cache(download_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    match std::fs::rename(download_path, dest_path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         result => return result,
     }
@@ -335,14 +336,14 @@ fn rename_into_cache(temp_path: &Path, dest_path: &Path) -> std::io::Result<()> 
         std::fs::create_dir_all(parent)?;
     }
 
-    std::fs::rename(temp_path, dest_path)
+    std::fs::rename(download_path, dest_path)
 }
 
 /// Whether `path` still names the file `verified` was taken from (same device
 /// and inode, `lstat`, so a symlink planted in its place fails too).
 ///
 /// The commit verifies the open descriptor but renames by path, so a
-/// process of the same user that replaced the temp file between the two
+/// process of the same user that replaced the download file between the two
 /// would otherwise have its file renamed into the cache unverified. The
 /// check narrows that window from the whole verification (a full hash of
 /// a large download) to the gap between the `lstat` and the `rename(2)`;
@@ -357,7 +358,7 @@ fn check_path_names_file(path: &Path, verified: &Metadata) -> std::io::Result<()
         Ok(())
     } else {
         Err(std::io::Error::other(
-            "the temp file's path no longer names the verified file (replaced after verification)",
+            "the download file's path no longer names the verified file (replaced after verification)",
         ))
     }
 }
@@ -370,10 +371,10 @@ pub(crate) struct FinishedCacheFile {
     /// may need.
     file: std::fs::File,
     /// The digest the download computed incrementally over the bytes it
-    /// wrote, when it could; spares `verify_temp_file` the re-read. `None`
+    /// wrote, when it could; spares `verify_download_file` the re-read. `None`
     /// from every path that cannot produce one -- the zero-copy splice loop
     /// (the plaintext never reaches userspace), a resumed
-    /// download whose temp file already held a prefix, `volatile.rs`, and the
+    /// download whose download file already held a prefix, `volatile.rs`, and the
     /// hyper backend, which verifies the completed file at commit.
     digest: Option<StreamedDigest>,
 }
@@ -400,11 +401,11 @@ impl FinishedCacheFile {
         path: &CachePath,
     ) -> Result<(std::fs::File, Metadata), CommitError> {
         let Self { file, digest } = self;
-        let meta = verify_temp_file(&file, path, kind, digest)?;
+        let meta = verify_download_file(&file, path, kind, digest)?;
         file.sync_all().map_err(|err| {
             metrics::CACHE_IO_FAILURE.increment();
             error!(
-                "Failed to sync temp file {path} before rename; discarding the download, not caching:  {}",
+                "Failed to sync download file {path} before rename; discarding the download, not caching:  {}",
                 ErrorReport(&err)
             );
             CommitError::Flush(err)
@@ -413,7 +414,7 @@ impl FinishedCacheFile {
     }
 }
 
-/// Verify the finished temp file and rename it into the cache.
+/// Verify the finished download file and rename it into the cache.
 ///
 /// Everything that touches the disk runs as **one** blocking job owning the
 /// descriptor, the write lease and the reservation, in order: an `fstat`,
@@ -451,17 +452,17 @@ pub(crate) async fn verify_and_rename(
     // stays global-free.
     let kind = match digest_source(
         plan.resource_kind,
-        key.debname,
+        key.cache_name,
         &plan.raw_uri_path,
         verify_enabled,
     ) {
-        DigestSource::InUrl(algo) => byhash_verify_kind(algo, key.debname),
+        DigestSource::InUrl(algo) => byhash_verify_kind(algo, key.cache_name),
         DigestSource::Registry(key) => registry_verify_kind(plan, &key),
         DigestSource::Absent => VerifyKind::Unverifiable,
     };
 
     // For the rename-failure line of a job that died with the guard.
-    let temp_path = lease.partial_path().expect("commit runs once per barrier");
+    let download_path = lease.partial_path().expect("commit runs once per barrier");
 
     // Set just before the rename, so a job that dies is attributed to the
     // step it died in: the two keep their distinct messages and variants.
@@ -485,7 +486,7 @@ pub(crate) async fn verify_and_rename(
                         lease.reject_checksum();
                         warn!(
                             "Checksum mismatch for {} from host {} mirror {}; discarding the download, not caching",
-                            key.debname,
+                            key.cache_name,
                             key.mirror.format_authority(),
                             key.mirror.path(),
                         );
@@ -540,7 +541,7 @@ pub(crate) async fn verify_and_rename(
         // published `Cancelled`.
         Err(join_err) if renaming.load(Ordering::Relaxed) => {
             let err = std::io::Error::other(join_err);
-            report_rename_failure(&temp_path, &plan.dest_path, &err);
+            report_rename_failure(&download_path, &plan.dest_path, &err);
             Err(CommitError::Rename(err))
         }
         // Runtime shutdown cancelled the job. Intentionally does not bump
@@ -548,7 +549,7 @@ pub(crate) async fn verify_and_rename(
         Err(join_err) => {
             error!(
                 "Failed to run the verification task for {} from host {}; discarding the download, not caching:  {}",
-                key.debname,
+                key.cache_name,
                 key.mirror.format_authority(),
                 ErrorReport(&join_err),
             );
@@ -560,10 +561,10 @@ pub(crate) async fn verify_and_rename(
 /// A directory planted at the destination fails the rename with `EISDIR`: a
 /// non-regular entry, not a failed syscall. The inode-mismatch and dead-job
 /// errors carry no errno and stay `CACHE_IO_FAILURE`.
-fn report_rename_failure(temp_path: &CachePath, dest_path: &CachePath, err: &std::io::Error) {
+fn report_rename_failure(download_path: &CachePath, dest_path: &CachePath, err: &std::io::Error) {
     count_cache_failure(err);
     error!(
-        "Failed to rename temp file {temp_path} to {dest_path}; leaving the download uncached:  {}",
+        "Failed to rename download file {download_path} to {dest_path}; leaving the download uncached:  {}",
         ErrorReport(err)
     );
 }
@@ -578,7 +579,7 @@ mod tests {
     use std::io::Write as _;
 
     #[test]
-    fn verify_temp_file_table() {
+    fn verify_download_file_table() {
         let expected = || byhash_verify_kind(HashAlgo::Sha256, HELLO_SHA256);
         let hello = || {
             index_parser::byhash_digest_for_algo(HashAlgo::Sha256, HELLO_SHA256)
@@ -635,7 +636,7 @@ mod tests {
             ),
         ] {
             let f = temp_file_with(content.as_bytes());
-            let result = verify_temp_file(f.as_file(), f.path(), kind, streamed);
+            let result = verify_download_file(f.as_file(), f.path(), kind, streamed);
             if matches {
                 assert!(result.is_ok(), "{label}: {result:?}");
             } else {
@@ -699,7 +700,7 @@ mod tests {
             ResourceKind::Sources,
             ResourceKind::Translation,
             ResourceKind::Icon,
-            ResourceKind::FlatMetadata,
+            ResourceKind::FlatIndex,
             ResourceKind::FlatPool,
             ResourceKind::Pdiff,
         ] {
@@ -725,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_temp_file_returns_reject_verifyio() {
+    fn unreadable_download_file_returns_reject_verifyio() {
         let f = temp_file_with(b"hello world");
         let write_only = nofollow_options()
             .write(true)
@@ -733,7 +734,7 @@ mod tests {
             .expect("open write-only");
         let kind = byhash_verify_kind(HashAlgo::Sha256, HELLO_SHA256);
         assert!(matches!(
-            verify_temp_file(&write_only, f.path(), kind, None),
+            verify_download_file(&write_only, f.path(), kind, None),
             Err(CommitError::VerifyIo(_))
         ));
     }
@@ -765,10 +766,10 @@ mod tests {
             let algo = algo.expect("asserted above");
 
             let f = temp_file_with(b"not hello world");
-            let kind = byhash_verify_kind(algo, &class.debname);
+            let kind = byhash_verify_kind(algo, &class.cache_name);
             assert!(
                 matches!(
-                    verify_temp_file(f.as_file(), f.path(), kind, None),
+                    verify_download_file(f.as_file(), f.path(), kind, None),
                     Err(CommitError::ChecksumMismatch)
                 ),
                 "{path}"
@@ -786,7 +787,7 @@ mod tests {
             "a digest whose length contradicts its URL algorithm must not become an expectation"
         );
         let f = temp_file_with(b"hello world");
-        verify_temp_file(f.as_file(), f.path(), kind, None).expect("cache unverified");
+        verify_download_file(f.as_file(), f.path(), kind, None).expect("cache unverified");
     }
 
     #[test]
@@ -818,35 +819,35 @@ mod tests {
     }
 
     #[test]
-    fn verify_temp_file_stamps_the_cleanup_marker_on_a_registry_match() {
+    fn verify_download_file_stamps_the_cleanup_marker_on_a_registry_match() {
         use crate::verified_marker::has_valid_marker;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let temp_path = dir.path().join("pkg.deb.part");
+        let download_path = dir.path().join("pkg.deb.part");
         let payload = b"a small deb body";
-        // Read + write, like a download's temp file; the cursor is left at
+        // Read + write, like a real download file; the cursor is left at
         // the end, so verification has to rewind before hashing.
-        let mut temp_file = nofollow_options()
+        let mut download_file = nofollow_options()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(&temp_path)
+            .open(&download_path)
             .expect("create");
-        temp_file.write_all(payload).expect("write");
+        download_file.write_all(payload).expect("write");
         let digest: [u8; 32] = {
             use sha2::Digest as _;
             sha2::Sha256::digest(payload).into()
         };
 
         let kind = VerifyKind::Expected(Digest::Sha256(Box::new(digest)));
-        verify_temp_file(&temp_file, &temp_path, kind, None).expect("registry match");
+        verify_download_file(&download_file, &download_path, kind, None).expect("registry match");
 
-        let file = std::fs::File::open(&temp_path).expect("reopen");
+        let file = std::fs::File::open(&download_path).expect("reopen");
         let meta = file.metadata().expect("metadata");
         assert!(
             has_valid_marker(
                 &file,
-                &temp_path,
+                &download_path,
                 FileIdentity::of(&meta),
                 &Digest::from_bytes(HashAlgo::Sha256, &digest).expect("matching digest length")
             ),
@@ -865,7 +866,7 @@ mod tests {
         // Replaced by rename: same path, different inode.
         let other = dir.path().join("other");
         std::fs::write(&other, b"swapped").expect("write replacement");
-        std::fs::rename(&other, &path).expect("swap the temp file");
+        std::fs::rename(&other, &path).expect("swap the download file");
         assert!(check_path_names_file(&path, &verified).is_err());
 
         // Replaced by a symlink to a file with the right content elsewhere.

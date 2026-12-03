@@ -8,7 +8,7 @@
 //! for an exponentially growing window (doubling per consecutive failure,
 //! capped). A successful commit clears the entry.
 //!
-//! Keyed like `active_downloads`: `(Mirror, debname, CacheLayout)`, where
+//! Keyed like `active_downloads`: `(Mirror, cache_name, CacheLayout)`, where
 //! `Mirror` is the alias-resolved mirror
 //! (`request_dispatch::decide_request`), so every alias of a mirror shares
 //! one throttle entry.
@@ -55,7 +55,7 @@ pub(crate) fn refusal(conn_details: &ConnectionDetails, lead: &str) -> Option<De
     } = global_verify_throttle().check(conn_details.key())?;
     warn_once_or_info!(
         "{lead} request for {} from client {} since it recently failed checksum verification ({failures} consecutive failures), retry in {}",
-        conn_details.debname,
+        conn_details.cache_name,
         conn_details.client,
         HumanFmt::Time(remaining)
     );
@@ -90,7 +90,7 @@ impl VerifyThrottle {
         let map = self.map.read();
         let keys: usize = map
             .keys()
-            .map(|key| key.mirror.heap_bytes() + key.debname.capacity())
+            .map(|key| key.mirror.heap_bytes() + key.cache_name.capacity())
             .sum();
         Footprint {
             entries: map.len(),
@@ -140,7 +140,7 @@ impl VerifyThrottle {
             _ => 1,
         };
         if previous.is_none() && map.len() >= MAX_THROTTLE_ENTRIES {
-            // Best-effort cap: purge entries whose streak already reset,
+            // Best-effort cap: evict entries whose streak already reset,
             // then clear outright rather than implement proper LRU.
             let cap = self.cap;
             map.retain(|_, entry| now <= entry.until + cap);
@@ -175,7 +175,7 @@ impl VerifyThrottle {
         self.map.write().remove(&key);
     }
 
-    /// Resources inside a backoff window; expired-but-not-yet-purged streak
+    /// Resources inside a backoff window; expired-but-not-yet-evicted streak
     /// entries are excluded.
     #[must_use]
     pub(crate) fn active_len(&self) -> usize {
@@ -358,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn bounding_purges_expired_streaks_then_clears() {
+    fn bounding_evicts_expired_streaks_then_clears() {
         let t = throttle();
         let mirror = test_mirror();
         let t0 = Instant::now();
@@ -369,7 +369,7 @@ mod tests {
         assert_eq!(t.map.read().len(), MAX_THROTTLE_ENTRIES);
 
         // All existing streaks are past their reset TTL: the new insert
-        // purges them instead of clearing.
+        // evicts them instead of clearing.
         let later = t0 + BASE + CAP + SECOND;
         t.record_failure_at(key(&mirror, "fresh.deb"), later);
         assert_eq!(t.map.read().len(), 1);

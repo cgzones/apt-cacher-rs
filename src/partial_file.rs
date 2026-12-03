@@ -1,10 +1,10 @@
 //! Partial-download file lifecycle: the `.partial` file a permanent download
-//! is written to, the random temp file a volatile one uses, and the
-//! [`TempPath`] guard that decides what happens to either on drop.
+//! is written to, the scratch file a volatile one uses, and the
+//! [`DownloadPath`] guard that decides what happens to either on drop.
 //!
 //! One download runs `InitBarrier` (`guards.rs`) -> [`prepare_partial_resume`]
 //! (open or reserve the `.partial`) -> [`PartialDownload::into_target`] ->
-//! `RenameBarrier::commit` (`guards.rs`), which consumes the [`TempPath`] on
+//! `RenameBarrier::commit` (`guards.rs`), which consumes the [`DownloadPath`] on
 //! the atomic rename. The `.partial` lives in the `tmp/` sibling of the
 //! rename target ([`CachePaths::partial_file`]) so that rename never crosses
 //! a filesystem.
@@ -57,7 +57,7 @@ pub(crate) struct TargetMetadata {
 /// in that same job first.
 fn finish_target(
     file: std::fs::File,
-    guard: TempPath,
+    guard: DownloadPath,
     initial: Option<TargetMetadata>,
     target: TargetFile,
 ) -> Result<DownloadTarget, CacheError> {
@@ -85,7 +85,7 @@ fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
 /// Tri-state of an in-progress download's partial-file handling.
 ///
 /// - `Scratch`: non-permanent cache flavor — no partial-file semantics; caller creates a
-///   random temp file for the download.
+///   scratch file for the download.
 /// - `Fresh`: permanent cache flavor with no valid existing partial; the guard reserves
 ///   the deterministic partial path so a failed download can be resumed on the next attempt.
 /// - `Resumable`: permanent cache flavor with an existing valid partial whose file handle
@@ -97,17 +97,17 @@ fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
 /// (upstream 5xx, a fallback to another backend) and is picked up by the next
 /// attempt. Discarding one is always explicit: [`Self::discard_resume`] for
 /// a stale partial (a 200 answering an unsupported `Range`, a 416, an invalid
-/// `Content-Range`), `TempPath::remove_blocking` for known-bad bytes.
+/// `Content-Range`), `DownloadPath::remove_blocking` for known-bad bytes.
 pub(crate) enum PartialDownload {
     Scratch,
-    Fresh(TempPath),
+    Fresh(DownloadPath),
     Resumable(ResumablePartial),
 }
 
 /// Evidence read from the open partial. Only this module can construct it.
 pub(crate) struct ResumablePartial {
     file: std::fs::File,
-    guard: TempPath,
+    guard: DownloadPath,
     stored: UpstreamMetadata,
     offset: NonZero<u64>,
     expected_total: Option<u64>,
@@ -271,7 +271,14 @@ pub(crate) async fn prepare_partial_resume(
 ) -> Result<PartialDownload, CacheError> {
     let path = partial_path_for_barrier(CachePaths::global(), ibarrier);
     let quota = global_cache_quota().clone();
-    prepare_partial_resume_at(path, quota, ibarrier.debname(), ibarrier.mirror(), speaker).await
+    prepare_partial_resume_at(
+        path,
+        quota,
+        ibarrier.cache_name(),
+        ibarrier.mirror(),
+        speaker,
+    )
+    .await
 }
 
 /// Which backend's voice [`prepare_partial_resume`]'s lines take. The hyper
@@ -309,7 +316,7 @@ impl ResumeLog {
 async fn prepare_partial_resume_at(
     path: CachePath,
     quota: CacheQuota,
-    debname: &str,
+    cache_name: &str,
     mirror: &deb_mirror::Mirror,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, CacheError> {
@@ -318,13 +325,13 @@ async fn prepare_partial_resume_at(
         Err(path) => {
             metrics::PARTIAL_CLAIM_CONTENDED.increment();
             warn_once_or_info!(
-                "{} download {path} for {debname} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
+                "{} download {path} for {cache_name} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
                 speaker.lead("partial")
             );
             return Ok(PartialDownload::Scratch);
         }
     };
-    let mut guard = TempPath::keeping(claim, quota);
+    let mut guard = DownloadPath::keeping(claim, quota);
     // The job only inspects the file. Keeping the guard here lets a cancelled
     // request release its claim even while inspection waits for a worker.
     let path = CachePath::clone(&guard);
@@ -341,14 +348,14 @@ async fn prepare_partial_resume_at(
         } => {
             if let Some(total) = expected_total {
                 info!(
-                    "{} partial download ({} out of {}) for {debname} from mirror {mirror}, will attempt resume",
+                    "{} partial download ({} out of {}) for {cache_name} from mirror {mirror}, will attempt resume",
                     speaker.lead("found"),
                     HumanFmt::Size(offset.get()),
                     HumanFmt::Size(total),
                 );
             } else {
                 info!(
-                    "{} partial download ({}, total size unknown) for {debname} from mirror {mirror}, will attempt resume",
+                    "{} partial download ({}, total size unknown) for {cache_name} from mirror {mirror}, will attempt resume",
                     speaker.lead("found"),
                     HumanFmt::Size(offset.get()),
                 );
@@ -372,14 +379,14 @@ async fn prepare_partial_resume_at(
         PartialInspection::Empty => Ok(PartialDownload::Fresh(guard)),
         PartialInspection::NoStrongETag => {
             warn!(
-                "{} download for {debname} from mirror {mirror} lacks a strong upstream ETag, discarding instead of resuming",
+                "{} download for {cache_name} from mirror {mirror} lacks a strong upstream ETag, discarding instead of resuming",
                 speaker.lead("partial"),
             );
             guard.renew().await.map(PartialDownload::Fresh)
         }
         PartialInspection::Unsynced => {
             info!(
-                "{} download {guard} for {debname} from mirror {mirror} has no synced length matching its size; downloading again from the start",
+                "{} download {guard} for {cache_name} from mirror {mirror} has no synced length matching its size; downloading again from the start",
                 speaker.lead("partial")
             );
             guard.renew().await.map(PartialDownload::Fresh)
@@ -387,7 +394,7 @@ async fn prepare_partial_resume_at(
         PartialInspection::HardLinked(nlink) => {
             metrics::PARTIAL_HARDLINKED.increment();
             warn!(
-                "{} download {guard} for {debname} from mirror {mirror} has {nlink} hard links instead of one, discarding instead of resuming to leave the other links untouched",
+                "{} download {guard} for {cache_name} from mirror {mirror} has {nlink} hard links instead of one, discarding instead of resuming to leave the other links untouched",
                 speaker.lead("partial")
             );
             guard.renew().await.map(PartialDownload::Fresh)
@@ -395,7 +402,7 @@ async fn prepare_partial_resume_at(
     }
 }
 
-/// What [`TempPath`]'s `Drop` does with the file it guards.
+/// What [`DownloadPath`]'s `Drop` does with the file it guards.
 enum OnDrop {
     /// Leave it on disk: a `.partial` at its deterministic path, which a
     /// retried download resumes from. The guard holds the download's claim
@@ -414,12 +421,12 @@ enum OnDrop {
     Defused,
 }
 
-/// A guard over a temporary file path.
-pub(crate) struct TempPath {
+/// A guard over a download file's path.
+pub(crate) struct DownloadPath {
     on_drop: OnDrop,
 }
 
-impl TempPath {
+impl DownloadPath {
     /// The deterministic path on which a later request can resume.
     pub(crate) fn kept_path(&self) -> Option<&CachePath> {
         self.claim().map(PartialClaim::path)
@@ -553,7 +560,7 @@ fn remove_and_release(path: &CachePath, quota: Option<&CacheQuota>) -> std::io::
     }
 }
 
-impl fmt::Debug for TempPath {
+impl fmt::Debug for DownloadPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.on_drop {
             OnDrop::Keep {
@@ -571,7 +578,7 @@ impl fmt::Debug for TempPath {
     }
 }
 
-impl Drop for TempPath {
+impl Drop for DownloadPath {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.on_drop, OnDrop::Defused) {
             OnDrop::Defused
@@ -593,7 +600,7 @@ impl Drop for TempPath {
             OnDrop::Remove(path) => {
                 // A runtime that is shutting down discards this job, so the
                 // scratch file of a write still running then stays on disk.
-                // Accepted: nothing reads it, and the next start purges the
+                // Accepted: nothing reads it, and the next start clears the
                 // scratch directory (`task_setup`).
                 tokio::task::spawn_blocking(move || {
                     if let Err(err) = std::fs::remove_file(&path) {
@@ -603,11 +610,11 @@ impl Drop for TempPath {
                             count_cache_failure(&err);
                         }
                         error!(
-                            "Failed to remove temporary file {path}; it stays on disk:  {}",
+                            "Failed to remove download file {path}; it stays on disk:  {}",
                             ErrorReport(&err)
                         );
                     } else {
-                        debug!("Removed temporary file {path}");
+                        debug!("Removed download file {path}");
                     }
                 });
             }
@@ -615,7 +622,7 @@ impl Drop for TempPath {
     }
 }
 
-impl Deref for TempPath {
+impl Deref for DownloadPath {
     type Target = CachePath;
 
     fn deref(&self) -> &Self::Target {
@@ -631,14 +638,14 @@ impl Deref for TempPath {
     }
 }
 
-impl fmt::Display for TempPath {
+impl fmt::Display for DownloadPath {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.deref().fmt(f)
     }
 }
 
-/// Appended to a `debname` to name its resumable download in the mirror's
-/// `tmp/` directory; `cache_layout::MAX_DEBNAME_LEN` reserves room for it.
+/// Appended to a `cache_name` to name its resumable download in the mirror's
+/// `tmp/` directory; `cache_layout::MAX_CACHE_NAME_LEN` reserves room for it.
 pub(crate) const PARTIAL_SUFFIX: &str = ".partial";
 
 /// Runtime shutdown cancels a job spawned meanwhile. That fails the download,
@@ -657,13 +664,13 @@ const PARTIAL_FILE_MODE: u32 = 0o640;
 pub(crate) struct DownloadTarget {
     pub(crate) writer: CacheFile,
     pub(crate) reader: std::sync::Arc<SharedCacheFile>,
-    pub(crate) guard: TempPath,
+    pub(crate) guard: DownloadPath,
 }
 
 impl DownloadTarget {
     /// Blocking: opens the read handle beside the writer, in the job that
     /// created or validated it.
-    fn new(writer: std::fs::File, guard: TempPath) -> Result<Self, CacheError> {
+    fn new(writer: std::fs::File, guard: DownloadPath) -> Result<Self, CacheError> {
         let reader = SharedCacheFile::open_beside(&writer, &guard)?;
         Ok(Self {
             writer: writer.into(),
@@ -673,7 +680,7 @@ impl DownloadTarget {
     }
 }
 
-/// Create a readable/writable temporary file with a unique extension.
+/// Create a readable/writable scratch file with a unique extension.
 /// Splice demotion duplicates this descriptor to read the growing file without
 /// reopening its pathname.
 pub(crate) async fn create_scratch_file(
@@ -699,7 +706,7 @@ pub(crate) async fn create_scratch_file(
             // A retry's `set_extension` replaces the name that collided.
             match create_exclusive(&path) {
                 Ok(file) => {
-                    let guard = TempPath::scratch(path);
+                    let guard = DownloadPath::scratch(path);
                     return finish_target(file, guard, initial, TargetFile::New);
                 }
                 Err(err)
@@ -722,7 +729,7 @@ pub(crate) async fn create_scratch_file(
 }
 
 /// The `tmp/` sibling of the eventual rename target
-/// (`{anchor}/tmp/{debname}.partial`), so the atomic `rename(2)` after the
+/// (`{anchor}/tmp/{cache_name}.partial`), so the atomic `rename(2)` after the
 /// download finishes stays within the same filesystem.
 ///
 /// The site comes from [`InitBarrier::site`], which resolves the alias'
@@ -730,7 +737,10 @@ pub(crate) async fn create_scratch_file(
 /// target; using the same host on both sides is what keeps the sibling
 /// guarantee.
 fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> CachePath {
-    let filename = format!("{debname}{PARTIAL_SUFFIX}", debname = ibarrier.debname());
+    let filename = format!(
+        "{cache_name}{PARTIAL_SUFFIX}",
+        cache_name = ibarrier.cache_name()
+    );
     paths.partial_file(ibarrier.layout(), ibarrier.site(), Path::new(&filename))
 }
 
@@ -820,10 +830,10 @@ fn inspect_partial_file(path: &CachePath) -> Result<PartialInspection, CacheErro
 /// the old attempt's creation date -- which a synthesized `Last-Modified`
 /// reports -- and any xattrs it wrote.
 async fn create_partial_file(
-    guard: TempPath,
+    guard: DownloadPath,
     initial: Option<TargetMetadata>,
 ) -> Result<DownloadTarget, CacheError> {
-    fn file_ops(guard: &mut TempPath) -> Result<std::fs::File, CacheError> {
+    fn file_ops(guard: &mut DownloadPath) -> Result<std::fs::File, CacheError> {
         // Open first: a missing parent or an existing leftover each allow one
         // recovery step before we retry exclusive creation.
         match create_exclusive(guard) {
@@ -910,7 +920,7 @@ mod tests {
         CacheQuota::new(accounted_size(partial_len(path)), None)
     }
 
-    fn reports_kept(guard: TempPath) -> bool {
+    fn reports_kept(guard: DownloadPath) -> bool {
         events_during(|| drop(guard))
             .iter()
             .any(|(_, message)| message.starts_with("Keeping partial download file "))
@@ -944,7 +954,7 @@ mod tests {
         );
     }
 
-    fn expect_fresh(partial: PartialDownload, why: &str) -> TempPath {
+    fn expect_fresh(partial: PartialDownload, why: &str) -> DownloadPath {
         let guard = match partial {
             PartialDownload::Fresh(guard) => Some(guard),
             PartialDownload::Scratch | PartialDownload::Resumable(_) => None,
@@ -1177,10 +1187,10 @@ mod tests {
                 ..
             } = create_scratch_file(base.as_path().into(), None)
                 .await
-                .expect("tempfile");
+                .expect("scratch file");
             let removed = guard.to_path_buf();
-            assert_ne!(removed, base, "the temp file gets a random extension");
-            assert!(removed.is_file(), "temp file exists while guarded");
+            assert_ne!(removed, base, "the scratch file gets a random extension");
+            assert!(removed.is_file(), "scratch file exists while guarded");
             drop(file);
             drop(guard);
 
@@ -1190,7 +1200,7 @@ mod tests {
                 ..
             } = create_scratch_file(dir.path().join("keep").into(), None)
                 .await
-                .expect("tempfile");
+                .expect("scratch file");
             let kept = guard.to_path_buf();
             guard.defuse();
             drop(file);
@@ -1205,7 +1215,7 @@ mod tests {
         drop(runtime);
         assert!(
             !removed.exists(),
-            "dropping the guard unlinks the temp file"
+            "dropping the guard unlinks the scratch file"
         );
         assert!(kept.is_file(), "defuse hands the file over intact");
     }
@@ -1274,7 +1284,7 @@ mod tests {
         let path = partial_path(&dir);
         seed(&path, b"leftover");
         runtime.block_on(async {
-            let guard = TempPath::keeping(claim(&path), quota_for(&path));
+            let guard = DownloadPath::keeping(claim(&path), quota_for(&path));
             let mut create = Box::pin(create_partial_file(guard, None));
 
             // Queue the one job (exclusive open, leftover unlink, retried
@@ -1311,11 +1321,12 @@ mod tests {
         let scratch = create_scratch_file(dir.path().join("volatile").into(), None);
         assert!(scratch.now_or_never().expect("cancelled").is_err());
         assert!(prepare(&path).now_or_never().expect("cancelled").is_err());
-        let create = create_partial_file(TempPath::keeping(claim(&path), quota_for(&path)), None);
+        let create =
+            create_partial_file(DownloadPath::keeping(claim(&path), quota_for(&path)), None);
         assert!(create.now_or_never().expect("cancelled").is_err());
         let resume = PartialDownload::Resumable(ResumablePartial {
             file: nofollow_options().read(true).open(&path).unwrap(),
-            guard: TempPath::keeping(claim(&path), quota_for(&path)),
+            guard: DownloadPath::keeping(claim(&path), quota_for(&path)),
             stored: UpstreamMetadata::default(),
             offset: crate::nonzero!(5),
             expected_total: None,
@@ -1323,7 +1334,7 @@ mod tests {
         })
         .into_target(Path::new("x.deb"), None);
         assert!(resume.now_or_never().expect("cancelled").is_err());
-        let renew = TempPath::keeping(claim(&path), quota_for(&path)).renew();
+        let renew = DownloadPath::keeping(claim(&path), quota_for(&path)).renew();
         assert!(renew.now_or_never().expect("cancelled").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"12345");
         assert!(!is_claimed(&path), "every failure released the claim");
@@ -1379,14 +1390,14 @@ mod tests {
                 guard,
                 ..
             } = partial
-                .into_target(Path::new(&details.debname), None)
+                .into_target(Path::new(&details.cache_name), None)
                 .await
                 .unwrap();
             let (active, barrier) = download_barrier(&details, guard, &quota, reserved).await;
             let mut file = file.into_std();
             file.write_all(&vec![42; 1024 * 1024]).unwrap();
             let rename = barrier.begin_rename();
-            let destination = dir.path().join(&details.debname);
+            let destination = dir.path().join(&details.cache_name);
             let resume = pause_blocking_pool(&runtime);
             let mut commit = Box::pin(rename.commit(
                 FinishedCacheFile::from_flushed(file),
@@ -1430,7 +1441,7 @@ mod tests {
             writer: file,
             guard,
             ..
-        } = create_partial_file(TempPath::keeping(claim(&path), quota_for(&path)), None)
+        } = create_partial_file(DownloadPath::keeping(claim(&path), quota_for(&path)), None)
             .await
             .expect("create over a leftover");
         let file = file.into_regular(&path).expect("stat new partial");

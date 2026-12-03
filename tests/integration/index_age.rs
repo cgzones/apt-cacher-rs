@@ -21,7 +21,7 @@ fn in_release(date: &str, valid_until: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-/// The Newest Index cell of the mirror's row.
+/// The Newest Release cell of the mirror's row.
 fn index_cell(server: &TestServer, mirror: &str) -> String {
     let page = dashboard(server);
     let cells = mirror_row_cells(&page, mirror).expect("the mirror has a row");

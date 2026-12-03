@@ -8,7 +8,7 @@
 * cache package list files and prefetch them every 30min?
 * add option to import packages locally
 
-* count and reap partial downloads of unregistered mirrors (startup purge removed in 30517aab).
+* count and reap partial downloads of unregistered mirrors (the startup removal was dropped in 30517aab).
   An interrupted first `.deb` transfer can leave a `.partial` without a mirror database row. After a restart,
   the startup scan omits its bytes from `disk_quota`, and cleanup never visits it, even after 24 hours.
   Three interrupted downloads across restarts reproduced 96 KiB of retained partials under a 64 KiB quota.
@@ -16,7 +16,7 @@
   `cache_walk::Walker` and the existing claim-aware reaper in *src/cleanup/partials.rs*. Keep quota accounting
   consistent when removing files the earlier scan omitted, and avoid counting or reaping a partial twice.
   Early mirror registration needs additional coordination. Awaiting its acknowledgement adds database queue
-  latency and a database availability dependency, cleanup can prune the row before the partial is created,
+  latency and a database availability dependency, cleanup can purge the row before the partial is created,
   and WAL with `synchronous=NORMAL` can lose an acknowledged registration after power loss. Existing stranded
   partials also need filesystem discovery.
 
