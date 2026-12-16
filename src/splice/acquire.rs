@@ -380,6 +380,20 @@ impl RedirectTarget {
     }
 }
 
+/// The origin-form target sent to the next mirror and reused for a retry.
+/// An absolute URI may have a query but no path. In that case the request
+/// still needs the leading slash (RFC 9112 section 3.2.1).
+fn redirect_path(uri: &http::Uri) -> String {
+    let target = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    if target.starts_with('?') {
+        format!("/{target}")
+    } else {
+        target.to_owned()
+    }
+}
+
 /// Follow a 3xx redirect if the Location target is valid and allowed.
 ///
 /// Returns the replacement exchange and the [`RedirectTarget`] it landed
@@ -473,9 +487,7 @@ pub(super) async fn follow_redirect(
 
     // Reject self-redirects: following one would repeat the same request (and
     // potentially loop on a misconfigured mirror).
-    let moved_path = moved_uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
+    let moved_path = redirect_path(&moved_uri);
     let moved_port_effective = endpoint_port(
         UpstreamEndpoint {
             host: &moved_domain,
@@ -528,7 +540,7 @@ pub(super) async fn follow_redirect(
         endpoint,
         UpstreamRequest {
             authority: &redirect_authority,
-            path: moved_path,
+            path: &moved_path,
             conditions,
         },
         redirect_override,
@@ -545,7 +557,7 @@ pub(super) async fn follow_redirect(
         exchange,
         Some(RedirectTarget {
             authority: redirect_authority,
-            path: moved_path.to_owned(),
+            path: moved_path,
             host: moved_domain,
             port: redirect_port,
         }),
@@ -614,6 +626,18 @@ mod tests {
     use crate::test_support::{connected_tcp_pair, install_runtime_details};
 
     use super::*;
+
+    #[test]
+    fn redirect_target_has_a_path_and_preserves_the_query() {
+        for (location, expected) in [
+            ("http://mirror", "/"),
+            ("http://mirror?file=a%2Fb&v=1", "/?file=a%2Fb&v=1"),
+            ("https://mirror:8443/?", "/?"),
+            ("https://mirror/apt/pkg.deb?sig=a+b", "/apt/pkg.deb?sig=a+b"),
+        ] {
+            assert_eq!(redirect_path(&location.parse().unwrap()), expected);
+        }
+    }
 
     /// Whether `dispose` pools the keep-alive connection an exchange with
     /// response `head` arrived on.
