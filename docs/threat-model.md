@@ -152,12 +152,16 @@ Not guaranteed:
   whose compressed `Packages` cache name would exceed the cache's file-name
   limit registers no origin, so its index protects none of its packages. A flat
   repository in a structured archive's pool goes by that archive's indexes
-  when they complete. Otherwise it goes by its own index; when that cannot
-  be fetched, by the index at the repository's top directory if that
-  completed; otherwise, or when its own index fails to parse, it removes its
-  packages by age. A mirror
-  the lists no longer permit keeps its packages. An index that parses but
-  lists nothing counts as complete.
+  when they complete. Otherwise cleanup reads the top directory's index
+  first, then the index alongside the packages for any it did not list.
+  A checksum mismatch against the first index that lists a package removes
+  it. Unlisted packages get a three-day grace period if the local index
+  completed, or if it was absent (404 or 410 for all formats) and the top
+  index completed. Otherwise they age out after eight weeks. This includes
+  a local index that timed out, failed to parse or returned 403 or 5xx
+  without a successful alternative format. A mirror the lists no longer
+  permit keeps its packages. An index that parses but lists nothing counts
+  as complete.
 
 ### HTTPS
 

@@ -629,7 +629,10 @@ async fn run_reconcile_unit(
         }
     };
 
-    if let SweepReason::AgeFallback { primary } = &reason {
+    if let SweepReason::AgeFallback {
+        primary: Some(primary),
+    } = &reason
+    {
         log_at!(
             primary.decision_severity(),
             "Failed to fetch the flat Packages index for mirror {mirror} ({primary}); falling back to time-based retention over {}",
@@ -874,11 +877,13 @@ async fn resolve_flat_root_segment(
     let plan = flat_root_fetch_plan(mirror, seg, prefix);
     // A fetch failure is silent here: the co-located probe still runs, and
     // `run_reconcile_unit`'s age-fallback warn reports that one's status.
+    // A parse error does not decide the sweep either: a co-located index
+    // that completes still grace-sweeps.
     match map_reduce(
         reduce_against(&plan, ctx, cached_files, tally).await,
         mirror,
         format_args!("the flat-root Packages index `{seg}`"),
-        "falling back to time-based retention",
+        "continuing with the mirror's remaining index sources",
         |_status| {},
     ) {
         ControlFlow::Continue(()) => GroupResolution::Ran(GroupOutcome::Complete),

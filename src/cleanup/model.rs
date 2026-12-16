@@ -5,7 +5,6 @@
 use crate::cache_paths::CachePath;
 use std::time::Duration;
 
-use http::StatusCode;
 use tracing::trace;
 
 use crate::cache_layout::CacheLayout;
@@ -276,12 +275,17 @@ pub(super) enum SweepAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SweepReason {
-    /// At least one source reconciled (or none needed to): leftovers are
+    /// The reference set is complete, or none applies: leftovers are
     /// genuinely unreferenced and reaped past the policy's short grace span.
     Grace,
-    /// Every index source failed, so the reference set is incomplete and
+    /// An index the reference set needs could not be fetched or parsed, so
     /// leftovers age out on the long fallback span instead.
-    AgeFallback { primary: FetchFailure },
+    AgeFallback {
+        /// The failed fetch the engine reports. `None` for a co-located
+        /// index that was fetched but failed to parse: its resolver already
+        /// reported that, with this consequence.
+        primary: Option<FetchFailure>,
+    },
 }
 
 /// Final sweep decision for a unit from its policy and the ordered results of
@@ -328,18 +332,17 @@ pub(super) fn decide_sweep(policy: ReconcilePolicy, groups: &[GroupOutcome]) -> 
             };
             match colocated {
                 GroupOutcome::Complete | GroupOutcome::NotApplicable(_) => grace_sweep(),
-                // Quirk: a parse error falls back to age retention even when
-                // the root index reduced fine.
-                GroupOutcome::ParseError => {
-                    age_sweep(FetchFailure::Status(StatusCode::BAD_GATEWAY))
-                }
+                // A broken index leaves the reference set incomplete.
+                GroupOutcome::ParseError => age_sweep(None),
                 // Only the root-segment group can have completed ahead of
-                // the co-located probe; its reference set then stands.
+                // the co-located probe. Its reference set stands only when
+                // there is no co-located index: one that merely could not be
+                // fetched may list debs the root index does not.
                 GroupOutcome::FetchFailed(primary) => {
-                    if earlier.contains(&GroupOutcome::Complete) {
+                    if primary.index_missing() && earlier.contains(&GroupOutcome::Complete) {
                         grace_sweep()
                     } else {
-                        age_sweep(primary.clone())
+                        age_sweep(Some(primary.clone()))
                     }
                 }
             }
@@ -493,6 +496,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    use http::StatusCode;
+
     fn ff(code: u16) -> FetchFailure {
         FetchFailure::Status(StatusCode::from_u16(code).expect("valid"))
     }
@@ -505,8 +510,18 @@ mod tests {
         }
     }
 
-    /// The `AgeFallback` decision `AGE` produces (its fallback is 2s).
+    /// The `AgeFallback` decision `AGE` produces (its fallback is 2s) for a
+    /// failed fetch.
     fn age_back(primary: FetchFailure) -> SweepAction {
+        age_back_for(Some(primary))
+    }
+
+    /// As [`age_back`], for a co-located index that failed to parse.
+    fn age_back_unparsed() -> SweepAction {
+        age_back_for(None)
+    }
+
+    fn age_back_for(primary: Option<FetchFailure>) -> SweepAction {
         SweepAction::Sweep {
             spans: SpanTable::uniform(Duration::from_secs(2)),
             reason: SweepReason::AgeFallback { primary },
@@ -547,9 +562,15 @@ mod tests {
         for (groups, expected) in [
             (vec![Complete], grace()),
             (vec![FetchFailed(ff(404))], age_back(ff(404))),
-            (vec![ParseError], age_back(ff(502))),
-            // A completed root group stands when the co-located fetch fails.
+            // Reported by its resolver, so the decision names no fetch.
+            (vec![ParseError], age_back_unparsed()),
+            // A completed root group stands when there is no co-located
+            // index, but not when that index could not be fetched.
             (vec![Complete, FetchFailed(ff(404))], grace()),
+            (vec![Complete, FetchFailed(ff(410))], grace()),
+            (vec![Complete, FetchFailed(ff(503))], age_back(ff(503))),
+            // A 403 may hide an index that exists.
+            (vec![Complete, FetchFailed(ff(403))], age_back(ff(403))),
             (
                 vec![FetchFailed(ff(403)), FetchFailed(ff(404))],
                 age_back(ff(404)),
@@ -562,8 +583,8 @@ mod tests {
                 age_back(ff(404)),
             ),
             (vec![ParseError, FetchFailed(ff(404))], age_back(ff(404))),
-            // Quirk: a co-located parse error ignores the completed root.
-            (vec![Complete, ParseError], age_back(ff(502))),
+            // A completed root cannot replace an unreadable index.
+            (vec![Complete, ParseError], age_back_unparsed()),
             // A failed hybrid group does not prejudice a completed root.
             (
                 vec![FetchFailed(ff(404)), Complete, FetchFailed(ff(404))],

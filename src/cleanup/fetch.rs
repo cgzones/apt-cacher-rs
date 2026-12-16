@@ -152,6 +152,12 @@ impl FetchFailure {
             Self::Status(_) | Self::Upstream(_) => Severity::Warn,
         }
     }
+
+    /// A forbidden index may exist even if all other formats are missing.
+    #[must_use]
+    pub(super) const fn index_missing(&self) -> bool {
+        matches!(self, Self::Status(StatusCode::NOT_FOUND | StatusCode::GONE))
+    }
 }
 
 impl std::fmt::Display for FetchFailure {
@@ -187,7 +193,9 @@ pub(super) struct FetchedPackages {
 }
 
 /// Fetch the index at `base_uri` + extension, trying `.xz`, `.gz`, raw in
-/// turn; the first format answering a complete body wins.
+/// turn. A complete body wins. Only 404, 403 and 410 allow a retry. If
+/// all formats return one of these statuses, report any 403 in preference
+/// to the last status so cleanup can distinguish absence from a refusal.
 pub(super) async fn fetch_packages(
     mirror: &Mirror,
     base_uri: &str,
@@ -220,7 +228,7 @@ where
     F: FnMut(PackagesCompression, Uri) -> Fut,
     Fut: Future<Output = Result<IndexAnswer<B>, FetchFailure>>,
 {
-    let mut last_missing = StatusCode::NOT_FOUND;
+    let mut failure = StatusCode::NOT_FOUND;
 
     for compression in [
         PackagesCompression::Xz,
@@ -254,7 +262,11 @@ where
         let _: Never = match status {
             StatusCode::NOT_FOUND | StatusCode::FORBIDDEN | StatusCode::GONE => {
                 debug!("Cleanup request {uri} unavailable ({status})");
-                last_missing = status;
+                // A later 404 cannot establish that the forbidden
+                // format was absent. A successful format still wins.
+                if failure != StatusCode::FORBIDDEN {
+                    failure = status;
+                }
                 continue;
             }
             _ => {
@@ -268,7 +280,7 @@ where
         };
     }
 
-    Err(FetchFailure::Status(last_missing))
+    Err(FetchFailure::Status(failure))
 }
 
 #[cfg(feature = "hyper")]
@@ -635,6 +647,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_an_absent_index_counts_as_missing() {
+        for code in [404, 410] {
+            let status = StatusCode::from_u16(code).expect("valid");
+            assert!(FetchFailure::Status(status).index_missing(), "{code}");
+        }
+        assert!(!FetchFailure::Status(StatusCode::FORBIDDEN).index_missing());
+        assert!(!FetchFailure::Status(StatusCode::SERVICE_UNAVAILABLE).index_missing());
+        assert!(!BODY_FAILURE.index_missing());
+        assert!(!FetchFailure::InvalidIndexUri.index_missing());
+    }
+
     #[tokio::test]
     async fn probe_formats_stops_at_the_first_complete_index() {
         let (result, requested) = probe(vec![Ok(IndexAnswer::Complete("xz"))]).await;
@@ -719,11 +743,24 @@ mod tests {
     async fn probe_formats_reports_the_last_missing_status() {
         let (result, requested) = probe(vec![
             Ok(status(StatusCode::NOT_FOUND)),
-            Ok(status(StatusCode::FORBIDDEN)),
+            Ok(status(StatusCode::NOT_FOUND)),
             Ok(status(StatusCode::GONE)),
         ])
         .await;
         assert_eq!(result, Err(FetchFailure::Status(StatusCode::GONE)));
+        assert_eq!(requested.len(), 3);
+    }
+
+    /// One inaccessible format keeps the index from counting as absent.
+    #[tokio::test]
+    async fn probe_formats_reports_a_forbidden_format() {
+        let (result, requested) = probe(vec![
+            Ok(status(StatusCode::FORBIDDEN)),
+            Ok(status(StatusCode::NOT_FOUND)),
+            Ok(status(StatusCode::NOT_FOUND)),
+        ])
+        .await;
+        assert_eq!(result, Err(FetchFailure::Status(StatusCode::FORBIDDEN)));
         assert_eq!(requested.len(), 3);
     }
 
