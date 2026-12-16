@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, SystemTimeError};
 
 use hashbrown::HashMap;
 use tokio::task::JoinError;
@@ -118,6 +118,9 @@ impl AgeSweep {
                 false
             }
             Ok(_) => true,
+            // Cleanup may itself have refreshed this index since the
+            // mirror's sweep began. Keep the original cutoff for eviction.
+            Err(_err @ SystemTimeError { .. }) if created <= SystemTime::now() => false,
             Err(err) => {
                 match self {
                     Self::Candidates => warn_once_or_info!(
@@ -377,13 +380,13 @@ mod tests {
 
     use hashbrown::HashMap;
 
-    use super::{MetadataUnit, SpanTable, sweep_aged_metadata, sweep_candidates};
+    use super::{AgeSweep, MetadataUnit, SpanTable, sweep_aged_metadata, sweep_candidates};
     use crate::cache_layout::CacheLayout;
     use crate::cleanup::engine::SpanClass;
     use crate::config::ClientHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
     use crate::metrics;
-    use crate::test_support::structured_mirror;
+    use crate::test_support::{events_during, structured_mirror};
 
     fn test_mirror() -> Mirror {
         structured_mirror("deb.example.org", "debian")
@@ -494,6 +497,32 @@ mod tests {
         assert_eq!(res.bailed, 1);
         assert_eq!(res.removed, 0);
         assert!(deb.exists());
+    }
+
+    #[test]
+    fn a_refresh_during_cleanup_is_not_a_future_timestamp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Packages");
+        let file = std::fs::File::create(&path).expect("create");
+        let now = SystemTime::now();
+        let sweep_start = now - Duration::from_hours(1);
+        let reported = || {
+            let meta = file.metadata().expect("stat");
+            events_during(|| {
+                assert!(!AgeSweep::Metadata.is_due(
+                    &path.as_path().into(),
+                    &meta,
+                    Duration::from_secs(1),
+                    sweep_start,
+                ));
+            })
+            .iter()
+            .any(|(_, message)| message.contains("future timestamp"))
+        };
+        assert!(!reported());
+        file.set_modified(now + Duration::from_hours(1))
+            .expect("set mtime");
+        assert!(reported());
     }
 
     #[tokio::test]
