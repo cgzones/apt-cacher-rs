@@ -361,6 +361,30 @@ pub(super) async fn standard_upstream_connect(
     ))
 }
 
+/// Request `upstream_path` and follow one permitted redirect, as the client
+/// download path does: a mirror that redirects its indexes would otherwise
+/// fail every fetch and never be reconciled against them.
+#[cfg(any(test, not(feature = "hyper")))]
+pub(super) async fn request_index(
+    conn_details: &ConnectionDetails,
+    upstream_path: &str,
+) -> Result<UpstreamExchange, UpstreamError> {
+    let mirror = &conn_details.mirror;
+    let request = UpstreamRequest::plain(mirror.format_authority(), upstream_path);
+    let exchange = standard_upstream_connect(mirror.into(), request, None).await?;
+    if !exchange.response.is_redirect() {
+        return Ok(exchange);
+    }
+    let (exchange, _target) = Box::pin(follow_redirect(
+        exchange,
+        conn_details,
+        upstream_path,
+        request.conditions,
+    ))
+    .await?;
+    Ok(exchange)
+}
+
 /// Where a followed redirect landed: the endpoint the retry/resume logic must
 /// keep talking to, its `Host` authority and the redirected path.
 pub(super) struct RedirectTarget {
@@ -398,8 +422,8 @@ fn redirect_path(uri: &http::Uri) -> String {
 ///
 /// Returns the replacement exchange and the [`RedirectTarget`] it landed
 /// on. If the redirect is not followable (invalid URI, disallowed host),
-/// logs and returns the original exchange with `None` so the caller
-/// forwards the 3xx as it is.
+/// logs and returns the original exchange with `None` so a client gets the 3xx
+/// and cleanup treats it as an unsuccessful fetch.
 ///
 /// `original_path` is the target of the request that drew the redirect;
 /// the target is fetched with the same `conditions`.
@@ -409,10 +433,16 @@ pub(super) async fn follow_redirect(
     original_path: &str,
     conditions: RequestConditions<'_>,
 ) -> Result<(UpstreamExchange, Option<RedirectTarget>), UpstreamError> {
+    let cleanup = conn_details.client.is_cleanup_synthetic();
+    let prefix = if cleanup {
+        "splice cleanup:"
+    } else {
+        "splice proxy:"
+    };
     let status = exchange.response.status_code;
     let Some(location) = exchange.response.location.as_deref() else {
         warn_once_or_info!(
-            "splice proxy: upstream {} answered {status} for {} without a Location header; forwarding the redirect to the client uncached",
+            "{prefix} upstream {} answered {status} for {} without a Location header; not following the redirect",
             conn_details.mirror,
             conn_details.debname
         );
@@ -420,7 +450,7 @@ pub(super) async fn follow_redirect(
     };
     let Ok(moved_uri) = location.parse::<http::Uri>() else {
         debug!(
-            "splice proxy: {status} with unparsable Location `{}`, not following",
+            "{prefix} {status} with unparsable Location `{}`, not following",
             location.escape_debug()
         );
         return Ok((exchange, None));
@@ -431,27 +461,28 @@ pub(super) async fn follow_redirect(
         // the resource is forwarded uncached on every request. Checked before
         // the scheme branch, which would report it as a non-HTTP scheme.
         warn_once_or_info!(
-            "splice proxy: upstream {} sent {status} for {} with relative Location `{}`; not following the redirect and not caching the response",
+            "{prefix} upstream {} sent {status} for {} with relative Location `{}`; not following the redirect and not caching the response",
             conn_details.mirror,
             conn_details.debname,
-            location.escape_debug()
+            moved_uri.path().escape_debug()
         );
         return Ok((exchange, None));
     }
     let Some(redirect_scheme) = moved_uri.scheme().and_then(Scheme::from_uri_scheme) else {
-        debug!("splice proxy: {status} redirect to non-HTTP scheme `{moved_uri}`, not following");
+        debug!("{prefix} {status} redirect to non-HTTP scheme `{moved_uri}`, not following");
         return Ok((exchange, None));
     };
     let Some(moved_authority) = moved_uri.authority() else {
-        debug!("splice proxy: {status} redirect target `{moved_uri}` has no host, not following");
+        debug!("{prefix} {status} redirect target `{moved_uri}` has no host, not following");
         return Ok((exchange, None));
     };
     let moved_port = match uri_authority::port(moved_authority) {
         Ok(port) => port,
         Err(err) => {
             warn_once_or_info!(
-                "splice proxy: upstream {} sent an invalid redirect port in `{moved_authority}` ({err}) on {status} for {}; not following the redirect",
+                "{prefix} upstream {} sent an invalid redirect port for host `{}` ({err}) on {status} for {}; not following the redirect",
                 conn_details.mirror,
+                moved_authority.host().escape_debug(),
                 conn_details.debname
             );
             return Ok((exchange, None));
@@ -462,14 +493,14 @@ pub(super) async fn follow_redirect(
         Ok(host) => host,
         Err(HostReject::Forbidden) => {
             debug!(
-                "splice proxy: {status} redirect host `{moved_host}` not in allowed_mirrors, not following"
+                "{prefix} {status} redirect host `{moved_host}` not in allowed_mirrors, not following"
             );
             return Ok((exchange, None));
         }
         Err(HostReject::Unsupported(err)) => {
             // Upstream-controlled and per request, like its sibling branches.
             warn_once_or_info!(
-                "splice proxy: upstream {} sent {status} for {} with an invalid redirect host `{}` ({err}); not following the redirect and not caching the response",
+                "{prefix} upstream {} sent {status} for {} with an invalid redirect host `{}` ({err}); not following the redirect and not caching the response",
                 conn_details.mirror,
                 conn_details.debname,
                 moved_host.escape_debug()
@@ -480,7 +511,7 @@ pub(super) async fn follow_redirect(
 
     if !permitted_port(moved_port, redirect_scheme == Scheme::Https) {
         debug!(
-            "splice proxy: {status} redirect target `{moved_uri}` names a port outside allowed_mirror_ports, not following"
+            "{prefix} {status} redirect target `{moved_uri}` names a port outside allowed_mirror_ports, not following"
         );
         return Ok((exchange, None));
     }
@@ -506,19 +537,19 @@ pub(super) async fn follow_redirect(
         && moved_path == original_path
     {
         debug!(
-            "splice proxy: {status} redirect target `{moved_uri}` matches original request, not following"
+            "{prefix} {status} redirect target `{moved_uri}` matches original request, not following"
         );
         return Ok((exchange, None));
     }
 
     debug!(
-        "splice proxy: following {status} redirect from {} to {moved_uri}",
+        "{prefix} following {status} redirect from {} to {moved_uri}",
         conn_details.mirror
     );
 
     // Give the connection back before dialling the target: a redirect that
     // stays on this host (a path rewrite, a `by-hash` bounce) then reuses it.
-    exchange.dispose("splice proxy:").await;
+    exchange.dispose(prefix).await;
 
     let redirect_port = uri_authority::normalize_http_port(moved_port, moved_uri.scheme());
     let endpoint = UpstreamEndpoint {
@@ -546,11 +577,18 @@ pub(super) async fn follow_redirect(
         redirect_override,
     )
     .await
-    .inspect_err(|_err| {
+    .map_err(|err| {
         debug!(
-            "splice proxy: failed to connect after a {status} redirect from {} to `{moved_uri}`",
+            "{prefix} failed to connect after a {status} redirect from {} to `{moved_uri}`",
             conn_details.mirror
         );
+        // Cleanup reports this failure with its own index URI. An upstream
+        // redirect may carry a signed query in its request target.
+        if cleanup {
+            err.with_target(redirect_authority.clone())
+        } else {
+            err
+        }
     })?;
 
     Ok((
@@ -681,5 +719,78 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_follows_one_permitted_redirect() {
+        use crate::{
+            client_info::ClientInfo,
+            config::{Config, ConfigDomainName, HttpsUpgradeMode},
+            deb_mirror::{Mirror, MirrorKind},
+            test_support,
+        };
+        use tokio::{
+            io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut config = Config::default();
+        config.allowed_mirrors = vec![ConfigDomainName::new("127.0.0.1").unwrap()];
+        config.allowed_mirror_ports = vec![NonZero::new(port).unwrap()];
+        config.https_upgrade_mode = HttpsUpgradeMode::Never;
+        test_support::install_config(config);
+        let mut details = test_support::connection_details("Packages");
+        details.client = ClientInfo::new_cleanup();
+        details.resource_kind = crate::cache_layout::ResourceKind::FlatMetadata;
+        details.upstream_host = ClientHost::new("127.0.0.1").unwrap();
+        details.mirror = Mirror::new(
+            details.upstream_host.clone(),
+            NonZero::new(port),
+            "apt".into(),
+            MirrorKind::Flat,
+        );
+
+        let redirect = |target: &str| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let moved = redirect(&format!("127.0.0.1:{port}/moved?sig=x"));
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nindex";
+        for (first, next, status) in [
+            (moved.clone(), Some(ok.to_owned()), 200),
+            (
+                moved,
+                Some(redirect(&format!("127.0.0.1:{port}/again"))),
+                302,
+            ),
+            (redirect(&format!("127.0.0.2:{port}/other")), None, 302),
+            (redirect("127.0.0.1:1/other"), None, 302),
+        ] {
+            let upstream = async {
+                for (response, path) in [Some(first), next]
+                    .into_iter()
+                    .flatten()
+                    .zip(["/apt/Packages", "/moved?sig=x"])
+                {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let mut lines = BufReader::new(&mut client).lines();
+                    assert_eq!(
+                        lines.next_line().await.unwrap().unwrap(),
+                        format!("GET {path} HTTP/1.1")
+                    );
+                    while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+                    client.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request_index(&details, "/apt/Packages"), upstream)
+            })
+            .await
+            .expect("cleanup fetch completed");
+            assert_eq!(response.unwrap().response.status_code.as_u16(), status);
+        }
     }
 }

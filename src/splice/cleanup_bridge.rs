@@ -27,8 +27,7 @@ use crate::transfer_error::UpstreamError;
 use crate::upstream_head::{BodyFraming, RejectGates, RejectReason};
 use crate::{global_config, metrics, warn_once_or_info};
 
-use super::acquire::{UpstreamExchange, standard_upstream_connect};
-use super::http::UpstreamRequest;
+use super::acquire::{UpstreamExchange, request_index};
 
 /// A cache anomaly, answered like the hyper backend's `serve_volatile_file`
 /// answers it: a 500, which ends cleanup's format cascade.
@@ -165,13 +164,7 @@ async fn cleanup_upstream_fetch(
         .path_and_query()
         .map_or_else(|| upstream_uri.path(), PathAndQuery::as_str);
     let host_authority = mirror.format_authority();
-    let exchange = match standard_upstream_connect(
-        mirror.into(),
-        UpstreamRequest::plain(host_authority, upstream_path),
-        None,
-    )
-    .await
-    {
+    let exchange = match request_index(conn_details, upstream_path).await {
         Ok(v) => v,
         Err(err) => {
             let reported = err.conclude(Some(mirror), |_err| {
@@ -225,6 +218,9 @@ async fn cleanup_upstream_fetch(
         // Cleanup's own fetches record no time to first byte (`mirror_perf`).
         attempt_started: _,
     } = exchange;
+    // A redirect may have changed the endpoint. Keep a signed query
+    // out of the body failure diagnostic.
+    let endpoint = upstream.endpoint().format_authority().into_owned();
     let body = resp
         .framing
         .read_to_vec(upstream, &hdr_buf[hdr_end..], max_bytes)
@@ -246,7 +242,7 @@ async fn cleanup_upstream_fetch(
         Err(err) => {
             let reported = err.conclude(Some(mirror), |err| {
                 Logged::debug(format_args!(
-                    "splice cleanup request to {host_authority}{upstream_path} failed to read the body:  {}",
+                    "splice cleanup request to {host_authority}{upstream_path} failed to read the body from {endpoint}:  {}",
                     ErrorReport(err)
                 ))
             });
