@@ -262,14 +262,11 @@ impl<'a> RelayedHeaders<'a> {
     /// Body-framing headers: replaced by the framing the relay applies.
     const FRAMING: [&'static str; 2] = ["content-length", "transfer-encoding"];
 
-    /// Collect the `Connection:` nominations of a head whose lines `fields`
-    /// yields as name and value.
-    pub(crate) fn new(fields: impl Iterator<Item = (&'a str, &'a [u8])>) -> Self {
+    /// Collect the names nominated by all `Connection` header values.
+    pub(crate) fn from_connection_values(values: impl Iterator<Item = &'a [u8]>) -> Self {
         let mut nominated = Vec::new();
-        for (name, value) in fields {
-            if name.eq_ignore_ascii_case("connection")
-                && let Ok(value) = std::str::from_utf8(value)
-            {
+        for value in values {
+            if let Ok(value) = std::str::from_utf8(value) {
                 nominated.extend(
                     value
                         .split(',')
@@ -952,11 +949,8 @@ mod tests {
 
     #[test]
     fn relayed_headers_drop_hop_by_hop_nominated_and_framing_lines() {
-        let fields = [
-            ("Connection", &b"X-Foo, keep-alive"[..]),
-            ("connection", b"x-bar"),
-        ];
-        let relayed = RelayedHeaders::new(fields.into_iter());
+        let values = [&b"X-Foo, keep-alive"[..], b"x-bar"];
+        let relayed = RelayedHeaders::from_connection_values(values.into_iter());
         for dropped in [
             "Connection",
             "Keep-Alive",

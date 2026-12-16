@@ -857,6 +857,14 @@ fn upstream_body_error(error: hyper::Error) -> UpstreamError {
     UpstreamError::transport("read upstream response body", error)
 }
 
+fn retain_relay_headers(headers: &mut http::HeaderMap) {
+    // Keep the Connection values alive while retain mutates the map.
+    let connections: Vec<_> = headers.get_all(CONNECTION).iter().cloned().collect();
+    let relayed =
+        RelayedHeaders::from_connection_values(connections.iter().map(HeaderValue::as_bytes));
+    headers.retain(|name, _| relayed.keeps(name.as_str()));
+}
+
 /// Finish an uncached passthrough: drop the upstream lines a relay must not
 /// forward ([`RelayedHeaders`]), account the upstream body, apply the client
 /// rate check and append our `Via`.
@@ -873,24 +881,7 @@ fn passthrough_response(
 ) -> Response<ProxyCacheBody> {
     let (mut parts, body) = response.into_parts();
 
-    let relayed = RelayedHeaders::new(
-        parts
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_bytes())),
-    );
-    // Collect-then-remove, since http has no `HeaderMap::retain` yet. Replace
-    // with `parts.headers.retain(|name, _| relayed.keeps(name.as_str()))` once
-    // https://github.com/hyperium/http/pull/892 is released.
-    let dropped: Vec<HeaderName> = parts
-        .headers
-        .keys()
-        .filter(|name| !relayed.keeps(name.as_str()))
-        .cloned()
-        .collect();
-    for name in &dropped {
-        parts.headers.remove(name);
-    }
+    retain_relay_headers(&mut parts.headers);
 
     // `BYTES_DOWNLOADED_UPSTREAM` per data frame read, like splice's relays
     // and the download worker, rather than in the client-side accounting: a
@@ -3325,6 +3316,29 @@ mod tests {
             assert_eq!(quota.current_size(), 4096);
             assert_eq!(active.len(), 0);
         });
+    }
+
+    #[test]
+    fn relay_honors_all_connection_lines_and_keeps_repeated_end_to_end_values() {
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("connection", "X-First, keep-alive"),
+            ("connection", "X-Second"),
+            ("x-first", "a"),
+            ("x-first", "b"),
+            ("x-second", "c"),
+            ("content-length", "42"),
+            ("x-keep", "one"),
+            ("x-keep", "two"),
+        ] {
+            headers.append(name, http::HeaderValue::from_static(value));
+        }
+
+        super::retain_relay_headers(&mut headers);
+
+        assert_eq!(headers.len(), 2);
+        let kept: Vec<_> = headers.get_all("x-keep").iter().collect();
+        assert_eq!(kept, ["one", "two"]);
     }
 
     fn connect_server(

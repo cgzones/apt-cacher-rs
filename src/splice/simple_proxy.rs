@@ -62,7 +62,13 @@ pub(super) fn rewrite_simple_proxy_headers(
         ));
     }
 
-    let relayed = RelayedHeaders::new(parsed.headers.iter().map(|h| (h.name, h.value)));
+    let relayed = RelayedHeaders::from_connection_values(
+        parsed
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("connection"))
+            .map(|h| h.value),
+    );
 
     let framing_header = framing.header_line(status_code, conn_version);
     let mut buf =
