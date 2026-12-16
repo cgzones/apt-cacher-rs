@@ -374,23 +374,13 @@ type RootStoreError = std::convert::Infallible;
     expect(clippy::unnecessary_wraps, reason = "webpki setup is infallible")
 )]
 fn build_rustls_client_config() -> Result<rustls::ClientConfig, RootStoreError> {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("first and sole call should succeed");
-
     #[cfg(feature = "webpki-roots")]
-    let tls_config = {
-        let root_store = rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.into(),
-        };
-
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.into(),
     };
 
     #[cfg(not(feature = "webpki-roots"))]
-    let tls_config = {
+    let root_store = {
         let result = rustls_native_certs::load_native_certs();
         for err in &result.errors {
             warn!(
@@ -411,12 +401,15 @@ fn build_rustls_client_config() -> Result<rustls::ClientConfig, RootStoreError> 
             return Err(RootStoreError::NoValidCertificates { invalid });
         }
 
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
+        root_store
     };
 
-    Ok(tls_config)
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    Ok(rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .expect("the default AWS-LC provider supports the default TLS versions")
+        .with_root_certificates(root_store)
+        .with_no_client_auth())
 }
 
 #[cfg(all(feature = "tls_rustls", feature = "splice"))]
