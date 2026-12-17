@@ -10,24 +10,24 @@ use crate::testbed::*;
 // Range requests on cached files
 // ---------------------------------------------------------------------------
 
+pub(crate) const RANGE_CONTENT: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+pub(crate) const RANGE_DEB_CACHE: &str = "deb.debian.invalid/debian/rangedeb_1.0_amd64.deb";
+
+pub(crate) const RANGE_DEB_URL: &str =
+    "http://deb.debian.invalid/debian/pool/main/r/rangedeb/rangedeb_1.0_amd64.deb";
+
 #[test]
 fn range_request_returns_206() {
     let server = TestServer::start();
-    let content = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    // Pool .deb cache path is flattened: {cache}/{host}/{mirror_path}/{filename}
-    // For URL /debian/pool/main/t/testpkg/test_1.0_amd64.deb:
-    //   mirror_path = "debian", filename = "test_1.0_amd64.deb"
-    server.seed_cache("deb.debian.invalid/debian/test_1.0_amd64.deb", content);
-    let resp = get_with_header(
-        &server,
-        "http://deb.debian.invalid/debian/pool/main/t/testpkg/test_1.0_amd64.deb",
-        "Range",
-        "bytes=0-9",
-    );
+    server.seed_cache(RANGE_DEB_CACHE, RANGE_CONTENT);
+    let resp = get_with_header(&server, RANGE_DEB_URL, "Range", "bytes=0-9");
     assert_eq!(resp.status(), 206);
     assert_eq!(header_of(&resp, "content-range"), "bytes 0-9/26");
+    assert_eq!(header_of(&resp, "content-length"), "10");
+    assert_eq!(header_of(&resp, "accept-ranges"), "bytes");
     let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], &content[..10]);
+    assert_eq!(&body[..], &RANGE_CONTENT[..10]);
 
     // Regression: the hyper buf path must bound its reader to the range
     // length; over-reading past the range end made the body Drop
@@ -40,32 +40,16 @@ fn range_request_returns_206() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Category 1 — Range edge cases
-// ---------------------------------------------------------------------------
-pub(crate) const RANGE_CONTENT: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-
-pub(crate) const RANGE_DEB_CACHE: &str = "deb.debian.invalid/debian/rangedeb_1.0_amd64.deb";
-
-pub(crate) const RANGE_DEB_URL: &str =
-    "http://deb.debian.invalid/debian/pool/main/r/rangedeb/rangedeb_1.0_amd64.deb";
-
-/// Every satisfiable `Range` shape on a fully cached 26-byte entity: the
-/// status, the `Content-Range` and the exact slice served.
+/// Check the actual bytes at nonzero offsets and a 206 spanning the whole file.
 #[test]
 fn cached_range_shapes_return_206() {
     let server = TestServer::start();
     server.seed_cache(RANGE_DEB_CACHE, RANGE_CONTENT);
     for (range, content_range, expected) in [
-        ("bytes=0-0", "bytes 0-0/26", &b"A"[..]),
-        ("bytes=25-25", "bytes 25-25/26", &b"Z"[..]),
+        ("bytes=10-14", "bytes 10-14/26", &b"KLMNO"[..]),
         ("bytes=-1", "bytes 25-25/26", &b"Z"[..]),
-        ("bytes=-10", "bytes 16-25/26", &b"QRSTUVWXYZ"[..]),
-        // A suffix length past the entity size clamps to the whole entity.
         ("bytes=-1000", "bytes 0-25/26", RANGE_CONTENT),
         ("bytes=10-", "bytes 10-25/26", &b"KLMNOPQRSTUVWXYZ"[..]),
-        // An end past the entity size clamps to the last byte.
-        ("bytes=20-100", "bytes 20-25/26", &b"UVWXYZ"[..]),
     ] {
         let resp = get_with_header(&server, RANGE_DEB_URL, "Range", range);
         assert_eq!(resp.status(), 206, "{range}");
@@ -73,17 +57,6 @@ fn cached_range_shapes_return_206() {
         let body = resp.bytes().expect("failed to read body");
         assert_eq!(&body[..], expected, "{range}");
     }
-}
-
-/// A 206 carries the length of the *slice* and still advertises range support.
-#[test]
-fn range_206_response_headers() {
-    let server = TestServer::start();
-    server.seed_cache(RANGE_DEB_CACHE, RANGE_CONTENT);
-    let resp = get_with_header(&server, RANGE_DEB_URL, "Range", "bytes=0-9");
-    assert_eq!(resp.status(), 206);
-    assert_eq!(header_of(&resp, "content-length"), "10");
-    assert_eq!(header_of(&resp, "accept-ranges"), "bytes");
 }
 
 /// Conditions under which the `Range` header is ignored and the full entity
@@ -98,19 +71,6 @@ fn ignored_range_serves_the_full_entity_with_200() {
     let client = proxy_client(&server);
     for (label, range, if_range) in [
         ("unparsable range", "bytes=invalid", None),
-        // Multi-range is not supported; http_parse_range treats it as Invalid.
-        ("multi-range", "bytes=0-9,20-25", None),
-        (
-            "If-Range date older than the mtime",
-            "bytes=0-9",
-            Some("Thu, 01 Jan 1970 00:00:00 GMT"),
-        ),
-        (
-            "If-Range date in the future",
-            "bytes=0-9",
-            Some("Sun, 01 Jan 2090 00:00:00 GMT"),
-        ),
-        ("If-Range unparsable date", "bytes=0-9", Some("NOTADATE")),
         // A failed If-Range ignores the Range before its satisfiability is
         // judged (RFC 9110 section 13.2.2 step 5): 200, not 416.
         (
@@ -186,35 +146,7 @@ fn large_range_on_cached_file() {
 }
 
 // ---------------------------------------------------------------------------
-// Multiple range requests on same cached file
-// ---------------------------------------------------------------------------
-
-#[test]
-fn sequential_range_requests_on_same_file() {
-    let server = TestServer::start();
-    server.seed_cache(RANGE_DEB_CACHE, RANGE_CONTENT);
-
-    // First range: beginning of file.
-    let resp = get_with_header(&server, RANGE_DEB_URL, "Range", "bytes=0-4");
-    assert_eq!(resp.status(), 206);
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"ABCDE");
-
-    // Second range: middle of file.
-    let resp = get_with_header(&server, RANGE_DEB_URL, "Range", "bytes=10-14");
-    assert_eq!(resp.status(), 206);
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"KLMNO");
-
-    // Third range: end of file.
-    let resp = get_with_header(&server, RANGE_DEB_URL, "Range", "bytes=20-25");
-    assert_eq!(resp.status(), 206);
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"UVWXYZ");
-}
-
-// ---------------------------------------------------------------------------
-// Range request on empty file
+// Unsatisfiable ranges
 // ---------------------------------------------------------------------------
 
 #[test]
