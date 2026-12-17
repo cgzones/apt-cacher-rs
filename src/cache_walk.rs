@@ -11,7 +11,8 @@
 //!   [`AnomalyLevel`] + `CACHE_NON_REGULAR`) and still handed to the caller
 //!   as [`EntryKind::NonRegular`] so cleanup can unlink it. The root is
 //!   opened by path, so a walk whose root could be reached through one opts
-//!   into [`Walker::confined_to`], which reports it the same way.
+//!   into [`Walker::confined_to`], which reports it the same way, with the
+//!   walker's own consequence clause: no caller acts on it.
 //! - A directory or regular file is *classified* by the caller: what is a
 //!   stray entry depends on where the walk is (a `dists/` directory is fine
 //!   in a mirror root, not in a pool).  The caller reports one via
@@ -431,7 +432,7 @@ impl<T: Copy + Send> Walker<T> {
         match opened {
             Ok(Ok(batch)) => self.current = Some(Open { frame, batch }),
             Ok(Err((component, file_type))) => {
-                report_non_regular(self.ctx, &component, file_type);
+                report_non_regular(self.ctx, &component, file_type, ROOT_REFUSED);
             }
             Err(err) if err.kind() == ErrorKind::NotFound && is_root => match self.missing {
                 OnMissing::Tolerate => self.root_missing = true,
@@ -463,14 +464,19 @@ impl<T: Copy + Send> Walker<T> {
     }
 }
 
-fn report_non_regular(ctx: &'static WalkContext, path: &Path, ft: FileType) {
+/// Consequence clause for a confined walk's refused root. A caller acts only
+/// on listed entries, so [`WalkContext::non_regular`] (cleanup's "removing
+/// it") would promise what nobody does.
+const ROOT_REFUSED: &str = "not reading the tree below it";
+
+fn report_non_regular(ctx: &'static WalkContext, path: &Path, ft: FileType, consequence: &str) {
     metrics::CACHE_NON_REGULAR.increment();
     let kind = if ft.is_symlink() {
         "symlink"
     } else {
         "non-regular"
     };
-    ctx.report_anomaly(kind, path, ctx.non_regular);
+    ctx.report_anomaly(kind, path, consequence);
 }
 
 /// The first component of `root` below `base` that is neither a directory
@@ -517,7 +523,7 @@ fn classify(
         Ok(ft) if ft.is_file() => Some(EntryKind::File),
         Ok(ft) if ft.is_dir() => Some(EntryKind::Dir),
         Ok(ft) => {
-            report_non_regular(ctx, &dir.join(name), ft);
+            report_non_regular(ctx, &dir.join(name), ft, ctx.non_regular);
             Some(EntryKind::NonRegular)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -788,6 +794,37 @@ mod tests {
                 (PathBuf::from("d/b"), EntryKind::File, 1),
                 (PathBuf::from("e"), EntryKind::Dir, 0),
             ]
+        );
+    }
+
+    /// Its line must not carry the context's clause for a listed entry
+    /// (`CONTINUE`'s "noting it").
+    #[test]
+    fn a_refused_root_is_reported_with_the_walkers_own_consequence() {
+        use crate::test_support::events_during;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("host");
+        std::fs::create_dir_all(base.join("real")).expect("mkdir");
+        std::os::unix::fs::symlink(base.join("real"), base.join("alias")).expect("symlink");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+
+        let events = events_during(|| {
+            let (names, _) = runtime.block_on(confined_names(&base, &base.join("alias")));
+            assert!(names.is_empty(), "{names:?}");
+        });
+        let lines: Vec<_> = events
+            .iter()
+            .filter(|(_, message)| message.contains("Unrecognized symlink entry"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{events:?}");
+        let (level, message) = lines[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert!(
+            message.ends_with("in a test directory; not reading the tree below it"),
+            "{message}"
         );
     }
 
