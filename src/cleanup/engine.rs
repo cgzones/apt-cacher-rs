@@ -837,6 +837,138 @@ mod tests {
         }
     }
 
+    /// Only the uncompressed format is available. The response script
+    /// lists one final status per index in the expected request order.
+    #[cfg(not(feature = "hyper"))]
+    async fn serve_indexes(
+        listener: &tokio::net::TcpListener,
+        answers: &[(&str, u16)],
+        index: &str,
+    ) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        for &(path, status) in answers {
+            for ext in [".xz", ".gz", ""] {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut client).lines();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    format!("GET {path}{ext} HTTP/1.1")
+                );
+                while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+                let code = if status == 200 && !ext.is_empty() {
+                    404
+                } else {
+                    status
+                };
+                let body = if code == 200 { index } else { "" };
+                let response = format!(
+                    "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                client.write_all(response.as_bytes()).await.unwrap();
+                if code != 404 {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(feature = "hyper"))]
+    #[tokio::test]
+    async fn flat_pool_checks_archive_then_parent_then_local_index() {
+        use crate::{
+            active_downloads::ActiveDownloads,
+            cache_layout::CacheEntryKeyRef,
+            cache_metadata::{self, UpstreamMetadata},
+            cleanup::model::Walk,
+            config::{ClientHost, HttpsUpgradeMode},
+            database::{Database, OriginRow},
+            deb_mirror::OriginFields,
+            global_config, test_support,
+        };
+        use std::{num::NonZero, sync::Arc};
+        use tokio::net::TcpListener;
+
+        const ARCHIVE: &str = "/apt/dists/stable/main/binary-amd64/Packages";
+        const PARENT: &str = "/apt/Packages";
+        const LOCAL: &str = "/apt/pool/stable/main/Packages";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = NonZero::new(listener.local_addr().unwrap().port());
+        let host = ClientHost::new("127.0.0.1").unwrap();
+        let (dir, database) = Database::temp().await;
+        let mut config = Config::default();
+        config.cache_directory = dir.path().to_owned();
+        config.https_upgrade_mode = HttpsUpgradeMode::Never;
+        test_support::install_config(config);
+        let archive = Mirror::new(host.clone(), port, "apt".into(), MirrorKind::Structured);
+        let (mirror_id, _) = database.upsert_mirror_id(&archive).await.unwrap();
+        database
+            .batch_upsert_origins(&[OriginRow {
+                mirror_id,
+                fields: OriginFields {
+                    distribution: "stable".to_owned(),
+                    component: "main".to_owned(),
+                    architecture: "binary-amd64".to_owned(),
+                },
+                create: true,
+            }])
+            .await
+            .unwrap();
+        let appstate = AppState {
+            database,
+            active_downloads: ActiveDownloads::new(),
+        };
+        let owner = Mirror::new(host, port, "apt/pool/stable/main".into(), MirrorKind::Flat);
+        let tree = PackageTree {
+            root: CachePaths::global().entry_dir(CacheLayout::Flat, owner.site()),
+            walk: Walk::Recursive {
+                boundaries: Vec::new(),
+            },
+        };
+        std::fs::create_dir_all(&tree.root).unwrap();
+        let key = CacheEntryKeyRef::new(&owner, "bad.deb", CacheLayout::Flat);
+        let index = format!(
+            "Filename: pool/stable/main/bad.deb\nSHA256: {}\n\n",
+            "0".repeat(64)
+        );
+        for (answers, keep_other) in [
+            ([(ARCHIVE, 200)].as_slice(), false),
+            (&[(ARCHIVE, 503), (PARENT, 200), (LOCAL, 404)], false),
+            (&[(ARCHIVE, 503), (PARENT, 200), (LOCAL, 503)], true),
+        ] {
+            let metadata = Arc::new(UpstreamMetadata::default());
+            cache_metadata::store().set(&key, Arc::clone(&metadata));
+            std::fs::write(tree.root.join("bad.deb"), b"bad").unwrap();
+            std::fs::write(tree.root.join("other.deb"), b"other").unwrap();
+            let serve = serve_indexes(&listener, answers, &index);
+            let ctx = MirrorCtx {
+                mirror: &owner,
+                appstate: &appstate,
+                config: global_config(),
+                self_origins: None,
+                // Past the grace period but short of the age fallback.
+                now: SystemTime::now() + Duration::from_hours(4 * 24),
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(run_packages(&tree, &ctx), serve)
+            })
+            .await
+            .expect("expected index requests completed");
+            let stats = result.unwrap();
+            assert!(!stats.failed);
+            assert!(!tree.root.join("bad.deb").exists());
+            assert_eq!(
+                Arc::strong_count(&metadata),
+                1,
+                "evicted the owner's metadata"
+            );
+            assert_eq!(tree.root.join("other.deb").exists(), keep_other);
+            assert_eq!(stats.retained(), u64::from(keep_other));
+        }
+    }
+
     // --- by-hash sweep, with an injected `now` (birthtime is not backdatable
     //     on Linux) and an explicitly-built reference set.
 

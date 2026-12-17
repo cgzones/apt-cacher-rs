@@ -224,6 +224,22 @@ mod tests {
         let backstop =
             Duration::from_secs(24 * 60 * 60 * Config::default().byhash_retention_days.get());
         let units = units(MirrorKind::Structured, true);
+        for unit in &units {
+            let CleanupUnit::ByHash(by_hash) = unit else {
+                continue;
+            };
+            let has_metadata = units.iter().any(|entry| {
+                matches!(entry, CleanupUnit::Metadata(metadata)
+                    if metadata.layout == by_hash.release_layout()
+                        && metadata.root.join("by-hash") == by_hash.root)
+            });
+            assert!(
+                has_metadata,
+                "missing Release directory for {}",
+                by_hash.root
+            );
+        }
+
         let (structured, flat) = (Some(MirrorKind::Structured), Some(MirrorKind::Flat));
         assert_eq!(
             units
