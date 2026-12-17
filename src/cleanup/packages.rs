@@ -2,7 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::num::NonZero;
 
-use hashbrown::HashMap;
+use hashbrown::HashSet;
 use tracing::{debug, error, warn};
 
 use crate::{
@@ -17,13 +17,13 @@ use crate::{
     mirror_health::{self, MirrorFault},
 };
 
-use super::engine::{SpanClass, UnitStats};
+use super::engine::UnitStats;
 use super::fetch::FetchedPackages;
 use super::sweep::invalidate_metadata_for;
 use super::verify::{Verdict, VerificationBatch};
 
 /// How a `Filename:` value from a Packages stanza maps to a key in the
-/// scanned candidate map.
+/// scanned candidate set.
 #[derive(Clone, Copy)]
 pub(super) enum KeyMapper<'a> {
     /// Structured pool: the cache flattens to basename.
@@ -52,9 +52,7 @@ pub(super) struct ReduceContext<'a> {
     pub(super) root: &'a CachePath,
     pub(super) mirror: &'a Mirror,
     pub(super) layout: CacheLayout,
-    /// The unit's running tally; checksum-mismatch evictions are accounted
-    /// straight into it, so deletions performed before a mid-cascade group
-    /// failure are never lost.
+    /// Record checksum evictions even if a later stanza fails to parse.
     pub(super) tally: &'a mut UnitStats,
     pub(super) keymap: KeyMapper<'a>,
 }
@@ -63,11 +61,13 @@ pub(super) struct ReduceContext<'a> {
 /// advertises a digest. Only the first matching stanza claims a candidate.
 fn process_stanza(
     stanza: &Stanza,
-    file_list: &mut HashMap<OsString, SpanClass>,
+    file_list: &mut HashSet<OsString>,
     ctx: &ReduceContext<'_>,
 ) -> Option<(CachePath, Digest)> {
     let lookup_key = ctx.keymap.map(stanza.filename()?)?;
-    file_list.remove(OsStr::new(lookup_key))?;
+    if !file_list.remove(OsStr::new(lookup_key)) {
+        return None;
+    }
     let expected = stanza.chosen_digest()?;
     Some((ctx.root.join(lookup_key), expected))
 }
@@ -96,7 +96,7 @@ async fn apply_verdict(
                 const_hex::display(&*computed),
             );
             if let Err(err) = tokio::fs::remove_file(path).await {
-                ctx.tally.io_failures += 1;
+                ctx.tally.failed = true;
                 metrics::CACHE_IO_FAILURE.increment();
                 error!(
                     "Failed to remove checksum-mismatched cache file {path}; retaining it:  {}",
@@ -106,7 +106,7 @@ async fn apply_verdict(
                 invalidate_metadata_for(path, ctx.mirror, ctx.layout);
                 metrics::CLEANUP_CHECKSUM_MISMATCHES.increment();
                 mirror_health::record(ctx.mirror, MirrorFault::Checksum);
-                ctx.tally.record_mismatch(pre_size);
+                ctx.tally.record_removal(pre_size);
             }
         }
         Verdict::Vanished => {
@@ -119,7 +119,7 @@ async fn apply_verdict(
             );
         }
         Verdict::IoError(err) => {
-            ctx.tally.io_failures += 1;
+            ctx.tally.failed = true;
             error!(
                 "Failed to verify cache file {path} against its {} digest; retaining it:  {}",
                 expected.algo().as_str(),
@@ -130,8 +130,7 @@ async fn apply_verdict(
 }
 
 /// Why a fetched `Packages` index could not be reduced against the candidate
-/// set.  Carries the cause only: the resolver receiving it decides the
-/// consequence and logs it.
+/// set. The caller reports the failure and its effect on retention.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ReduceError {
     /// A gzip/xz index of zero bytes is malformed (both formats need at least
@@ -168,7 +167,7 @@ const VERIFY_BATCH_SIZE: usize = 32;
 /// degrades instead.)
 pub(super) async fn reduce_file_list(
     index: FetchedPackages,
-    file_list: &mut HashMap<OsString, SpanClass>,
+    file_list: &mut HashSet<OsString>,
     ctx: &mut ReduceContext<'_>,
     buffer_size: usize,
 ) -> Result<(), ReduceError> {
@@ -248,8 +247,6 @@ mod tests {
     use super::*;
 
     use crate::{
-        config::ClientHost,
-        deb_mirror::MirrorKind,
         limits::{MAX_COMPRESSED_PACKAGES_SIZE, MAX_METADATA_LINE_LEN, PackagesInput},
         test_support::{gzip, structured_mirror},
     };
@@ -268,10 +265,8 @@ mod tests {
         }
     }
 
-    fn cands(keys: &[&str]) -> HashMap<OsString, SpanClass> {
-        keys.iter()
-            .map(|k| (OsString::from(*k), SpanClass::Deb))
-            .collect()
+    fn cands(keys: &[&str]) -> HashSet<OsString> {
+        keys.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -293,49 +288,26 @@ mod tests {
     fn process_stanza_flat_prefix_strips_in_subtree_and_drops_siblings() {
         // A flat mirror at `apt/amd64` reusing a Packages index fetched at
         // the ancestor `apt/`: `Filename:` values are relative to `apt/`.
-        use std::num::NonZero;
-
         let mut file_list = cands(&["pkg.deb", "other.deb"]);
-
-        let mirror = Mirror::new(
-            ClientHost::new("example.com").expect("valid host"),
-            None::<NonZero<u16>>,
-            "apt/amd64".into(),
-            MirrorKind::Flat,
-        );
+        let mirror = structured_mirror("example.com", "apt/amd64").as_flat();
         let mut tally = UnitStats::default();
-
-        {
-            let ctx = ReduceContext {
-                root: &CachePath::from("/tmp/cache"),
-                mirror: &mirror,
-                layout: CacheLayout::Flat,
-                tally: &mut tally,
-                keymap: KeyMapper::RelpathUnderPrefix { prefix: "amd64/" },
-            };
-            let mut stanza = Stanza::new();
-            stanza.ingest_text("Filename: arm64/sibling.deb\n");
-            assert!(process_stanza(&stanza, &mut file_list, &ctx).is_none());
-        }
-        assert_eq!(file_list.len(), 2);
-        assert!(file_list.contains_key(OsStr::new("pkg.deb")));
-        assert!(file_list.contains_key(OsStr::new("other.deb")));
+        let ctx = ReduceContext {
+            root: &CachePath::from("/tmp/cache"),
+            mirror: &mirror,
+            layout: CacheLayout::Flat,
+            tally: &mut tally,
+            keymap: KeyMapper::RelpathUnderPrefix { prefix: "amd64/" },
+        };
+        let mut sibling = Stanza::new();
+        sibling.ingest_text("Filename: arm64/sibling.deb\n");
+        assert!(process_stanza(&sibling, &mut file_list, &ctx).is_none());
+        assert_eq!(file_list, cands(&["pkg.deb", "other.deb"]));
 
         // With no SHA advertised, the stanza retains the file unverified.
-        {
-            let ctx = ReduceContext {
-                root: &CachePath::from("/tmp/cache"),
-                mirror: &mirror,
-                layout: CacheLayout::Flat,
-                tally: &mut tally,
-                keymap: KeyMapper::RelpathUnderPrefix { prefix: "amd64/" },
-            };
-            let mut stanza = Stanza::new();
-            stanza.ingest_text("Filename: amd64/pkg.deb\n");
-            assert!(process_stanza(&stanza, &mut file_list, &ctx).is_none());
-        }
-        assert!(!file_list.contains_key(OsStr::new("pkg.deb")));
-        assert!(file_list.contains_key(OsStr::new("other.deb")));
+        let mut matched = Stanza::new();
+        matched.ingest_text("Filename: amd64/pkg.deb\n");
+        assert!(process_stanza(&matched, &mut file_list, &ctx).is_none());
+        assert_eq!(file_list, cands(&["other.deb"]));
     }
 
     #[tokio::test]
@@ -344,9 +316,6 @@ mod tests {
 
         use crate::index_parser::hex_encode;
 
-        // Pre-compute SHA256(b"payload") so the stanza yields a `Match`
-        // verdict — the `Mismatch` path would call into the cache_metadata
-        // singleton which isn't initialized under `cargo test`.
         let deb_body: &[u8] = b"payload";
         let deb_hash: [u8; 32] = Sha256::digest(deb_body).into();
 
@@ -380,11 +349,11 @@ mod tests {
         result.expect("oversize lines must be skipped, not aborted");
 
         assert!(
-            !file_list.contains_key(OsStr::new("dummy_1.0_amd64.deb")),
+            !file_list.contains(OsStr::new("dummy_1.0_amd64.deb")),
             "matching stanza after a skipped line must still remove the file"
         );
         assert!(
-            file_list.contains_key(OsStr::new("keep-me.deb")),
+            file_list.contains(OsStr::new("keep-me.deb")),
             "unrelated entries must be left in place"
         );
     }
@@ -461,7 +430,7 @@ mod tests {
         index: FetchedPackages,
         root: &Path,
         keys: &[&str],
-    ) -> (Result<(), ReduceError>, HashMap<OsString, SpanClass>) {
+    ) -> (Result<(), ReduceError>, HashSet<OsString>) {
         let mirror = structured_mirror("example.com", "debian");
         let mut file_list = cands(keys);
         let mut tally = UnitStats::default();
@@ -501,13 +470,54 @@ mod tests {
                 .await;
                 assert!(result.is_ok(), "{compression:?} via {via:?}: {result:?}");
                 assert_eq!(
-                    left.keys().collect::<Vec<_>>(),
-                    [OsStr::new("unreferenced.deb")],
+                    left,
+                    cands(&["unreferenced.deb"]),
                     "{compression:?} via {via:?}"
                 );
                 assert!(kept.exists(), "a verified deb stays cached");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn parent_index_mismatch_is_accounted_even_if_parsing_later_fails() {
+        use crate::{
+            cache_layout::CacheEntryKeyRef,
+            cache_metadata::{self, UpstreamMetadata},
+            cache_quota::accounted_size,
+        };
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("flat pool");
+        let owner = structured_mirror("example.org", "debian/pool/main/k/kept").as_flat();
+        let name = "kept_1_amd64.deb";
+        let file = dir.path().join(name);
+        std::fs::write(&file, b"bad").expect("mismatched deb");
+        let metadata = Arc::new(UpstreamMetadata::default());
+        let key = CacheEntryKeyRef::new(&owner, name, CacheLayout::Flat);
+        cache_metadata::store().set(&key, Arc::clone(&metadata));
+
+        let mut raw = INDEX_RAW.to_vec();
+        raw.extend_from_slice(b"Package: bad\nFilename: pool/\xff.deb\n\n");
+        let index = index_via(Via::Bytes, PackagesCompression::Raw, raw);
+        let mut files = cands(&[name, "other.deb"]);
+        let mut tally = UnitStats::default();
+        let mut ctx = ReduceContext {
+            root: &dir.path().into(),
+            mirror: &owner,
+            layout: CacheLayout::Flat,
+            tally: &mut tally,
+            keymap: KeyMapper::RelpathUnderPrefix {
+                prefix: "pool/main/k/kept/",
+            },
+        };
+        let result = reduce_file_list(index, &mut files, &mut ctx, BUFFER_SIZE).await;
+        assert!(matches!(result, Err(ReduceError::Read { .. })));
+        assert_eq!(files, cands(&["other.deb"]));
+        assert!(!file.exists());
+        assert_eq!(tally.removed, 1);
+        assert_eq!(tally.bytes_removed, accounted_size(3));
+        assert_eq!(Arc::strong_count(&metadata), 1, "owner's metadata evicted");
     }
 
     /// The malformed tail (a `Filename:` that is not UTF-8) is never decoded
@@ -535,7 +545,7 @@ mod tests {
                 matches!(result, Err(ReduceError::Read { .. })),
                 "via {via:?}: {result:?}"
             );
-            assert!(left.contains_key(OsStr::new("unreferenced.deb")));
+            assert!(left.contains(OsStr::new("unreferenced.deb")));
         }
     }
 
@@ -578,10 +588,7 @@ mod tests {
         let index = index_via(Via::Bytes, PackagesCompression::Raw, updated);
         let (result, left) = reduce_keys(index, dir.path(), &keys).await;
         assert!(matches!(result, Err(ReduceError::Read { .. })));
-        assert_eq!(
-            left.keys().collect::<Vec<_>>(),
-            [OsStr::new("unreferenced.deb")]
-        );
+        assert_eq!(left, cands(&["unreferenced.deb"]));
         for (i, name) in names.iter().enumerate() {
             assert_eq!(
                 dir.path().join(name).exists(),
@@ -609,11 +616,7 @@ mod tests {
             let index = index_via(via, PackagesCompression::Raw, latin1.clone());
             let (result, left) = reduce_keys(index, dir.path(), &keys).await;
             assert!(result.is_ok(), "via {via:?}: {result:?}");
-            assert_eq!(
-                left.keys().collect::<Vec<_>>(),
-                [OsStr::new("unreferenced.deb")],
-                "via {via:?}"
-            );
+            assert_eq!(left, cands(&["unreferenced.deb"]), "via {via:?}");
 
             let index = index_via(via, PackagesCompression::Raw, bad_filename.clone());
             let (result, left) = reduce_keys(index, dir.path(), &keys).await;
@@ -625,7 +628,7 @@ mod tests {
                 ),
                 "via {via:?}: {result:?}"
             );
-            assert!(left.contains_key(OsStr::new("unreferenced.deb")));
+            assert!(left.contains(OsStr::new("unreferenced.deb")));
         }
     }
 

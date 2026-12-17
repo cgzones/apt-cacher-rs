@@ -17,7 +17,7 @@ use model::classify_mirror;
 pub(crate) use verify::{Verdict, verify_cache_file};
 
 use std::{
-    sync::atomic::{AtomicBool, AtomicI64, Ordering},
+    sync::atomic::{AtomicI64, Ordering},
     time::Duration,
 };
 
@@ -153,29 +153,6 @@ pub(crate) fn next_cleanup_epoch() -> i64 {
     NEXT_CLEANUP_EPOCH.load(Ordering::Relaxed)
 }
 
-static TASK_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Clears `TASK_ACTIVE` on drop, so a panic inside `task_cleanup_impl` cannot
-/// block every subsequent run.
-struct ActiveGuard;
-
-impl Drop for ActiveGuard {
-    fn drop(&mut self) {
-        let was_active = TASK_ACTIVE.swap(false, Ordering::AcqRel);
-        debug_assert!(was_active, "cleanup state must be active after completion");
-    }
-}
-
-pub(crate) async fn task_cleanup(appstate: &AppState) {
-    if TASK_ACTIVE.swap(true, Ordering::AcqRel) {
-        info!("Skipping cleanup task since already in progress");
-        return;
-    }
-    let _guard = ActiveGuard;
-
-    task_cleanup_impl(appstate).await;
-}
-
 /// Publish one run's `LAST_CLEANUP_*` figures for the dashboard, the finish
 /// timestamp last.
 fn publish_last_run(
@@ -191,8 +168,15 @@ fn publish_last_run(
     metrics::LAST_CLEANUP_FINISHED_AT.set(coarsetime::Clock::now_since_epoch().as_secs());
 }
 
-async fn task_cleanup_impl(appstate: &AppState) {
+pub(crate) async fn task_cleanup(appstate: &AppState) {
     const MAX_CONCURRENT_CLEANUP_TASKS: usize = 10;
+    static CLEANUP_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+    // Skip a second scheduled or signal-triggered request during a run.
+    let Ok(_permit) = CLEANUP_SLOT.try_acquire() else {
+        info!("Skipping cleanup task since already in progress");
+        return;
+    };
 
     let config = global_config();
 
@@ -261,14 +245,14 @@ async fn task_cleanup_impl(appstate: &AppState) {
         .into_iter()
         .zip(nested_per_mirror)
         .map(|(mirror, nested)| {
-            let mut units = classify_mirror(&mirror, nested, config);
-            if !mirror_permitted(config, &mirror.host, mirror.port()) {
+            let permitted = mirror_permitted(config, &mirror.host, mirror.port());
+            if !permitted {
                 info!(
                     "Mirror {} is no longer permitted by `allowed_mirrors`/`allowed_mirror_ports`; not fetching its indexes and keeping its package files",
                     mirror.site()
                 );
-                units.retain(|unit| !unit.fetches_indexes());
             }
+            let units = classify_mirror(&mirror, nested, config, permitted);
             tokio::task::spawn(run_mirror_units(mirror, units, appstate.clone(), config))
         });
 
@@ -278,8 +262,6 @@ async fn task_cleanup_impl(appstate: &AppState) {
         .await;
 
     let mut totals = UnitStats::default();
-    // Derived per mirror (`UnitStats::retained`) before the mirrors are summed.
-    let mut files_retained = 0;
     // Steps that failed (`LAST_CLEANUP_FAILURES`), each logged where it failed.
     let mut failures = 0;
 
@@ -311,20 +293,16 @@ async fn task_cleanup_impl(appstate: &AppState) {
             );
         }
 
-        files_retained += cleanup_result.stats.retained();
         totals.accumulate(cleanup_result.stats);
         failures += cleanup_result.failed_units;
     }
 
     let UnitStats {
-        scanned: _,
         removed: files_removed,
         bytes_removed,
         removed_unreferenced,
         tmp_bytes_removed,
-        // Per unit, already folded into `failures` by `run_mirror_units`.
-        bailed: _,
-        io_failures: _,
+        ..
     } = totals;
 
     // The window snapshot must precede the scan: commits landing while the
@@ -389,7 +367,7 @@ async fn task_cleanup_impl(appstate: &AppState) {
     info!(
         "Finished cleanup task in {}: retained {} files, removed {} files of size {}",
         HumanFmt::Time(elapsed.into()),
-        files_retained,
+        totals.retained(),
         files_removed,
         HumanFmt::Size(bytes_removed)
     );

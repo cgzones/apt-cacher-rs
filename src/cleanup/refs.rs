@@ -15,8 +15,6 @@ use crate::integrity::read_release_to_string;
 use crate::log_once::Logged;
 use crate::{cache_paths::CachePath, metrics, warn_once_or_debug};
 
-use super::engine::CleanupUnitError;
-
 /// The set of by-hash digests referenced by a mirror's current
 /// `Release`/`InRelease` files, for one by-hash directory.
 pub(super) struct ByHashReferenceSet {
@@ -222,7 +220,7 @@ pub(super) fn active_origin_distributions(origins: Option<&[OriginEntry]>) -> Op
 /// so a hostile symlink cannot redirect the walk outside the cache tree. A
 /// symlinked or non-directory root is absent with a warning; a hard I/O
 /// error abandons the unit.
-pub(super) async fn byhash_dir_present(path: &CachePath) -> Result<bool, CleanupUnitError> {
+pub(super) async fn byhash_dir_present(path: &CachePath) -> Result<bool, Logged> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(md) if md.file_type().is_dir() => Ok(true),
         Ok(md) if md.file_type().is_symlink() => {
@@ -235,10 +233,10 @@ pub(super) async fn byhash_dir_present(path: &CachePath) -> Result<bool, Cleanup
             Ok(false)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(CleanupUnitError(Logged::cache_io_failure(format_args!(
+        Err(err) => Err(Logged::cache_io_failure(format_args!(
             "Failed to probe by-hash directory {path}; abandoning its by-hash cleanup this cycle:  {}",
             ErrorReport(&err)
-        )))),
+        ))),
     }
 }
 

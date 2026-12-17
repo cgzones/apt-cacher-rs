@@ -2,20 +2,18 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, SystemTime, SystemTimeError};
 
-use hashbrown::HashMap;
 use tokio::task::JoinError;
 use tracing::{debug, error, warn};
 
 use crate::cache_layout::{CacheEntryKeyRef, CacheLayout, is_cached_pdiff_patch};
-use crate::cache_quota::accounted_size;
 use crate::cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, Walker};
 use crate::deb_mirror::{Mirror, is_deb_package};
 use crate::error::ErrorReport;
 use crate::humanfmt::HumanFmt;
 use crate::{cache_metadata, cache_paths::CachePath, info_once, metrics, warn_once_or_info};
 
-use super::engine::{SpanClass, UnitStats};
-use super::model::MetadataUnit;
+use super::engine::UnitStats;
+use super::model::{MetadataUnit, UNREFERENCED_KEEP_SPAN};
 use super::partials::mtime_of;
 use super::scan::remove_non_regular;
 
@@ -33,23 +31,12 @@ pub(super) fn invalidate_metadata_for(path: &CachePath, mirror: &Mirror, layout:
     }
 }
 
-/// Per-[`SpanClass`] retention spans: each candidate's class selects which
-/// span gates its removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct SpanTable {
-    pub deb: Duration,
-    pub byhash_covered: Duration,
-    pub byhash_uncovered: Duration,
-}
-
-impl SpanTable {
-    pub(super) const fn uniform(span: Duration) -> Self {
-        Self {
-            deb: span,
-            byhash_covered: span,
-            byhash_uncovered: span,
-        }
-    }
+/// Only by-hash entries known to be unreferenced count towards the
+/// dedicated eviction metric. All other candidates use their given age.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Retention {
+    Age(Duration),
+    UnreferencedByHash,
 }
 
 /// The reference time for age-based eviction of a cached file: birthtime,
@@ -154,7 +141,7 @@ impl AgeSweep {
         };
 
         if let Err(err) = unlinked {
-            stats.io_failures += 1;
+            stats.failed = true;
             metrics::CACHE_IO_FAILURE.increment();
             error!(
                 "Failed to remove {noun} {path}; retaining it:  {}",
@@ -167,8 +154,7 @@ impl AgeSweep {
 
         debug!("Removed {noun} {path}");
 
-        stats.bytes_removed += accounted_size(size);
-        stats.removed += 1;
+        stats.record_removal(size);
         true
     }
 }
@@ -177,14 +163,14 @@ impl AgeSweep {
 /// blocking-pool hop per batch instead of two per removed candidate.
 const SWEEP_BATCH: usize = 256;
 
-/// Remove cached files older than their per-class span, dropping any matching
+/// Remove cached files older than their retention period, dropping any matching
 /// `cache_metadata` entries on success.
 ///
 /// The returned stats leave `scanned` to the caller, which knows what its
 /// unit considered.
 ///
 /// Each candidate's name is the entry's path *relative to `root`*. The full
-/// path is rebuilt here rather than carried on the candidate: the map holds
+/// path is rebuilt here rather than carried on the candidate: the set holds
 /// every scanned entry (~100k, ten mirrors at once) until it is reduced
 /// against the index, so a `PathBuf` apiece would be megabytes held for the
 /// whole unit.
@@ -193,20 +179,18 @@ const SWEEP_BATCH: usize = 256;
 /// could not otherwise exercise removal.
 pub(super) async fn sweep_candidates(
     root: &CachePath,
-    candidates: &HashMap<OsString, SpanClass>,
-    spans: SpanTable,
+    mut candidates: impl Iterator<Item = (OsString, Retention)> + Send,
     now: SystemTime,
     mirror: &Mirror,
     layout: CacheLayout,
 ) -> UnitStats {
     let mut stats = UnitStats::default();
-    let mut candidates = candidates.iter();
 
     loop {
-        let batch: Vec<(CachePath, SpanClass)> = candidates
+        let batch: Vec<_> = candidates
             .by_ref()
             .take(SWEEP_BATCH)
-            .map(|(name, &class)| (root.join(name), class))
+            .map(|(name, retention)| (root.join(name), retention))
             .collect();
         if batch.is_empty() {
             break;
@@ -215,8 +199,8 @@ pub(super) async fn sweep_candidates(
         let mirror = mirror.clone();
         let job = move || {
             let mut stats = UnitStats::default();
-            for (path, class) in batch {
-                sweep_candidate(&path, class, spans, now, &mirror, layout, &mut stats);
+            for (path, retention) in batch {
+                sweep_candidate(&path, retention, now, &mirror, layout, &mut stats);
             }
             stats
         };
@@ -227,7 +211,7 @@ pub(super) async fn sweep_candidates(
                 // Runtime shutdown cancels a job before it runs, so this
                 // batch removed nothing.
                 Err(_cancelled @ JoinError { .. }) => {
-                    stats.bailed += 1;
+                    stats.failed = true;
                     debug!("Cleanup sweep of {root} cancelled by shutdown; retaining the rest");
                     break;
                 }
@@ -243,17 +227,15 @@ pub(super) async fn sweep_candidates(
 /// a concurrent removal into a reported unlink failure.
 fn sweep_candidate(
     path: &CachePath,
-    class: SpanClass,
-    spans: SpanTable,
+    retention: Retention,
     now: SystemTime,
     mirror: &Mirror,
     layout: CacheLayout,
     stats: &mut UnitStats,
 ) {
-    let keep_span = match class {
-        SpanClass::Deb => spans.deb,
-        SpanClass::ByHashCovered => spans.byhash_covered,
-        SpanClass::ByHashUncovered => spans.byhash_uncovered,
+    let keep_span = match retention {
+        Retention::Age(span) => span,
+        Retention::UnreferencedByHash => UNREFERENCED_KEEP_SPAN,
     };
 
     let data = match std::fs::symlink_metadata(path) {
@@ -270,7 +252,7 @@ fn sweep_candidate(
             return;
         }
         Err(err) => {
-            stats.io_failures += 1;
+            stats.failed = true;
             metrics::CACHE_IO_FAILURE.increment();
             error!(
                 "Failed to inspect cached file {path}; retaining it:  {}",
@@ -286,7 +268,7 @@ fn sweep_candidate(
 
     let unlinked = std::fs::remove_file(path);
     if AgeSweep::Candidates.settle_unlink(path, unlinked, data.len(), mirror, layout, stats)
-        && matches!(class, SpanClass::ByHashCovered)
+        && matches!(retention, Retention::UnreferencedByHash)
     {
         stats.removed_unreferenced += 1;
     }
@@ -330,7 +312,7 @@ pub(super) async fn sweep_aged_metadata(
             EntryKind::Dir => continue,
             EntryKind::NonRegular => {
                 if !remove_non_regular(&entry.path()).await {
-                    result.io_failures += 1;
+                    result.failed = true;
                 }
                 continue;
             }
@@ -369,7 +351,7 @@ pub(super) async fn sweep_aged_metadata(
         );
     }
 
-    result.io_failures += walker.io_failures();
+    result.failed |= walker.io_failures() != 0;
     result
 }
 
@@ -378,11 +360,8 @@ mod tests {
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
 
-    use hashbrown::HashMap;
-
-    use super::{AgeSweep, MetadataUnit, SpanTable, sweep_aged_metadata, sweep_candidates};
+    use super::{AgeSweep, MetadataUnit, Retention, sweep_aged_metadata, sweep_candidates};
     use crate::cache_layout::CacheLayout;
-    use crate::cleanup::engine::SpanClass;
     use crate::config::ClientHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
     use crate::metrics;
@@ -402,26 +381,19 @@ mod tests {
             std::fs::write(p, b"x").expect("write");
         }
 
-        let candidates: HashMap<OsString, SpanClass> = [
-            (OsString::from("pkg_1.0_amd64.deb"), SpanClass::Deb),
-            (OsString::from("covered"), SpanClass::ByHashCovered),
-            (OsString::from("uncovered"), SpanClass::ByHashUncovered),
-        ]
-        .into_iter()
-        .collect();
+        let age = Retention::Age(Duration::from_hours(200 * 24));
+        let candidates = [
+            (OsString::from("pkg_1.0_amd64.deb"), age),
+            (OsString::from("covered"), Retention::UnreferencedByHash),
+            (OsString::from("uncovered"), age),
+        ];
 
         // Birthtime is not backdatable on Linux, so inject `now` ~100 days
         // ahead: every file's age is ~100 days.
         let now = SystemTime::now() + Duration::from_hours(100 * 24);
-        let spans = SpanTable {
-            deb: Duration::from_hours(200 * 24),
-            byhash_covered: Duration::from_hours(10 * 24),
-            byhash_uncovered: Duration::from_hours(200 * 24),
-        };
         let res = sweep_candidates(
             &dir.path().into(),
-            &candidates,
-            spans,
+            candidates.into_iter(),
             now,
             &test_mirror(),
             CacheLayout::DistsByHash,
@@ -434,13 +406,10 @@ mod tests {
         );
         assert_eq!(
             res.removed_unreferenced, 1,
-            "a removed ByHashCovered candidate counts as unreferenced"
+            "only covered by-hash evictions count as unreferenced"
         );
         assert!(deb.exists(), "deb kept: 100d age < 200d deb span");
-        assert!(
-            !covered.exists(),
-            "covered removed: 100d age >= 10d covered span"
-        );
+        assert!(!covered.exists(), "covered removed: 100d age exceeds grace");
         assert!(
             uncovered.exists(),
             "uncovered kept: 100d age < 200d uncovered span"
@@ -450,15 +419,14 @@ mod tests {
     #[tokio::test]
     async fn sweep_candidates_skips_a_vanished_candidate_uncounted() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let candidates: HashMap<OsString, SpanClass> =
-            [(OsString::from("gone_1.0_amd64.deb"), SpanClass::Deb)]
-                .into_iter()
-                .collect();
+        let candidates = [(
+            OsString::from("gone_1.0_amd64.deb"),
+            Retention::Age(Duration::ZERO),
+        )];
         let io_failure = metrics::CACHE_IO_FAILURE.get();
         let res = sweep_candidates(
             &dir.path().into(),
-            &candidates,
-            SpanTable::uniform(Duration::ZERO),
+            candidates.into_iter(),
             SystemTime::now(),
             &test_mirror(),
             CacheLayout::StructuredPool,
@@ -477,24 +445,23 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let deb = dir.path().join("pkg_1.0_amd64.deb");
         std::fs::write(&deb, b"x").expect("write");
-        let candidates: HashMap<OsString, SpanClass> =
-            [(OsString::from("pkg_1.0_amd64.deb"), SpanClass::Deb)]
-                .into_iter()
-                .collect();
+        let candidates = [(
+            OsString::from("pkg_1.0_amd64.deb"),
+            Retention::Age(Duration::ZERO),
+        )];
         let handle = crate::test_support::shut_down_runtime();
         let _context = handle.enter();
 
         let res = sweep_candidates(
             &dir.path().into(),
-            &candidates,
-            SpanTable::uniform(Duration::ZERO),
+            candidates.into_iter(),
             SystemTime::now() + Duration::from_hours(24),
             &test_mirror(),
             CacheLayout::StructuredPool,
         )
         .now_or_never()
         .expect("the cancelled job resolves at once");
-        assert_eq!(res.bailed, 1);
+        assert!(res.failed);
         assert_eq!(res.removed, 0);
         assert!(deb.exists());
     }

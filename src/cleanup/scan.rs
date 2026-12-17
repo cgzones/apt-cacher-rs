@@ -1,17 +1,17 @@
-use crate::cache_paths::CachePath;
 use std::ffi::OsString;
 use std::path::Path;
 
-use hashbrown::HashMap;
+use hashbrown::HashSet;
 use tracing::{debug, error, trace};
 
+use crate::cache_paths::{CachePath, SUBDIR_FLAT_BYHASH, SUBDIR_TMP};
 use crate::cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker};
-use crate::cleanup::engine::{CleanupUnitError, SpanClass};
-use crate::cleanup::model::{TreeSpec, Walk};
+use crate::cleanup::model::{PackageTree, Walk};
 use crate::deb_mirror::{
     NestedMirrorRelation, is_deb_package, mirror_relative_path, nested_mirror_relation,
 };
 use crate::error::ErrorReport;
+use crate::log_once::Logged;
 use crate::metrics;
 
 /// Unlink a symlink / FIFO / socket / device the walker reported (the walker
@@ -63,12 +63,12 @@ static RECONCILE_WALK: WalkContext = WalkContext {
 
 pub(super) struct ScannedTree {
     /// Keyed by the entry's path relative to the tree root.
-    pub(super) candidates: HashMap<OsString, SpanClass>,
-    /// Entries left in place on a cache I/O failure, each already logged.
-    pub(super) io_failures: u64,
+    pub(super) candidates: HashSet<OsString>,
+    /// A cache I/O failure left some entries unexamined or in place.
+    pub(super) failed: bool,
 }
 
-/// On-disk candidate scanner, driven by the unit's [`TreeSpec`].
+/// On-disk candidate scanner, driven by the unit's [`PackageTree`].
 ///
 /// Only `.deb`/`.udeb`/`.ddeb`-named regular files become candidates; every
 /// non-regular entry met on the way is unlinked.  An unreadable directory
@@ -76,18 +76,18 @@ pub(super) struct ScannedTree {
 /// partial candidate set would grace-sweep live debs.
 pub(super) async fn scan_candidates(
     cache_root: &Path,
-    tree: &TreeSpec,
+    tree: &PackageTree,
     mirror_path: &str,
-) -> Result<ScannedTree, CleanupUnitError> {
-    let mut ret = HashMap::new();
-    let mut io_failures = 0;
+) -> Result<ScannedTree, Logged> {
+    let mut candidates = HashSet::new();
+    let mut failed = false;
     let mut walker = Walker::below(cache_root, &tree.root, &RECONCILE_WALK, ());
 
     while let Some(mut entry) = walker.next().await {
         match entry.kind() {
             EntryKind::NonRegular => {
                 if !remove_non_regular(&entry.path()).await {
-                    io_failures += 1;
+                    failed = true;
                 }
                 continue;
             }
@@ -104,17 +104,14 @@ pub(super) async fn scan_candidates(
                             );
                         }
                     }
-                    Walk::Recursive {
-                        skip_subdirs,
-                        boundaries,
-                    } => {
+                    Walk::Recursive { boundaries } => {
                         let Some(name_str) = entry.name().to_str() else {
                             entry.report_unexpected(
                                 "retaining it and excluding its contents from cleanup",
                             );
                             continue;
                         };
-                        if skip_subdirs.contains(&name_str) {
+                        if matches!(name_str, SUBDIR_FLAT_BYHASH | SUBDIR_TMP) {
                             continue;
                         }
 
@@ -160,16 +157,13 @@ pub(super) async fn scan_candidates(
             tree.root.join(&key),
             "candidate key must rejoin onto the tree root"
         );
-        ret.insert(key.into_os_string(), SpanClass::Deb);
+        candidates.insert(key.into_os_string());
     }
 
-    io_failures += walker.io_failures();
+    failed |= walker.io_failures() != 0;
     match walker.finish() {
-        WalkOutcome::Complete | WalkOutcome::RootMissing => Ok(ScannedTree {
-            candidates: ret,
-            io_failures,
-        }),
-        WalkOutcome::Aborted { logged, err: _ } => Err(CleanupUnitError(logged)),
+        WalkOutcome::Complete | WalkOutcome::RootMissing => Ok(ScannedTree { candidates, failed }),
+        WalkOutcome::Aborted { logged, err: _ } => Err(logged),
     }
 }
 
@@ -178,7 +172,6 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
-    use crate::cache_paths::{SUBDIR_FLAT_BYHASH, SUBDIR_TMP};
 
     #[tokio::test]
     async fn a_pool_behind_a_symlink_yields_no_candidates() {
@@ -188,7 +181,7 @@ mod tests {
         std::fs::create_dir(cache.path().join("mirror.test")).expect("mkdir");
         std::os::unix::fs::symlink(outside.path(), cache.path().join("mirror.test/debian"))
             .expect("symlink");
-        let tree = TreeSpec {
+        let tree = PackageTree {
             root: cache.path().join("mirror.test/debian").into(),
             walk: Walk::Shallow,
         };
@@ -210,17 +203,18 @@ mod tests {
         tokio::fs::write(dir.path().join("dists/b_1.0_amd64.deb"), b"y")
             .await
             .expect("nested");
-        let tree = TreeSpec {
+        let tree = PackageTree {
             root: dir.path().into(),
             walk: Walk::Shallow,
         };
-        let map = scan_candidates(dir.path(), &tree, "debian")
+        let files = scan_candidates(dir.path(), &tree, "debian")
             .await
             .expect("scan")
             .candidates;
-        assert!(map.contains_key(OsStr::new("a_1.0_amd64.deb")));
+        assert!(files.contains(OsStr::new("a_1.0_amd64.deb")));
         assert!(
-            !map.keys()
+            !files
+                .iter()
                 .any(|k| k.to_string_lossy().contains("b_1.0_amd64.deb")),
             "never recurses"
         );
@@ -239,25 +233,31 @@ mod tests {
         tokio::fs::write(dir.path().join("amd64/c_1.0_amd64.deb"), b"z")
             .await
             .expect("deb");
-        tokio::fs::create_dir(dir.path().join(SUBDIR_TMP))
-            .await
-            .expect("tmp");
-        tokio::fs::write(dir.path().join("tmp/d_1.0_amd64.deb"), b"z")
-            .await
-            .expect("tmp deb");
-        let tree = TreeSpec {
+        for subdir in ["tmp", "by-hash", "amd64/tmp", "amd64/by-hash"] {
+            let path = dir.path().join(subdir);
+            tokio::fs::create_dir(&path)
+                .await
+                .expect("reserved subdirectory");
+            tokio::fs::write(path.join("d_1.0_amd64.deb"), b"z")
+                .await
+                .expect("unexpected deb");
+        }
+        let tree = PackageTree {
             root: dir.path().into(),
             walk: Walk::Recursive {
-                skip_subdirs: &[SUBDIR_FLAT_BYHASH, SUBDIR_TMP],
                 boundaries: Vec::new(),
             },
         };
-        let map = scan_candidates(dir.path(), &tree, "apt")
+        let files = scan_candidates(dir.path(), &tree, "apt")
             .await
             .expect("scan")
             .candidates;
-        assert!(map.contains_key(OsStr::new("amd64/c_1.0_amd64.deb")));
-        assert_eq!(map.len(), 1, "skip_subdirs are not entered");
+        assert!(files.contains(OsStr::new("amd64/c_1.0_amd64.deb")));
+        assert_eq!(
+            files.len(),
+            1,
+            "reserved subdirectories are skipped at any depth"
+        );
     }
 
     #[tokio::test]
@@ -271,22 +271,21 @@ mod tests {
                 .await
                 .expect("deb");
         }
-        let tree = TreeSpec {
+        let tree = PackageTree {
             root: dir.path().into(),
             walk: Walk::Recursive {
-                skip_subdirs: &[],
                 boundaries: vec!["apt/amd64/special".to_owned()],
             },
         };
-        let map = scan_candidates(dir.path(), &tree, "apt")
+        let files = scan_candidates(dir.path(), &tree, "apt")
             .await
             .expect("scan")
             .candidates;
         // `amd64/` is the container of the nested mirror: entered, its own
         // debs are candidates; `amd64/special/` is the nested mirror's own.
-        assert!(map.contains_key(OsStr::new("amd64/p_1.0_all.deb")));
-        assert!(map.contains_key(OsStr::new("other/p_1.0_all.deb")));
-        assert!(!map.contains_key(OsStr::new("amd64/special/p_1.0_all.deb")));
+        assert!(files.contains(OsStr::new("amd64/p_1.0_all.deb")));
+        assert!(files.contains(OsStr::new("other/p_1.0_all.deb")));
+        assert!(!files.contains(OsStr::new("amd64/special/p_1.0_all.deb")));
     }
 
     #[tokio::test]
@@ -299,30 +298,30 @@ mod tests {
         tokio::fs::symlink(dir.path().join("a_1.0_amd64.deb"), &link)
             .await
             .expect("symlink");
-        let tree = TreeSpec {
+        let tree = PackageTree {
             root: dir.path().into(),
             walk: Walk::Shallow,
         };
-        let map = scan_candidates(dir.path(), &tree, "debian")
+        let files = scan_candidates(dir.path(), &tree, "debian")
             .await
             .expect("scan")
             .candidates;
-        assert_eq!(map.len(), 1);
-        assert!(map.contains_key(OsStr::new("a_1.0_amd64.deb")));
+        assert_eq!(files.len(), 1);
+        assert!(files.contains(OsStr::new("a_1.0_amd64.deb")));
         assert!(!link.exists(), "the symlink is unlinked, not a candidate");
     }
 
     #[tokio::test]
     async fn scan_candidates_absent_root_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let tree = TreeSpec {
+        let tree = PackageTree {
             root: dir.path().join("absent").into(),
             walk: Walk::Shallow,
         };
-        let map = scan_candidates(dir.path(), &tree, "debian")
+        let files = scan_candidates(dir.path(), &tree, "debian")
             .await
             .expect("scan")
             .candidates;
-        assert!(map.is_empty());
+        assert!(files.is_empty());
     }
 }

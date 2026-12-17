@@ -1,22 +1,19 @@
 use std::ffi::OsString;
-use std::fmt;
-use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use coarsetime::Clock;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use tracing::{debug, error, info, trace};
 
 use crate::{
     AppState,
-    cache_layout::CacheLayout,
-    cache_paths::{CachePath, CachePaths},
+    cache_paths::CachePaths,
     cache_quota::accounted_size,
     cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker},
     config::Config,
     database::{MirrorEntry, OriginEntry},
-    deb_mirror::{Mirror, MirrorKind, UriFormat as _},
+    deb_mirror::{Mirror, MirrorKind, UriFormat as _, flat_pool_archive_root},
     error::ErrorReport,
     humanfmt::HumanFmt,
     limits::RETENTION_TIME,
@@ -28,8 +25,7 @@ use crate::{
 
 use crate::cleanup::fetch::{DebnameKind, FetchFailure, fetch_packages};
 use crate::cleanup::model::{
-    ByHashUnit, CleanupUnit, FlatFetch, GroupOutcome, IndexSource, MetadataUnit, PartialsUnit,
-    ReconcileFacet, ReconcileUnit, SkipReason, SweepAction, SweepReason, decide_sweep,
+    ByHashUnit, CleanupUnit, MetadataUnit, PackageTree, PartialsUnit, UNREFERENCED_KEEP_SPAN,
 };
 use crate::cleanup::packages::{KeyMapper, ReduceContext, ReduceError, reduce_file_list};
 use crate::cleanup::partials::cleanup_tmp_dir;
@@ -37,27 +33,7 @@ use crate::cleanup::refs::{
     ByHashReferenceSet, active_origin_distributions, build_byhash_reference_set, byhash_dir_present,
 };
 use crate::cleanup::scan::{ScannedTree, remove_non_regular, scan_candidates};
-use crate::cleanup::sweep::{SpanTable, sweep_aged_metadata, sweep_candidates};
-
-/// Retention class of a scanned cache-tree entry, selecting its sweep span from
-/// the `SpanTable`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SpanClass {
-    /// A pool/flat `.deb`: swept past the policy grace (or age fallback).
-    Deb,
-    /// A by-hash file whose algorithm the current `Release` set covers but
-    /// which no `Release` referenced: swept past the by-hash grace, counted as
-    /// `removed_unreferenced`.
-    ByHashCovered,
-    /// A by-hash file in age mode / uncovered algorithm / unclassifiable name:
-    /// swept past the by-hash backstop.
-    ByHashUncovered,
-}
-
-/// A cleanup unit abandoned on a cache-directory failure, which was logged
-/// and counted where it happened (the carried [`Logged`] is the proof).
-#[derive(Debug)]
-pub(super) struct CleanupUnitError(pub(super) Logged);
+use crate::cleanup::sweep::{Retention, sweep_aged_metadata, sweep_candidates};
 
 /// One mirror's cleanup result.
 pub(super) struct CleanupDone {
@@ -70,10 +46,8 @@ pub(super) struct CleanupDone {
 
 /// Cleanup counters, per sweep, unit, mirror or run.
 ///
-/// Also the running tally threaded through a reconcile unit's resolvers, so
-/// deletions performed before a mid-cascade group failure stay accounted (an
-/// unaccounted deletion surfaces later as a spurious `Repaired cache size
-/// discrepancy` warn).
+/// Checksum evictions are recorded as they happen, even if a later
+/// index fails and the rest of the sweep is skipped.
 #[derive(Clone, Copy, Default)]
 pub(super) struct UnitStats {
     /// Entries considered.
@@ -87,13 +61,9 @@ pub(super) struct UnitStats {
     /// reconcile subtracts them, but they are not cache evictions: kept out
     /// of `removed`/`bytes_removed` and the metrics fed from those.
     pub(super) tmp_bytes_removed: u64,
-    /// Sweeps left incomplete because a reference set was unavailable or
-    /// shutdown cancelled a batch. The dashboard counts these as failed steps.
-    pub(super) bailed: u64,
-    /// Entries the unit left in place, or directories it left unread, on a
-    /// cache I/O failure, each already logged and counted; the dashboard
-    /// labels it as a failed step. A vanished entry is no failure.
-    pub(super) io_failures: u64,
+    /// An incomplete sweep or any cache I/O failure marks the unit as one
+    /// failed step. Individual I/O errors are counted where they occur.
+    pub(super) failed: bool,
 }
 
 impl UnitStats {
@@ -101,14 +71,7 @@ impl UnitStats {
         self.scanned.saturating_sub(self.removed)
     }
 
-    /// Whether this unit left part of its job undone: a bailed sweep or an
-    /// I/O failure it skipped past.
-    const fn failed(&self) -> bool {
-        self.bailed > 0 || self.io_failures > 0
-    }
-
-    /// The destructure makes a new counter a compile error here rather than a
-    /// silently unsummed field.
+    /// Destructure so adding a counter requires updating the totals.
     pub(super) fn accumulate(&mut self, unit: Self) {
         let Self {
             scanned,
@@ -116,123 +79,23 @@ impl UnitStats {
             bytes_removed,
             removed_unreferenced,
             tmp_bytes_removed,
-            bailed,
-            io_failures,
+            failed,
         } = unit;
         self.scanned += scanned;
         self.removed += removed;
         self.bytes_removed += bytes_removed;
         self.removed_unreferenced += removed_unreferenced;
         self.tmp_bytes_removed += tmp_bytes_removed;
-        self.bailed += bailed;
-        self.io_failures += io_failures;
+        self.failed |= failed;
     }
 
-    /// Account one checksum-mismatch eviction performed during a reduce.
-    pub(super) fn record_mismatch(&mut self, bytes: u64) {
+    pub(super) fn record_removal(&mut self, bytes: u64) {
         self.removed += 1;
         self.bytes_removed += accounted_size(bytes);
     }
 }
 
-/// Where to fetch a `Packages` index, how to name it, and how to map its
-/// `Filename:` values onto scanned candidates.
-struct FetchPlan<'a> {
-    mirror: Mirror,
-    // deb-owning mirror used to key `cache_metadata` invalidation on a
-    // checksum-mismatch eviction. Differs from `mirror` for the flat-root and
-    // strict-flat-pool fallbacks, where `mirror` is the (truncated)
-    // Packages-fetch mirror while the candidate debs live under the original
-    // sub-path mirror.
-    owner_mirror: &'a Mirror,
-    base_uri: String,
-    // deb-cache layout for metadata invalidation; distinct from the fetched index's layout
-    cache_layout: CacheLayout,
-    debname: DebnameKind<'a>,
-    keymap: KeyMapper<'a>,
-}
-
-/// Outcome of reducing the candidate set against one `Packages` index.
-enum ReduceOutcome {
-    /// Candidates remain.
-    Reduced,
-    /// No candidates remain.
-    Exhausted,
-    FetchFailed(FetchFailure),
-}
-
-/// Fetch one `Packages` index for `plan` and reduce `candidates` against it.
-///
-/// Any fetch failure (non-200, body-transfer failure, truncated body) is
-/// `Ok(ReduceOutcome::FetchFailed(_))`. Only a reduce parse error propagates
-/// as `Err`, unlogged - [`map_reduce`] logs it.
-async fn reduce_against(
-    plan: &FetchPlan<'_>,
-    ctx: &ReconcileCtx<'_>,
-    candidates: &mut HashMap<OsString, SpanClass>,
-    tally: &mut UnitStats,
-) -> Result<ReduceOutcome, ReduceError> {
-    let &MirrorCtx {
-        mirror: _,
-        appstate,
-        config,
-        self_origins: _,
-        now: _,
-    } = ctx.mirror_ctx;
-
-    let index = match fetch_packages(&plan.mirror, &plan.base_uri, &plan.debname, appstate).await {
-        Ok(index) => index,
-        Err(failure) => return Ok(ReduceOutcome::FetchFailed(failure)),
-    };
-
-    let mut reduce_ctx = ReduceContext {
-        root: &ctx.unit.tree.root,
-        mirror: plan.owner_mirror,
-        layout: plan.cache_layout,
-        tally,
-        keymap: plan.keymap,
-    };
-    reduce_file_list(index, candidates, &mut reduce_ctx, config.buffer_size).await?;
-
-    Ok(if candidates.is_empty() {
-        ReduceOutcome::Exhausted
-    } else {
-        ReduceOutcome::Reduced
-    })
-}
-
-/// Base URI of a flat repository's `Packages` index; the fetch cascade appends
-/// each compression extension in turn.
-fn flat_packages_base_uri(mirror: &Mirror) -> String {
-    format!(
-        "http://{}/{}/Packages",
-        mirror.format_authority(),
-        mirror.path()
-    )
-}
-
-/// Build the `FetchPlan` for a flat-repo *root* `Packages` index, stripping the
-/// in-mirror `prefix` (trailing `/`) from `Filename:` values so a root index
-/// reconciles a sub-path mirror's cached debs.
-fn flat_root_fetch_plan<'a>(mirror: &'a Mirror, seg: &str, prefix: &'a str) -> FetchPlan<'a> {
-    let root_mirror = Mirror::new(
-        mirror.host().clone(),
-        mirror.port(),
-        seg.into(),
-        MirrorKind::Flat,
-    );
-    FetchPlan {
-        base_uri: flat_packages_base_uri(&root_mirror),
-        mirror: root_mirror,
-        owner_mirror: mirror,
-        cache_layout: CacheLayout::Flat,
-        debname: DebnameKind::Flat,
-        keymap: KeyMapper::RelpathUnderPrefix { prefix },
-    }
-}
-
-/// Run every `unit` of one mirror in order. An abandoned unit does NOT abort
-/// the remaining units for that mirror.
+/// Run the units in order, continuing after a failure in any one tree.
 pub(super) async fn run_mirror_units(
     entry: MirrorEntry,
     units: Vec<CleanupUnit>,
@@ -248,7 +111,7 @@ pub(super) async fn run_mirror_units(
     let self_origins = if mirror.kind() == MirrorKind::Flat {
         None
     } else {
-        read_self_origins(&appstate, &mirror).await
+        read_origins(&appstate, &mirror).await
     };
 
     let mut totals = UnitStats::default();
@@ -270,10 +133,10 @@ pub(super) async fn run_mirror_units(
         };
         match run_unit(unit, &ctx).await {
             Ok(unit_stats) => {
-                failed_units += u64::from(unit_stats.failed());
+                failed_units += u64::from(unit_stats.failed);
                 totals.accumulate(unit_stats);
             }
-            Err(CleanupUnitError(_logged @ Logged { .. })) => {
+            Err(_logged @ Logged { .. }) => {
                 failed_units += 1;
                 debug!(
                     "Abandoned a cleanup unit for mirror {mirror}; continuing with the mirror's remaining units"
@@ -298,18 +161,18 @@ struct MirrorCtx<'a> {
     appstate: &'a AppState,
     config: &'a Config,
     /// This mirror's own `origins` rows; `None` = unread (see
-    /// [`read_self_origins`]).
+    /// [`read_origins`]).
     self_origins: Option<&'a [OriginEntry]>,
     /// One instant per mirror, so a single cycle ages every tree against the
     /// same `now`.
     now: SystemTime,
 }
 
-/// Read this mirror's own `origins` rows. `None` means the lookup failed
+/// Read the mirror's `origins` rows. `None` means the lookup failed
 /// (logged here), and every consumer must treat it as *unknown*, never as
 /// "this mirror has no origins": grace-sweeping on an unread origin set would
 /// delete still-referenced debs.
-async fn read_self_origins(appstate: &AppState, mirror: &Mirror) -> Option<Vec<OriginEntry>> {
+async fn read_origins(appstate: &AppState, mirror: &Mirror) -> Option<Vec<OriginEntry>> {
     match appstate
         .database
         .get_origins_by_mirror(mirror.host(), mirror.port(), mirror.path())
@@ -327,26 +190,9 @@ async fn read_self_origins(appstate: &AppState, mirror: &Mirror) -> Option<Vec<O
     }
 }
 
-struct ReconcileCtx<'a> {
-    mirror_ctx: &'a MirrorCtx<'a>,
-    unit: &'a ReconcileUnit,
-}
-
-/// Signal from a source-group resolver back to `run_reconcile_unit`.
-enum GroupResolution {
-    Ran(GroupOutcome),
-    /// Reducing emptied the candidate map: short-circuit the whole
-    /// unit — there is nothing left to sweep.
-    Exhausted,
-    /// The group's precondition did not hold (no candidates, no index to fetch),
-    /// so it contributes no result; `decide_sweep` proceeds on the groups that
-    /// did run (for an empty result set that is `Grace`).
-    Skipped,
-}
-
-async fn run_unit(unit: &CleanupUnit, ctx: &MirrorCtx<'_>) -> Result<UnitStats, CleanupUnitError> {
+async fn run_unit(unit: &CleanupUnit, ctx: &MirrorCtx<'_>) -> Result<UnitStats, Logged> {
     match unit {
-        CleanupUnit::Reconcile(unit) => run_reconcile_unit(unit, ctx).await,
+        CleanupUnit::Packages(tree) => run_packages(tree, ctx).await,
         CleanupUnit::ByHash(unit) => run_byhash_unit(unit, ctx).await,
         CleanupUnit::Metadata(unit) => Ok(run_metadata_unit(unit, ctx).await),
         CleanupUnit::Partials(unit) => Ok(run_partials_unit(unit, ctx).await),
@@ -369,7 +215,7 @@ async fn run_partials_unit(unit: &PartialsUnit, ctx: &MirrorCtx<'_>) -> UnitStat
 
     UnitStats {
         tmp_bytes_removed: reaped.bytes,
-        io_failures: reaped.io_failures,
+        failed: reaped.io_failures != 0,
         ..UnitStats::default()
     }
 }
@@ -403,10 +249,7 @@ async fn run_metadata_unit(unit: &MetadataUnit, ctx: &MirrorCtx<'_>) -> UnitStat
 
 /// Execute a [`ByHashUnit`]: probe the by-hash tree, build its `Release`
 /// reference set, and sweep the leftovers.
-async fn run_byhash_unit(
-    unit: &ByHashUnit,
-    ctx: &MirrorCtx<'_>,
-) -> Result<UnitStats, CleanupUnitError> {
+async fn run_byhash_unit(unit: &ByHashUnit, ctx: &MirrorCtx<'_>) -> Result<UnitStats, Logged> {
     let mirror = ctx.mirror;
     let layout = unit.layout;
     let cache_root = &ctx.config.cache_directory;
@@ -436,17 +279,7 @@ async fn run_byhash_unit(
         None => None,
     };
 
-    let stats = sweep_byhash_dir(
-        cache_root,
-        &unit.root,
-        reference.as_ref(),
-        unit.grace,
-        unit.backstop,
-        ctx.now,
-        mirror,
-        layout,
-    )
-    .await?;
+    let stats = sweep_byhash_dir(cache_root, unit, reference.as_ref(), ctx.now, mirror).await?;
 
     info!(
         "Removed {} files acquired by-hash for mirror {mirror} ({}; {} unreferenced, {} retained)",
@@ -467,43 +300,27 @@ static BYHASH_WALK: WalkContext = WalkContext {
     anomalies: AnomalyLevel::Warn,
 };
 
-/// Walk one by-hash directory, classify each regular entry against `reference`,
-/// and sweep the leftovers on a per-class span.
-///
-/// Referenced digests are kept forever; unreferenced-but-covered ones are
-/// `ByHashCovered` (swept past `grace`, counted as `removed_unreferenced`);
-/// anything uncovered, unclassifiable, or in age mode (`reference` is `None`)
-/// is `ByHashUncovered` (swept past `backstop`). A non-regular entry is
-/// unlinked without counting toward `removed` or the retained count: it was
-/// never cached content.
-///
-/// The returned `scanned` is the kept count (referenced digests plus
-/// candidates the sweep left in place) plus `removed`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single production call site; the tests drive each span and mode through it directly"
-)]
+/// Keep referenced digests. A covered algorithm allows the short grace
+/// period for unreferenced digests. Use the backstop for everything else,
+/// including unclassifiable names and incomplete Release sets.
 async fn sweep_byhash_dir(
     cache_root: &Path,
-    byhash_path: &CachePath,
+    unit: &ByHashUnit,
     reference: Option<&ByHashReferenceSet>,
-    grace: Duration,
-    backstop: Duration,
     now: SystemTime,
     mirror: &Mirror,
-    layout: CacheLayout,
-) -> Result<UnitStats, CleanupUnitError> {
-    let mut candidates: HashMap<OsString, SpanClass> = HashMap::new();
+) -> Result<UnitStats, Logged> {
+    let mut candidates = HashMap::new();
     let mut referenced_kept = 0u64;
-    let mut io_failures = 0u64;
+    let mut failed = false;
 
-    let mut walker = Walker::below(cache_root, byhash_path, &BYHASH_WALK, ());
+    let mut walker = Walker::below(cache_root, &unit.root, &BYHASH_WALK, ());
 
     while let Some(entry) = walker.next().await {
         match entry.kind() {
             EntryKind::NonRegular => {
                 if !remove_non_regular(&entry.path()).await {
-                    io_failures += 1;
+                    failed = true;
                 }
                 continue;
             }
@@ -517,535 +334,512 @@ async fn sweep_byhash_dir(
         // A referenced digest never enters the candidate map: in a healthy
         // tree that is the bulk of the directory.
         let name = entry.name();
-        let class = match reference.zip(name.to_str()) {
+        let retention = match reference.zip(name.to_str()) {
             Some((refset, digest)) => match refset.classify(digest) {
                 Some((_algo, true)) => {
                     referenced_kept += 1;
                     continue;
                 }
-                Some((algo, false)) if refset.covers(algo) => SpanClass::ByHashCovered,
-                Some(_) | None => SpanClass::ByHashUncovered,
+                Some((algo, false)) if refset.covers(algo) => Retention::UnreferencedByHash,
+                Some(_) | None => Retention::Age(unit.backstop),
             },
             // Age mode, or a name no `Release` digest could ever equal.
-            None => SpanClass::ByHashUncovered,
+            None => Retention::Age(unit.backstop),
         };
 
-        candidates.insert(name.to_owned(), class);
+        candidates.insert(name.to_owned(), retention);
     }
 
-    io_failures += walker.io_failures();
+    failed |= walker.io_failures() != 0;
     match walker.finish() {
         WalkOutcome::Complete | WalkOutcome::RootMissing => {}
-        WalkOutcome::Aborted { logged, err: _ } => return Err(CleanupUnitError(logged)),
+        WalkOutcome::Aborted { logged, err: _ } => return Err(logged),
     }
 
-    let survivors = candidates.len() as u64;
-    let mut swept = sweep_candidates(
-        byhash_path,
-        &candidates,
-        SpanTable {
-            // No `Deb`-class candidates in a by-hash tree.
-            deb: backstop,
-            byhash_covered: grace,
-            byhash_uncovered: backstop,
-        },
-        now,
-        mirror,
-        layout,
-    )
-    .await;
+    let scanned = referenced_kept + candidates.len() as u64;
+    let mut swept =
+        sweep_candidates(&unit.root, candidates.into_iter(), now, mirror, unit.layout).await;
 
-    // Referenced keeps + candidates the sweep left in place (too young / I/O
-    // skipped); anomaly removals never count as retained.
-    let retained = referenced_kept + survivors.saturating_sub(swept.removed);
-    swept.scanned = retained + swept.removed;
-    swept.io_failures += io_failures;
+    swept.scanned = scanned;
+    swept.failed |= failed;
     Ok(swept)
 }
 
-/// Scan the tree, resolve each ordered [`IndexSource`] into a [`GroupOutcome`],
-/// let [`decide_sweep`] pick the [`SweepAction`] from the unit's policy, and act
-/// on it.
-async fn run_reconcile_unit(
-    unit: &ReconcileUnit,
-    mirror_ctx: &MirrorCtx<'_>,
-) -> Result<UnitStats, CleanupUnitError> {
-    let layout = unit.facet.cache_layout();
-    let policy = unit.policy;
-    let &MirrorCtx {
-        mirror,
-        appstate: _,
-        config,
-        self_origins: _,
-        now,
-    } = mirror_ctx;
+/// Reconcile a single package tree. The owner stays fixed even when a
+/// parent mirror supplies an index: checksum evictions must invalidate the
+/// cached package under its own mirror and layout.
+struct PackageCleanup<'a> {
+    ctx: &'a MirrorCtx<'a>,
+    tree: &'a PackageTree,
+    candidates: HashSet<OsString>,
+    stats: UnitStats,
+}
 
-    let ScannedTree {
-        candidates: mut cached_files,
-        io_failures,
-    } = scan_candidates(&config.cache_directory, &unit.tree, mirror.path()).await?;
+enum IndexError {
+    Fetch(FetchFailure),
+    Parse(ReduceError),
+}
 
-    trace!("Cached files ({}): {cached_files:?}", cached_files.len());
+#[derive(Debug, PartialEq, Eq)]
+enum Sweep<'a> {
+    Grace,
+    ArchiveRoot(&'a str),
+    AgeFallback,
+}
 
-    let mut tally = UnitStats {
-        scanned: cached_files.len() as u64,
-        io_failures,
+async fn run_packages(tree: &PackageTree, ctx: &MirrorCtx<'_>) -> Result<UnitStats, Logged> {
+    let mirror = ctx.mirror;
+    let ScannedTree { candidates, failed } =
+        scan_candidates(&ctx.config.cache_directory, tree, mirror.path()).await?;
+    trace!("Cached files ({}): {candidates:?}", candidates.len());
+
+    let stats = UnitStats {
+        scanned: candidates.len() as u64,
+        failed,
         ..UnitStats::default()
     };
-
-    // Nothing to reconcile, so no index source runs. From here on the map
-    // only empties through a reduce, which returns `Exhausted` and ends the
-    // unit, so every resolver below and the sweep see candidates.
-    if cached_files.is_empty() {
-        return Ok(tally);
+    if candidates.is_empty() {
+        return Ok(stats);
     }
 
-    let ctx = ReconcileCtx { mirror_ctx, unit };
-
-    // A failed group must not end the loop: `decide_sweep` needs *all* groups
-    // present (the flat cascade's decision depends on the always-last
-    // co-located group appearing even when an earlier root/hybrid group
-    // failed).
-    let mut results: Vec<GroupOutcome> = Vec::with_capacity(unit.groups.len());
-    // Set when an owning group (the hybrid archive-root reconcile) Completes:
-    // its archive-root segment, for the strict-reconcile summary.
-    let mut owning_root: Option<&str> = None;
-    for group in &unit.groups {
-        match resolve_group(&ctx, group, &mut cached_files, &mut tally).await {
-            GroupResolution::Exhausted => return Ok(tally),
-            GroupResolution::Skipped => {}
-            GroupResolution::Ran(outcome) => {
-                let complete = matches!(outcome, GroupOutcome::Complete);
-                results.push(outcome);
-                // An archive-root group that Completed owns the whole
-                // reconciliation: stop resolving further groups and
-                // grace-sweep the leftovers.
-                if complete && let IndexSource::ArchiveRoot { root, prefix: _ } = group {
-                    owning_root = Some(root);
-                    break;
-                }
-            }
-        }
-    }
-
-    let (spans, reason) = match decide_sweep(policy, &results) {
-        SweepAction::Sweep { spans, reason } => (spans, reason),
-        // The resolver already logged the per-origin failure.
-        SweepAction::Bail => {
-            tally.bailed += 1;
-            return Ok(tally);
-        }
+    let mut packages = PackageCleanup {
+        ctx,
+        tree,
+        candidates,
+        stats,
     };
-
-    if let SweepReason::AgeFallback {
-        primary: Some(primary),
-    } = &reason
-    {
-        log_at!(
-            primary.decision_severity(),
-            "Failed to fetch the flat Packages index for mirror {mirror} ({primary}); falling back to time-based retention over {}",
-            HumanFmt::Time(spans.deb)
-        );
+    let sweep = match mirror.kind() {
+        MirrorKind::Structured => {
+            if !packages.reconcile_structured().await {
+                packages.stats.failed = true;
+                return Ok(packages.stats);
+            }
+            Sweep::Grace
+        }
+        MirrorKind::Flat => packages.reconcile_flat().await,
+    };
+    if packages.candidates.is_empty() {
+        debug!("Every cached deb file of mirror {mirror} is accounted for; skipping the sweep");
+        return Ok(packages.stats);
     }
 
-    let swept = sweep_candidates(&unit.tree.root, &cached_files, spans, now, mirror, layout).await;
+    let span = match sweep {
+        Sweep::Grace | Sweep::ArchiveRoot(_) => UNREFERENCED_KEEP_SPAN,
+        Sweep::AgeFallback => RETENTION_TIME,
+    };
+    let swept = sweep_candidates(
+        &tree.root,
+        packages
+            .candidates
+            .into_iter()
+            .map(|name| (name, Retention::Age(span))),
+        ctx.now,
+        mirror,
+        tree.layout(),
+    )
+    .await;
 
-    match reason {
-        SweepReason::AgeFallback { primary: _ } => info!(
-            "Removed {} aged flat deb files for mirror {mirror} ({})",
-            swept.removed,
-            HumanFmt::Size(swept.bytes_removed)
+    let removed = swept.removed;
+    let size = HumanFmt::Size(swept.bytes_removed);
+    match sweep {
+        Sweep::AgeFallback => {
+            info!("Removed {removed} aged flat deb files for mirror {mirror} ({size})");
+        }
+        Sweep::ArchiveRoot(root) => info!(
+            "Strict-reconciled flat-pool mirror {mirror} against archive root `{root}`: removed {removed} unreferenced deb files ({size})"
         ),
-        SweepReason::Grace => {
-            if let Some(archive_root) = owning_root {
-                info!(
-                    "Strict-reconciled flat-pool mirror {mirror} against archive root `{archive_root}`: removed {} unreferenced deb files ({})",
-                    swept.removed,
-                    HumanFmt::Size(swept.bytes_removed)
-                );
-            } else {
-                let flat = match unit.facet {
-                    ReconcileFacet::StructuredPool => "",
-                    ReconcileFacet::FlatTree => "flat ",
-                };
-                info!(
-                    "Removed {} unreferenced {flat}deb files for mirror {mirror} ({})",
-                    swept.removed,
-                    HumanFmt::Size(swept.bytes_removed)
-                );
+        Sweep::Grace => {
+            let flat = if tree.layout().is_flat() { "flat " } else { "" };
+            info!("Removed {removed} unreferenced {flat}deb files for mirror {mirror} ({size})");
+        }
+    }
+    packages.stats.accumulate(swept);
+    Ok(packages.stats)
+}
+
+impl<'a> PackageCleanup<'a> {
+    /// Each successful index removes its references from the same candidate
+    /// set, including when a later index forces a fallback.
+    async fn reduce(
+        &mut self,
+        source: &Mirror,
+        base_uri: &str,
+        debname: DebnameKind<'_>,
+        keymap: KeyMapper<'_>,
+    ) -> Result<(), IndexError> {
+        let index = fetch_packages(source, base_uri, &debname, self.ctx.appstate)
+            .await
+            .map_err(IndexError::Fetch)?;
+        let mut ctx = ReduceContext {
+            root: &self.tree.root,
+            mirror: self.ctx.mirror,
+            layout: self.tree.layout(),
+            tally: &mut self.stats,
+            keymap,
+        };
+        reduce_file_list(
+            index,
+            &mut self.candidates,
+            &mut ctx,
+            self.ctx.config.buffer_size,
+        )
+        .await
+        .map_err(IndexError::Parse)
+    }
+
+    async fn reduce_origins(
+        &mut self,
+        source: &Mirror,
+        active: &[&OriginEntry],
+        keymap: KeyMapper<'_>,
+    ) -> Result<(), IndexError> {
+        for origin in active {
+            let debname = DebnameKind::OriginScoped {
+                distribution: &origin.distribution,
+                component: &origin.component,
+                architecture: &origin.architecture,
+            };
+            self.reduce(source, &origin.uri(), debname, keymap).await?;
+            if self.candidates.is_empty() {
+                break;
             }
         }
-    }
-    tally.accumulate(swept);
-
-    Ok(tally)
-}
-
-async fn resolve_group(
-    ctx: &ReconcileCtx<'_>,
-    group: &IndexSource,
-    cached_files: &mut HashMap<OsString, SpanClass>,
-    tally: &mut UnitStats,
-) -> GroupResolution {
-    match group {
-        IndexSource::SelfOrigins => resolve_origin_packages_self(ctx, cached_files, tally).await,
-        IndexSource::ArchiveRoot { root, prefix } => {
-            resolve_origin_packages_archive_root(ctx, root, prefix, cached_files, tally).await
-        }
-        IndexSource::FlatPackages {
-            fetch: FlatFetch::Colocated,
-        } => resolve_flat_colocated(ctx, cached_files, tally).await,
-        IndexSource::FlatPackages {
-            fetch: FlatFetch::RootSegment { seg, prefix },
-        } => resolve_flat_root_segment(ctx, seg, prefix, cached_files, tally).await,
-    }
-}
-
-/// The fetch plan for one active origin's `dists/.../Packages*` index.
-/// `fetch_mirror` is the row the index is fetched through (the mirror itself,
-/// or its archive root); `owner_mirror` is where the candidate debs live.
-fn origin_fetch_plan<'a>(
-    fetch_mirror: &Mirror,
-    owner_mirror: &'a Mirror,
-    origin: &'a OriginEntry,
-    cache_layout: CacheLayout,
-    keymap: KeyMapper<'a>,
-) -> FetchPlan<'a> {
-    FetchPlan {
-        mirror: fetch_mirror.clone(),
-        owner_mirror,
-        base_uri: origin.uri(),
-        cache_layout,
-        debname: DebnameKind::OriginScoped {
-            distribution: &origin.distribution,
-            component: &origin.component,
-            architecture: &origin.architecture,
-        },
-        keymap,
-    }
-}
-
-/// Map a [`reduce_against`] outcome onto a group's resolution: `Continue`
-/// means the index reduced and the resolver carries on; `Break` carries the
-/// group's resolution.  A fetch failure is handed to `on_fetch_failed` for
-/// the resolver's own diagnostic; a reduce error is logged here.
-fn map_reduce(
-    result: Result<ReduceOutcome, ReduceError>,
-    mirror: &Mirror,
-    index: fmt::Arguments<'_>,
-    parse_consequence: &'static str,
-    on_fetch_failed: impl FnOnce(&FetchFailure),
-) -> ControlFlow<GroupResolution> {
-    match result {
-        Ok(ReduceOutcome::Reduced) => ControlFlow::Continue(()),
-        Ok(ReduceOutcome::Exhausted) => {
-            debug!(
-                "Every cached deb file of mirror {mirror} is referenced by {index}; skipping the remaining index sources and the sweep"
-            );
-            ControlFlow::Break(GroupResolution::Exhausted)
-        }
-        Ok(ReduceOutcome::FetchFailed(failure)) => {
-            on_fetch_failed(&failure);
-            ControlFlow::Break(GroupResolution::Ran(GroupOutcome::FetchFailed(failure)))
-        }
-        Err(err) => {
-            error!(
-                "Failed to reduce {index} for mirror {mirror}; {parse_consequence}:  {}",
-                ErrorReport(&err)
-            );
-            ControlFlow::Break(GroupResolution::Ran(GroupOutcome::ParseError))
-        }
-    }
-}
-
-/// Hybrid flat-pool source resolver (issue #162, e.g. Gitea/Forgejo
-/// `.../pool/<dist>/<comp>`). The referencing `Packages` index lives in the
-/// structured `dists/` tree of the flat repo's *archive root*, so this
-/// reconciles the sub-path mirror's cached debs against the archive-root
-/// row's active origins, stripping the in-mirror `prefix` from `Filename:`
-/// values. This is the unit's owning group: on `Complete` the remaining
-/// root/colocated groups are skipped; on any failure the cascade continues.
-async fn resolve_origin_packages_archive_root(
-    ctx: &ReconcileCtx<'_>,
-    root: &str,
-    prefix: &str,
-    cached_files: &mut HashMap<OsString, SpanClass>,
-    tally: &mut UnitStats,
-) -> GroupResolution {
-    let (mirror, appstate) = (ctx.mirror_ctx.mirror, ctx.mirror_ctx.appstate);
-
-    // The origins query joins mirrors_v2. An absent archive root and
-    // a registered root without active origins both have no reference set.
-    let origins = match appstate
-        .database
-        .get_origins_by_mirror(mirror.host(), mirror.port(), root)
-        .await
-    {
-        Ok(o) => o,
-        Err(err) => {
-            metrics::DB_OPERATION_FAILED.increment();
-            error!(
-                "Failed to look up the origins of archive root `{root}`; continuing with the mirror's remaining index sources:  {}",
-                SqlxErrorReport(&err)
-            );
-            return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::DbError));
-        }
-    };
-
-    let now: Duration = Clock::now_since_epoch().into();
-    let active_origins: Vec<_> = origins
-        .into_iter()
-        .filter(|origin| origin.is_active(now))
-        .collect();
-
-    if active_origins.is_empty() {
-        return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::NoReferenceSet));
+        Ok(())
     }
 
-    let archive_mirror = Mirror::new(
-        mirror.host().clone(),
-        mirror.port(),
-        root.into(),
-        MirrorKind::Structured,
-    );
+    /// Return whether the grace sweep is safe. Every active origin must
+    /// be readable. An unknown set may still reference any of the leftovers.
+    async fn reconcile_structured(&mut self) -> bool {
+        let mirror = self.ctx.mirror;
+        let Some(origins) = self.ctx.self_origins else {
+            return false;
+        };
+        trace!("Origins ({}): {origins:?}", origins.len());
 
-    let keymap = KeyMapper::RelpathUnderPrefix { prefix };
-    for origin in &active_origins {
-        let plan = origin_fetch_plan(&archive_mirror, mirror, origin, CacheLayout::Flat, keymap);
-        let step = map_reduce(
-            reduce_against(&plan, ctx, cached_files, tally).await,
-            mirror,
-            format_args!("the archive-root Packages index `{root}`"),
-            "continuing with the mirror's remaining index sources",
-            |status| {
-                debug!(
-                    "Failed to fetch the archive-root Packages index for `{root}` ({status}); continuing with fallback index sources for mirror {mirror}"
-                );
-            },
+        let now: Duration = Clock::now_since_epoch().into();
+        let active: Vec<_> = origins.iter().filter(|o| o.is_active(now)).collect();
+        info!(
+            "Found {} active origins and {} cached deb files for mirror {mirror} (`{}`)",
+            active.len(),
+            self.candidates.len(),
+            mirror.site(),
         );
-        if let ControlFlow::Break(resolution) = step {
-            return resolution;
+        if active.is_empty() {
+            log_inactive_origins(mirror, origins, now);
         }
-    }
 
-    GroupResolution::Ran(GroupOutcome::Complete)
-}
-
-/// Flat root-segment source resolver: a flat sub-path mirror (e.g.
-/// `apt/amd64`) whose `Packages` index lives at its registered flat-repo root
-/// (`apt/`). Never owning: a complete root reference set still lets the
-/// always-last co-located group run unless the reduce exhausts the map.
-async fn resolve_flat_root_segment(
-    ctx: &ReconcileCtx<'_>,
-    seg: &str,
-    prefix: &str,
-    cached_files: &mut HashMap<OsString, SpanClass>,
-    tally: &mut UnitStats,
-) -> GroupResolution {
-    let mirror = ctx.mirror_ctx.mirror;
-
-    // Only fetch a flat index through a registered mirror. Unlike the
-    // archive-root lookup above, this path has no origins query.
-    match ctx
-        .mirror_ctx
-        .appstate
-        .database
-        .mirror_exists(mirror.host(), mirror.port(), seg)
-        .await
-    {
-        Ok(true) => {}
-        Ok(false) => {
-            return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::NoReferenceSet));
-        }
-        Err(err) => {
-            metrics::DB_OPERATION_FAILED.increment();
-            error!(
-                "Failed to check the mirror row of flat-repo root `{seg}`; continuing with the mirror's remaining index sources:  {}",
-                SqlxErrorReport(&err)
-            );
-            return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::DbError));
-        }
-    }
-
-    let plan = flat_root_fetch_plan(mirror, seg, prefix);
-    // A fetch failure is silent here: the co-located probe still runs, and
-    // `run_reconcile_unit`'s age-fallback warn reports that one's status.
-    // A parse error does not decide the sweep either: a co-located index
-    // that completes still grace-sweeps.
-    match map_reduce(
-        reduce_against(&plan, ctx, cached_files, tally).await,
-        mirror,
-        format_args!("the flat-root Packages index `{seg}`"),
-        "continuing with the mirror's remaining index sources",
-        |_status| {},
-    ) {
-        ControlFlow::Continue(()) => GroupResolution::Ran(GroupOutcome::Complete),
-        ControlFlow::Break(resolution) => resolution,
-    }
-}
-
-/// Co-located flat source resolver: the always-last group, reconciling the
-/// mirror's own debs against its `<mirror.path>/Packages*` index.
-/// `decide_sweep` reads this group's outcome to pick grace vs age fallback.
-async fn resolve_flat_colocated(
-    ctx: &ReconcileCtx<'_>,
-    cached_files: &mut HashMap<OsString, SpanClass>,
-    tally: &mut UnitStats,
-) -> GroupResolution {
-    let mirror = ctx.mirror_ctx.mirror;
-
-    let plan = FetchPlan {
-        mirror: mirror.clone(),
-        owner_mirror: mirror,
-        base_uri: flat_packages_base_uri(mirror),
-        cache_layout: CacheLayout::Flat,
-        debname: DebnameKind::Flat,
-        keymap: KeyMapper::Relpath,
-    };
-    // A fetch failure is silent here: `run_reconcile_unit`'s age-fallback
-    // warn reports the co-located status.
-    match map_reduce(
-        reduce_against(&plan, ctx, cached_files, tally).await,
-        mirror,
-        format_args!("the co-located flat Packages index"),
-        "falling back to time-based retention",
-        |_status| {},
-    ) {
-        ControlFlow::Continue(()) => GroupResolution::Ran(GroupOutcome::Complete),
-        ControlFlow::Break(resolution) => resolution,
-    }
-}
-
-/// Structured-pool source resolver: reduces the candidate map against each
-/// active origin's `dists/.../Packages*`.
-async fn resolve_origin_packages_self(
-    ctx: &ReconcileCtx<'_>,
-    cached_files: &mut HashMap<OsString, SpanClass>,
-    tally: &mut UnitStats,
-) -> GroupResolution {
-    let policy = ctx.unit.policy;
-    let &MirrorCtx {
-        mirror,
-        appstate: _,
-        config: _,
-        self_origins,
-        now: _,
-    } = ctx.mirror_ctx;
-
-    // Used only for the diagnostics below.
-    let grace = policy.grace();
-
-    let Some(origins) = self_origins else {
-        // The origins read failed (logged at the read site). `DbError` bails
-        // the unit -- treating it as "no origins" would grace-sweep files we
-        // never got to check.
-        return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::DbError));
-    };
-
-    trace!("Origins ({}): {origins:?}", origins.len());
-
-    let now: Duration = Clock::now_since_epoch().into();
-
-    let origins_count = origins.len();
-
-    let active_origins = origins
-        .iter()
-        .filter(|origin| origin.is_active(now))
-        .collect::<Vec<_>>();
-
-    info!(
-        "Found {} active origins and {} cached deb files for mirror {mirror} (`{}`)",
-        active_origins.len(),
-        cached_files.len(),
-        mirror.site(),
-    );
-
-    // Disambiguate "no recent .deb traffic" (origins present but stale) from
-    // "origins never recorded".
-    if active_origins.is_empty() {
-        if origins_count == 0 {
-            info!(
-                "Mirror {mirror}: no origin records, so cached debs cannot be reconciled against any Packages index; aging them out via the {} grace window",
-                HumanFmt::Time(grace),
-            );
-        } else {
-            let most_recent_origin: i64 = origins.iter().map(|o| o.last_seen).max().unwrap_or(0);
-            let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
-            let age_secs = u64::try_from(now_secs.saturating_sub(most_recent_origin)).unwrap_or(0);
-            let most_recent_age = Duration::from_secs(age_secs);
-            info!(
-                "Mirror {mirror}: all {origins_count} origin records stale (most recent seen {} ago, retention window {}); cached debs will age out via the {} grace window",
-                HumanFmt::Time(most_recent_age),
-                HumanFmt::Time(RETENTION_TIME),
-                HumanFmt::Time(grace),
-            );
-        }
-        // `decide_sweep` on the resulting empty result set returns `Grace`.
-        return GroupResolution::Skipped;
-    }
-
-    for origin in active_origins {
-        let plan = origin_fetch_plan(
-            mirror,
-            mirror,
-            origin,
-            CacheLayout::StructuredPool,
-            KeyMapper::Basename,
-        );
-        // A missing Packages file leaves the reference set incomplete;
-        // deleting now risks wiping files referenced only by this origin
-        // (typical when a distribution goes EOL upstream), so the unit bails.
-        let step = map_reduce(
-            reduce_against(&plan, ctx, cached_files, tally).await,
-            mirror,
-            format_args!("the Packages index"),
-            "skipping cleanup for this mirror",
-            |failure| {
+        match self
+            .reduce_origins(mirror, &active, KeyMapper::Basename)
+            .await
+        {
+            Ok(()) => true,
+            Err(IndexError::Fetch(failure)) => {
                 log_at!(
                     failure.decision_severity(),
                     "Failed to fetch the Packages index for host {} path {} ({failure}); skipping cleanup for mirror {mirror}",
-                    origin.host,
-                    origin.mirror_path
+                    mirror.host(),
+                    mirror.path()
                 );
-            },
-        );
-        if let ControlFlow::Break(resolution) = step {
-            return resolution;
+                false
+            }
+            Err(IndexError::Parse(err)) => {
+                error!(
+                    "Failed to reduce the Packages index for mirror {mirror}; skipping cleanup for this mirror:  {}",
+                    ErrorReport(&err)
+                );
+                false
+            }
         }
     }
 
-    GroupResolution::Ran(GroupOutcome::Complete)
+    /// A complete structured archive index is authoritative for a hybrid
+    /// pool. Otherwise check both the flat parent and the local index.
+    async fn reconcile_flat(&mut self) -> Sweep<'a> {
+        let mirror = self.ctx.mirror;
+        if let Some((root, prefix)) = flat_pool_archive_root(mirror.path())
+            && self.reconcile_archive_root(root, &prefix).await
+        {
+            return Sweep::ArchiveRoot(root);
+        }
+
+        let mut root_complete = false;
+        if let Some((root, prefix)) = flat_root_split(mirror.path())
+            && let Some(parent) = self.registered_flat_parent(root).await
+        {
+            let keymap = KeyMapper::RelpathUnderPrefix { prefix: &prefix };
+            match self.reduce_flat(&parent, keymap).await {
+                Ok(()) if self.candidates.is_empty() => return Sweep::Grace,
+                Ok(()) => root_complete = true,
+                Err(IndexError::Fetch(_)) => {}
+                Err(IndexError::Parse(err)) => error!(
+                    "Failed to reduce the flat-root Packages index `{root}` for mirror {mirror}; continuing with the mirror's remaining index sources:  {}",
+                    ErrorReport(&err)
+                ),
+            }
+        }
+
+        let local = self.reduce_flat(mirror, KeyMapper::Relpath).await;
+        flat_sweep(mirror, root_complete, local)
+    }
+
+    async fn reduce_flat(
+        &mut self,
+        source: &Mirror,
+        keymap: KeyMapper<'_>,
+    ) -> Result<(), IndexError> {
+        let uri = format!(
+            "http://{}/{}/Packages",
+            source.format_authority(),
+            source.path()
+        );
+        self.reduce(source, &uri, DebnameKind::Flat, keymap).await
+    }
+
+    /// Gitea/Forgejo pools such as `.../pool/<dist>/<comp>` reference flat
+    /// packages from the archive root's structured `dists/` indexes.
+    async fn reconcile_archive_root(&mut self, root: &str, prefix: &str) -> bool {
+        // The origins query joins mirrors_v2. An unregistered archive
+        // root has no active origins, so it needs no separate lookup.
+        let mirror = self.ctx.mirror;
+        let archive = Mirror::new(
+            mirror.host().clone(),
+            mirror.port(),
+            root.into(),
+            MirrorKind::Structured,
+        );
+        let Some(origins) = read_origins(self.ctx.appstate, &archive).await else {
+            return false;
+        };
+        let now: Duration = Clock::now_since_epoch().into();
+        let active: Vec<_> = origins.iter().filter(|o| o.is_active(now)).collect();
+        if active.is_empty() {
+            return false;
+        }
+
+        let keymap = KeyMapper::RelpathUnderPrefix { prefix };
+        match self.reduce_origins(&archive, &active, keymap).await {
+            Ok(()) => return true,
+            Err(IndexError::Fetch(failure)) => debug!(
+                "Failed to fetch the archive-root Packages index for `{root}` ({failure}); continuing with fallback index sources for mirror {mirror}"
+            ),
+            Err(IndexError::Parse(err)) => error!(
+                "Failed to reduce the archive-root Packages index `{root}` for mirror {mirror}; continuing with the mirror's remaining index sources:  {}",
+                ErrorReport(&err)
+            ),
+        }
+        false
+    }
+
+    /// A flat parent has no origins query to confirm its registration.
+    /// Cleanup must never create a mirror row.
+    async fn registered_flat_parent(&self, path: &str) -> Option<Mirror> {
+        let mirror = self.ctx.mirror;
+        match self
+            .ctx
+            .appstate
+            .database
+            .mirror_exists(mirror.host(), mirror.port(), path)
+            .await
+        {
+            Ok(true) => Some(Mirror::new(
+                mirror.host().clone(),
+                mirror.port(),
+                path.into(),
+                MirrorKind::Flat,
+            )),
+            Ok(false) => None,
+            Err(err) => {
+                metrics::DB_OPERATION_FAILED.increment();
+                error!(
+                    "Failed to check the parent mirror row `{path}` of {mirror}; continuing with the mirror's remaining index sources:  {}",
+                    SqlxErrorReport(&err)
+                );
+                None
+            }
+        }
+    }
+}
+
+/// A complete parent index stands alone only if the local index is absent.
+/// A forbidden, unavailable or malformed local index may list more packages.
+fn flat_sweep(
+    mirror: &Mirror,
+    root_complete: bool,
+    local: Result<(), IndexError>,
+) -> Sweep<'static> {
+    match local {
+        Ok(()) => return Sweep::Grace,
+        Err(IndexError::Fetch(failure)) if root_complete && failure.index_missing() => {
+            return Sweep::Grace;
+        }
+        Err(IndexError::Fetch(failure)) => log_at!(
+            failure.decision_severity(),
+            "Failed to fetch the flat Packages index for mirror {mirror} ({failure}); falling back to time-based retention over {}",
+            HumanFmt::Time(RETENTION_TIME)
+        ),
+        Err(IndexError::Parse(err)) => error!(
+            "Failed to reduce the co-located flat Packages index for mirror {mirror}; falling back to time-based retention:  {}",
+            ErrorReport(&err)
+        ),
+    }
+    Sweep::AgeFallback
+}
+
+fn log_inactive_origins(mirror: &Mirror, origins: &[OriginEntry], now: Duration) {
+    let grace = HumanFmt::Time(UNREFERENCED_KEEP_SPAN);
+    if let Some(last_seen) = origins.iter().map(|o| o.last_seen).max() {
+        let now_secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+        let age_secs = u64::try_from(now_secs.saturating_sub(last_seen)).unwrap_or(0);
+        info!(
+            "Mirror {mirror}: all {} origin records stale (most recent seen {} ago, retention window {}); cached debs will age out via the {grace} grace window",
+            origins.len(),
+            HumanFmt::Time(Duration::from_secs(age_secs)),
+            HumanFmt::Time(RETENTION_TIME),
+        );
+    } else {
+        info!(
+            "Mirror {mirror}: no origin records, so cached debs cannot be reconciled against any Packages index; aging them out via the {grace} grace window"
+        );
+    }
+}
+
+/// Split a flat mirror path into its flat-repo root segment and the in-mirror
+/// sub-path prefix (with a trailing `/`) that must be stripped from a root
+/// `Packages` index's `Filename:` values before matching cached debs.
+///
+/// Returns `None` when the path has no ancestor segment distinct from itself
+/// (single-segment, or trailing-slash-only like `"apt/"`) or starts with `/`,
+/// so no flat-root fallback applies.
+fn flat_root_split(mirror_path: &str) -> Option<(&str, String)> {
+    let trimmed = mirror_path.trim_end_matches('/');
+    let (head, rest) = trimmed.split_once('/')?;
+    if head.is_empty() {
+        return None;
+    }
+    // `trimmed` cannot end in `/`, so `rest` holds at least one non-slash
+    // character and the trimmed prefix is never empty.
+    let mut prefix = rest.trim_matches('/').to_owned();
+    prefix.push('/');
+    Some((head, prefix))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientHost;
+    use crate::cache_layout::CacheLayout;
     use crate::test_support::structured_mirror;
 
     #[test]
-    fn flat_root_fetch_plan_keys_metadata_by_owner_mirror() {
-        // `Mirror` equality includes path + kind, so an invalidation keyed by
-        // the root fetch mirror could never match the stored entry.
-        let owner = Mirror::new(
-            ClientHost::new("deb.example.com").expect("valid host"),
-            None,
-            "apt/amd64".into(),
-            MirrorKind::Flat,
+    fn flat_root_split_computes_segment_and_prefix() {
+        assert_eq!(
+            flat_root_split("apt/amd64"),
+            Some(("apt", "amd64/".to_owned()))
         );
-        let plan = flat_root_fetch_plan(&owner, "apt", "amd64/");
-        assert_eq!(plan.owner_mirror, &owner);
-        assert_eq!(plan.owner_mirror.path(), "apt/amd64");
-        assert_ne!(plan.mirror, owner);
-        assert_eq!(plan.mirror.path(), "apt");
+        assert_eq!(flat_root_split("apt/"), None); // single segment after trim, no ancestor
+        assert_eq!(flat_root_split("apt"), None); // single segment, no ancestor
+        assert_eq!(flat_root_split(""), None);
+        assert_eq!(
+            flat_root_split("repo/dists/amd64/sub"),
+            Some(("repo", "dists/amd64/sub/".to_owned()))
+        );
+    }
+
+    #[test]
+    fn flat_root_split_normalises_stray_slashes_and_rejects_a_leading_one() {
+        // Repeated separators collapse into the same segment/prefix pair, and
+        // the prefix always ends in exactly one `/` (it is stripped from
+        // `Filename:` values, so a doubled or missing slash would match nothing).
+        assert_eq!(
+            flat_root_split("apt//amd64//"),
+            Some(("apt", "amd64/".to_owned()))
+        );
+        // A leading `/` would make the flat-repo root segment empty.
+        assert_eq!(flat_root_split("/apt/amd64"), None);
+    }
+
+    #[test]
+    fn parent_index_only_replaces_an_absent_local_index() {
+        use crate::log_value::Quoted;
+        use http::StatusCode;
+
+        let mirror = structured_mirror("example.org", "apt/amd64").as_flat();
+        for root_complete in [true, false] {
+            assert_eq!(flat_sweep(&mirror, root_complete, Ok(())), Sweep::Grace);
+            for code in [404, 410, 403, 503] {
+                let failure = FetchFailure::Status(StatusCode::from_u16(code).expect("status"));
+                let expected = if root_complete && matches!(code, 404 | 410) {
+                    Sweep::Grace
+                } else {
+                    Sweep::AgeFallback
+                };
+                assert_eq!(
+                    flat_sweep(&mirror, root_complete, Err(IndexError::Fetch(failure))),
+                    expected,
+                    "root_complete={root_complete}, status={code}"
+                );
+            }
+            let err = ReduceError::ZeroSizeCompressed {
+                filename: Quoted("Packages.gz".to_owned()),
+            };
+            assert_eq!(
+                flat_sweep(&mirror, root_complete, Err(IndexError::Parse(err))),
+                Sweep::AgeFallback
+            );
+        }
+    }
+
+    /// The splice-only `AppState` needs no HTTP client. An invalid index
+    /// URI fails locally, before any network request.
+    #[cfg(not(feature = "hyper"))]
+    #[tokio::test]
+    async fn structured_sweep_distinguishes_empty_origins_from_failed_lookups() {
+        use crate::active_downloads::ActiveDownloads;
+        use crate::cleanup::model::Walk;
+        use crate::database::Database;
+
+        let (dir, database) = Database::temp().await;
+        let appstate = AppState {
+            database,
+            active_downloads: ActiveDownloads::new(),
+        };
+        let mut config = Config::default();
+        config.cache_directory = dir.path().to_owned();
+        let mirror = structured_mirror("example.org", "debian");
+        let tree = PackageTree {
+            root: dir.path().join("debian").into(),
+            walk: Walk::Shallow,
+        };
+        std::fs::create_dir(&tree.root).expect("pool");
+        let file = tree.root.join("old_1_all.deb");
+        std::fs::write(&file, b"deb").expect("deb");
+        let invalid = [OriginEntry::new_for_test(
+            mirror.host().clone(),
+            mirror.path().to_owned(),
+            "bad dist".to_owned(),
+            i64::MAX,
+        )];
+        for (origins, failed) in [
+            (None, true),
+            (Some(invalid.as_slice()), true),
+            (Some(&[][..]), false),
+        ] {
+            let ctx = MirrorCtx {
+                mirror: &mirror,
+                appstate: &appstate,
+                config: &config,
+                self_origins: origins,
+                now: SystemTime::now() + Duration::from_hours(4 * 24),
+            };
+            let stats = run_packages(&tree, &ctx).await.expect("scan");
+            assert_eq!(stats.failed, failed, "{origins:?}");
+            assert_eq!(stats.removed, u64::from(!failed), "{origins:?}");
+            assert_eq!(file.exists(), failed, "{origins:?}");
+        }
     }
 
     // --- by-hash sweep, with an injected `now` (birthtime is not backdatable
     //     on Linux) and an explicitly-built reference set.
 
-    use hashbrown::HashSet;
-
-    use crate::deb_mirror::MirrorKind;
     use crate::index_parser::hex_encode;
 
     const DAY: u64 = 24 * 60 * 60;
@@ -1059,13 +853,14 @@ mod tests {
     ) -> UnitStats {
         sweep_byhash_dir(
             dir,
-            &dir.into(),
+            &ByHashUnit {
+                layout: CacheLayout::DistsByHash,
+                root: dir.into(),
+                backstop: Duration::from_secs(90 * DAY),
+            },
             reference,
-            Duration::from_secs(3 * DAY),
-            Duration::from_secs(90 * DAY),
             now,
             &structured_mirror("deb.example.org", "debian"),
-            CacheLayout::DistsByHash,
         )
         .await
         .expect("sweep ok")
