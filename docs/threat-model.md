@@ -263,9 +263,9 @@ symlink, FIFO, directory or hard link. Guaranteed:
   to start with an error that names the entry is no crash;
 - when the daemon refuses an entry or an operation fails because of the
   change, a log line an operator can act on and, while it runs, the matching
-  counter, within the flood control of `docs/logging.md`. Known gap: failed
-  extended-attribute reads and writes, and hyper's failed existence check
-  before a rename, are logged but not counted;
+  counter, subject to [log flood control](logging.md#flood-control).
+  The daemon logs but does not count failed extended-attribute reads and
+  writes or hyper's failed existence check before a rename;
 - a symlink planted at a cache file's own path is refused, never followed,
   for reads and writes;
 - a download never appends to a partial found to have another hard link when

@@ -110,13 +110,22 @@ The cleanup can also be manually triggered by sending the signal `USR2` to the `
 ## Tests
 
 Run `cargo nextest run --locked --all-targets` for the unit and integration
-tests. The [integration test guide](tests/integration/README.md) covers
-feature combinations, prerequisites and running individual scenarios.
+tests. Nextest runs each test in its own process so tests can reliably
+measure changes to process-wide counters. The [integration test guide](tests/integration/README.md)
+covers feature combinations, prerequisites and running individual scenarios.
+
+## Development
+
+The [development guide](docs/development.md) covers local checks, updating
+SQLx queries and how the HTTP backends share work. See the
+[logging guide](docs/logging.md) when adding or changing diagnostics.
 
 ## Security
 
 The proxy interface should not be made publicly available to the internet or completely untrusted clients.
 That could lead to Denial of Service issues, like congesting the network traffic or exhausting the filesystem's capacity.
+The [threat model](docs/threat-model.md) describes the guarantees for clients,
+upstream mirrors and changes to the cache directory.
 
 ## License
 

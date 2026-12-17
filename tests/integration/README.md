@@ -77,3 +77,16 @@ a file, log entry or extra request is absent.
   the startup scan should count the files. If the test adds files after
   startup, `expect_unaccounted_cache_files` permits only the resulting
   accounting underflows on partial or cleanup removal.
+
+## Testing cleanup
+
+- Backdating the modification time works for stale partial downloads.
+  Packages and by-hash files use birth time where available, and index
+  metadata uses the later of birth time and modification time. Linux
+  `set_times` leaves birth time unchanged. To test expiry reliably, pass a
+  future `now` in a [sweep unit test](../../src/cleanup/sweep.rs).
+- Cleanup can skip hashing a file when its verification marker still
+  matches the inode, size, modification time and expected digest. For a
+  same-size rewrite in place, explicitly advance the modification time
+  beyond the recorded value. See `cleanup_rehashes_a_verified_deb_rewritten_in_place`
+  in [cleanup_signals.rs](cleanup_signals.rs).
