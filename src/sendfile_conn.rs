@@ -326,7 +326,7 @@ pub(crate) async fn handle_sendfile_connection(
 
                     let stream = MaybePrependedStream::new(buf, stream);
 
-                    return handle_hyper_connection(stream, client, appstate, Some(plan)).await;
+                    return handle_hyper_connection(stream, client, appstate, plan).await;
                 }
                 #[cfg(not(feature = "hyper"))]
                 {

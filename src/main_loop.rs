@@ -659,7 +659,7 @@ pub(crate) async fn main_loop(
             .await;
 
             #[cfg(not(feature = "sendfile"))]
-            handle_hyper_connection(stream, client, appstate, None).await;
+            handle_hyper_connection(stream, client, appstate).await;
 
             debug!(
                 "Closed connection to client {client} after {}",

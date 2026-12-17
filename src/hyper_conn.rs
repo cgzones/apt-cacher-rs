@@ -2248,17 +2248,14 @@ async fn connect_response(
 /// that one - see [`handle_hyper_connection`].
 ///
 /// With `splice` the sendfile backend fetches misses and forwards
-/// passthroughs itself, so only [`Self::JoinDownload`] exists there.
-#[cfg_attr(
-    not(feature = "sendfile"),
-    expect(dead_code, reason = "constructed only by the sendfile backend")
-)]
+/// passthroughs itself, so only `JoinDownload` exists there. Without
+/// sendfile the enum is empty and every request starts at pre-flight.
 #[derive(Debug)]
 pub(crate) enum HandoffPlan {
     /// Dispatch routed through the cache pipeline and sendfile's lookup found
     /// nothing it could serve.  Hit/miss accounting is done; hyper only
     /// fetches (or joins the in-flight fetch).
-    #[cfg(not(feature = "splice"))]
+    #[cfg(all(feature = "sendfile", not(feature = "splice")))]
     CacheMiss {
         conn_details: ConnectionDetails,
         cache_path: CachePath,
@@ -2268,13 +2265,14 @@ pub(crate) enum HandoffPlan {
     /// download already in flight, but cannot frame the response itself
     /// (upstream sent no `Content-Length`).  Late-joiner and miss accounting
     /// are done; hyper streams the in-flight download.
+    #[cfg(feature = "sendfile")]
     JoinDownload {
         conn_details: ConnectionDetails,
         status: Arc<StatusCell>,
     },
     /// Dispatch declined to cache; `record_uncacheable` already ran inside
     /// the dispatcher.  Hyper forwards the request uncached.
-    #[cfg(not(feature = "splice"))]
+    #[cfg(all(feature = "sendfile", not(feature = "splice")))]
     Passthrough(PassthroughRequest),
 }
 
@@ -2353,30 +2351,34 @@ async fn dispatch_client_request(
 ) -> Response<ProxyCacheBody> {
     trace!("Incoming request: {req:?}");
 
-    if let Some(plan) = handoff {
-        let req = strip_request_body(client, req);
-        return match plan {
-            #[cfg(not(feature = "splice"))]
-            HandoffPlan::CacheMiss {
-                conn_details,
-                cache_path,
-                miss,
-            } => serve_cache_miss(conn_details, req, cache_path, miss, appstate).await,
-            HandoffPlan::JoinDownload {
-                conn_details,
-                status,
-            } => {
-                debug!(
-                    "Serving file {} already in download from mirror {} for client {}...",
-                    conn_details.debname, conn_details.mirror, conn_details.client
-                );
-                serve_downloading_file(conn_details, &req, status, Role::LateJoiner).await
-            }
-            #[cfg(not(feature = "splice"))]
-            HandoffPlan::Passthrough(passthrough) => {
-                serve_passthrough(client, req, passthrough, &appstate.https_client).await
-            }
-        };
+    match handoff {
+        #[cfg(all(feature = "sendfile", not(feature = "splice")))]
+        Some(HandoffPlan::CacheMiss {
+            conn_details,
+            cache_path,
+            miss,
+        }) => {
+            let req = strip_request_body(client, req);
+            return serve_cache_miss(conn_details, req, cache_path, miss, appstate).await;
+        }
+        #[cfg(feature = "sendfile")]
+        Some(HandoffPlan::JoinDownload {
+            conn_details,
+            status,
+        }) => {
+            let req = strip_request_body(client, req);
+            debug!(
+                "Serving file {} already in download from mirror {} for client {}...",
+                conn_details.debname, conn_details.mirror, conn_details.client
+            );
+            return serve_downloading_file(conn_details, &req, status, Role::LateJoiner).await;
+        }
+        #[cfg(all(feature = "sendfile", not(feature = "splice")))]
+        Some(HandoffPlan::Passthrough(passthrough)) => {
+            let req = strip_request_body(client, req);
+            return serve_passthrough(client, req, passthrough, &appstate.https_client).await;
+        }
+        None => {}
     }
 
     metrics::REQUESTS_TOTAL.increment();
@@ -2600,15 +2602,13 @@ fn client_http1_builder(config: &Config) -> http1::Builder {
 
 /// Serve every request on `stream` through hyper.
 ///
-/// `handoff` is `Some` when the sendfile backend hands over a connection
-/// whose first request it already parsed and dispatched: the plan applies to
-/// the first request hyper's service sees and to nothing after it (later
-/// keep-alive requests on the connection run the full pipeline here).
+/// Sendfile has already parsed and dispatched the first request on a
+/// handed-off connection. Later requests run the full pipeline here.
 pub(crate) async fn handle_hyper_connection<T>(
     stream: T,
     client: ClientInfo,
     appstate: AppState,
-    handoff: Option<HandoffPlan>,
+    #[cfg(feature = "sendfile")] handoff: HandoffPlan,
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -2616,16 +2616,15 @@ pub(crate) async fn handle_hyper_connection<T>(
     // `HandoffPlan`): a request hyper cannot parse ends the connection with
     // hyper's own 400 rather than skipping to the next one, and `take()`
     // makes every later invocation run the full pipeline.
-    let handoff = parking_lot::Mutex::new(handoff);
+    #[cfg(feature = "sendfile")]
+    let handoff = parking_lot::Mutex::new(Some(handoff));
 
     serve_client_connection(stream, client, global_config(), move |req, upgrades| {
-        serve_client_request(
-            client,
-            req,
-            appstate.clone(),
-            handoff.lock().take(),
-            upgrades,
-        )
+        #[cfg(feature = "sendfile")]
+        let plan = handoff.lock().take();
+        #[cfg(not(feature = "sendfile"))]
+        let plan = None;
+        serve_client_request(client, req, appstate.clone(), plan, upgrades)
     })
     .await;
 }
@@ -2744,13 +2743,11 @@ where
             let appstate = appstate.clone();
             let upgrades = Arc::clone(&upgrades);
             Box::pin(async move {
-                let response = serve_client_request(client, req, appstate, plan, upgrades).await;
-                if let Ok(response) = &response {
-                    // Ignored when already set: the gated stream admits one
-                    // request, so there is no second invocation to record.
-                    if keep_alive.set(response_keeps_alive(response)).is_err() {}
-                }
-                response
+                let Ok(response) =
+                    serve_client_request(client, req, appstate, plan, upgrades).await;
+                // The gated stream admits one request.
+                let _recorded = keep_alive.set(response_keeps_alive(&response));
+                Ok(response)
             })
         })
     };
