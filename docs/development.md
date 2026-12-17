@@ -23,6 +23,9 @@ which guarantees a test can assume. Follow the [logging guide](logging.md)
 for diagnostics. In the commit message, explain the problem, the reason
 for the chosen fix and any changes users will notice.
 
+Use the words of the [glossary](glossary.md) in code, messages and
+documentation. Add an entry there for a new concept.
+
 ## Updating SQLx queries
 
 CI builds with `SQLX_OFFLINE=true` and uses the query metadata committed
