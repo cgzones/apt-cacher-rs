@@ -17,6 +17,81 @@ fn alias_config(extra: &str) -> String {
     )
 }
 
+/// The client name cannot resolve. Only the main host can reach the mock.
+fn remap_server() -> TestServer {
+    TestServer::start_with_config(
+        "allowed_mirrors = ['127.0.0.1', 'retired.invalid', 'localhost']\n\
+         https_upgrade_mode = 'Never'\n\
+         remaps = [['127.0.0.1', ['retired.invalid', 'localhost']]]",
+    )
+}
+
+#[test]
+fn remapped_download_uses_the_main_host_and_shares_its_cache() {
+    let path = "/debian/pool/main/a/alias/alias_1.0_amd64.deb";
+    let body = b"shared package";
+    let upstream = MockUpstream::fixed(ResponseSpec::deb(body));
+    let port = upstream.port();
+    let server = remap_server();
+
+    assert_served(
+        &server,
+        format!("http://retired.invalid:{port}{path}"),
+        body,
+    );
+    server.assert_cached(&upstream.cache_rel("debian/alias_1.0_amd64.deb"), body);
+    assert_served(&server, upstream.url(path), body);
+
+    let request = upstream.only_request();
+    assert_eq!(request.path(), path);
+    assert_eq!(
+        request.header("host"),
+        Some(format!("127.0.0.1:{port}").as_str())
+    );
+}
+
+#[test]
+fn remapped_passthrough_keeps_the_query_and_bypasses_the_cache() {
+    let path = "/debian/dists/sid/main/binary-amd64/Packages?x=1&y=2";
+    let upstream = MockUpstream::fixed(ResponseSpec::new(200, b"index"));
+    let port = upstream.port();
+    let server = remap_server();
+    let url = format!("http://retired.invalid:{port}{path}");
+    for _ in 0..2 {
+        assert_served(&server, &url, b"index");
+    }
+
+    let requests = upstream.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let host = format!("127.0.0.1:{port}");
+    for request in requests {
+        assert_eq!(request.path(), path);
+        assert_eq!(request.header("host"), Some(host.as_str()));
+    }
+}
+
+/// Even though localhost is itself a remapped name, a redirect names the
+/// actual upstream to contact. Only client requests undergo remapping.
+#[test]
+fn remapped_download_follows_location_without_remapping_it_again() {
+    let body = b"redirected package";
+    let target = MockUpstream::fixed(ResponseSpec::deb(body));
+    let host = format!("localhost:{}", target.port());
+    let mirror = MockUpstream::fixed(ResponseSpec::new(302, Vec::new()).header(format!(
+        "Location: http://{host}/objects/package.deb?version=1"
+    )));
+    let server = remap_server();
+    let url = format!(
+        "http://retired.invalid:{}/debian/pool/main/a/alias/alias_1.0_amd64.deb",
+        mirror.port()
+    );
+    assert_served(&server, url, body);
+    server.assert_cached(&mirror.cache_rel("debian/alias_1.0_amd64.deb"), body);
+    let request = target.only_request();
+    assert_eq!(request.path(), "/objects/package.deb?version=1");
+    assert_eq!(request.header("host"), Some(host.as_str()));
+}
+
 #[test]
 fn failed_alias_reports_dial_target_and_canonical_mirror() {
     let upstream = MockUpstream::serve(|_, _| Reply::Close);
