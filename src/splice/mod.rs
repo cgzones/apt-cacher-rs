@@ -363,7 +363,7 @@ async fn prepare_cache_target(
     phase_416: &'static str,
     stream_hash: Option<HashAlgo>,
 ) -> Result<Option<(CacheTarget, ServeParams)>, SpliceProxyError> {
-    // Not created here: `integrity::rename_into_cache` creates it at commit
+    // Not created here: `integrity::commit::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. Everything below tolerates its absence:
     // `dest_path` is pure path construction.
     let dest_path = conn_details.cache_file_path();

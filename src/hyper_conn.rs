@@ -1427,7 +1427,7 @@ async fn download_file(
     };
     drop(writer);
 
-    // Not created here: `integrity::rename_into_cache` creates it at commit
+    // Not created here: `integrity::commit::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. The `warn_on_override` `try_exists` below
     // reads a missing directory as "no file to overwrite", which is right.
     let dest_file_path = conn_details.cache_file_path();

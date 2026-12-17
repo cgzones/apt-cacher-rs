@@ -704,7 +704,7 @@ pub(crate) fn parse_release_byhash_digests(
 /// file.
 ///
 /// Not gated on the `splice` feature even though only that backend produces
-/// one: `integrity::VerifyInput` carries the `Option` in every build.
+/// one: `integrity::FinishedCacheFile` carries the `Option` in every build.
 pub(crate) struct StreamedDigest {
     pub(crate) digest: Digest,
     /// Bytes fed through `StreamHasher::update`. The caller must hash

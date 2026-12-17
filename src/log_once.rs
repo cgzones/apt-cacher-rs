@@ -124,7 +124,7 @@ macro_rules! warn_once_or_debug {
 /// [`warn_once_or_debug!`] with a caller-owned gate, for a site whose one
 /// line reports one of several facts: each fact gets a gate, so the first
 /// occurrence of one does not demote the first occurrence of another (see
-/// `integrity::log_registry_miss`). A macro rather than a function, so the
+/// `integrity::commit::log_registry_miss`). A macro rather than a function, so the
 /// line keeps the caller's module as its `target`.
 #[macro_export]
 macro_rules! warn_once_or_debug_gated {
