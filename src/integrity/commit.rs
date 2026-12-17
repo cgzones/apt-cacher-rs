@@ -296,7 +296,8 @@ fn log_registry_miss(plan: &RenamePlan, key: &str, miss: RegistryMiss) {
     warn_once_or_debug_gated!(
         if miss.held == 0 { &COLD } else { &UNLISTED },
         "No expected digest in the checksum registry for host {} mirror {} key `{}` ({miss}); caching {} unverified",
-        plan.key.mirror.host(),
+        // With the port, as the registry scopes it.
+        plan.key.mirror.format_authority(),
         plan.key.mirror.path(),
         key.escape_debug(),
         plan.key.debname
@@ -485,7 +486,7 @@ pub(crate) async fn verify_and_rename(
                         warn!(
                             "Checksum mismatch for {} from host {} mirror {}; discarding the download, not caching",
                             key.debname,
-                            key.mirror.host(),
+                            key.mirror.format_authority(),
                             key.mirror.path(),
                         );
                     } else {
@@ -548,7 +549,7 @@ pub(crate) async fn verify_and_rename(
             error!(
                 "Failed to run the verification task for {} from host {}; discarding the download, not caching:  {}",
                 key.debname,
-                key.mirror.host(),
+                key.mirror.format_authority(),
                 ErrorReport(&join_err),
             );
             Err(CommitError::VerifyIo(std::io::Error::other(join_err)))
