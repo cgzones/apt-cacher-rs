@@ -95,18 +95,24 @@ async fn apply_verdict(
                 const_hex::display(expected.as_slice()),
                 const_hex::display(&*computed),
             );
-            if let Err(err) = tokio::fs::remove_file(path).await {
-                ctx.tally.failed = true;
-                metrics::CACHE_IO_FAILURE.increment();
-                error!(
-                    "Failed to remove checksum-mismatched cache file {path}; retaining it:  {}",
-                    ErrorReport(&err)
-                );
-            } else {
-                invalidate_metadata_for(path, ctx.mirror, ctx.layout);
-                metrics::CLEANUP_CHECKSUM_MISMATCHES.increment();
-                mirror_health::record(ctx.mirror, MirrorFault::Checksum);
-                ctx.tally.record_removal(pre_size);
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => {
+                    invalidate_metadata_for(path, ctx.mirror, ctx.layout);
+                    metrics::CLEANUP_CHECKSUM_MISMATCHES.increment();
+                    mirror_health::record(ctx.mirror, MirrorFault::Checksum);
+                    ctx.tally.record_removal(pre_size);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    debug!("Cache entry {path} vanished before it could be removed; skipping it");
+                }
+                Err(err) => {
+                    ctx.tally.failed = true;
+                    metrics::CACHE_IO_FAILURE.increment();
+                    error!(
+                        "Failed to remove checksum-mismatched cache file {path}; retaining it:  {}",
+                        ErrorReport(&err)
+                    );
+                }
             }
         }
         Verdict::Vanished => {

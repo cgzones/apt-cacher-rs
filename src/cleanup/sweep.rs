@@ -140,14 +140,21 @@ impl AgeSweep {
             Self::Metadata => "stale metadata file",
         };
 
-        if let Err(err) = unlinked {
-            stats.failed = true;
-            metrics::CACHE_IO_FAILURE.increment();
-            error!(
-                "Failed to remove {noun} {path}; retaining it:  {}",
-                ErrorReport(&err)
-            );
-            return false;
+        match unlinked {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                debug!("Cache entry {path} vanished before it could be removed; skipping it");
+                return false;
+            }
+            Err(err) => {
+                stats.failed = true;
+                metrics::CACHE_IO_FAILURE.increment();
+                error!(
+                    "Failed to remove {noun} {path}; retaining it:  {}",
+                    ErrorReport(&err)
+                );
+                return false;
+            }
         }
 
         invalidate_metadata_for(path, mirror, layout);
@@ -311,7 +318,7 @@ pub(super) async fn sweep_aged_metadata(
         match entry.kind() {
             EntryKind::Dir => continue,
             EntryKind::NonRegular => {
-                if !remove_non_regular(&entry.path()).await {
+                if remove_non_regular(&entry.path()).await.failed() {
                     result.failed = true;
                 }
                 continue;
@@ -360,7 +367,9 @@ mod tests {
     use std::ffi::OsString;
     use std::time::{Duration, SystemTime};
 
-    use super::{AgeSweep, MetadataUnit, Retention, sweep_aged_metadata, sweep_candidates};
+    use super::{
+        AgeSweep, MetadataUnit, Retention, UnitStats, sweep_aged_metadata, sweep_candidates,
+    };
     use crate::cache_layout::CacheLayout;
     use crate::config::ClientHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
@@ -490,6 +499,25 @@ mod tests {
         file.set_modified(now + Duration::from_hours(1))
             .expect("set mtime");
         assert!(reported());
+    }
+
+    /// The unlink racing a concurrent removal, after the lstat.
+    #[test]
+    fn a_file_vanishing_before_its_unlink_is_no_failure() {
+        let io_failure = metrics::CACHE_IO_FAILURE.get();
+        let mut stats = UnitStats::default();
+        let removed = AgeSweep::Metadata.settle_unlink(
+            &std::path::Path::new("/cache/gone").into(),
+            Err(std::io::ErrorKind::NotFound.into()),
+            1,
+            &test_mirror(),
+            CacheLayout::Dists,
+            &mut stats,
+        );
+        assert!(!removed);
+        assert!(!stats.failed);
+        assert_eq!(stats.removed, 0);
+        assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
     }
 
     #[tokio::test]

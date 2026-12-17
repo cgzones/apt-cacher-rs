@@ -14,13 +14,33 @@ use crate::error::ErrorReport;
 use crate::log_once::Logged;
 use crate::metrics;
 
+/// What became of an entry cleanup set out to remove.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Removal {
+    Removed,
+    /// Gone before the unlink: no failure, and nothing this run removed.
+    Vanished,
+    /// Still there, already logged and counted.
+    Failed,
+}
+
+impl Removal {
+    pub(super) const fn failed(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
 /// Unlink a symlink / FIFO / socket / device the walker reported (the walker
-/// already warned and counted it).  Returns whether the entry is gone.
-pub(super) async fn remove_non_regular(path: &CachePath) -> bool {
+/// already warned and counted it).
+pub(super) async fn remove_non_regular(path: &CachePath) -> Removal {
     match tokio::fs::remove_file(path).await {
         Ok(()) => {
             debug!("Removed non-regular entry {path}");
-            true
+            Removal::Removed
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!("Non-regular entry {path} vanished before it could be removed");
+            Removal::Vanished
         }
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
@@ -28,19 +48,23 @@ pub(super) async fn remove_non_regular(path: &CachePath) -> bool {
                 "Failed to remove non-regular entry {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
-            false
+            Removal::Failed
         }
     }
 }
 
 /// Recursively remove a stray directory from `tmp/` - the one place cleanup
 /// removes a directory rather than retaining it.  The caller has already
-/// reported it.  Returns whether the entry is gone.
-pub(super) async fn remove_stray_dir(path: &CachePath) -> bool {
+/// reported it.
+pub(super) async fn remove_stray_dir(path: &CachePath) -> Removal {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => {
             debug!("Removed directory tmp entry {path}");
-            true
+            Removal::Removed
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!("Directory tmp entry {path} vanished before it could be removed");
+            Removal::Vanished
         }
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
@@ -48,7 +72,7 @@ pub(super) async fn remove_stray_dir(path: &CachePath) -> bool {
                 "Failed to remove directory tmp entry {path}; retaining it:  {}",
                 ErrorReport(&err)
             );
-            false
+            Removal::Failed
         }
     }
 }
@@ -86,7 +110,7 @@ pub(super) async fn scan_candidates(
     while let Some(mut entry) = walker.next().await {
         match entry.kind() {
             EntryKind::NonRegular => {
-                if !remove_non_regular(&entry.path()).await {
+                if remove_non_regular(&entry.path()).await.failed() {
                     failed = true;
                 }
                 continue;

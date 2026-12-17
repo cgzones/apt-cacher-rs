@@ -319,7 +319,7 @@ async fn sweep_byhash_dir(
     while let Some(entry) = walker.next().await {
         match entry.kind() {
             EntryKind::NonRegular => {
-                if !remove_non_regular(&entry.path()).await {
+                if remove_non_regular(&entry.path()).await.failed() {
                     failed = true;
                 }
                 continue;

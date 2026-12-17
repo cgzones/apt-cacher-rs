@@ -19,7 +19,7 @@ use crate::metrics;
 use crate::partial_claim::{FileId, Reap, reap_unclaimed};
 use crate::partial_file::PARTIAL_SUFFIX;
 
-use super::scan::{remove_non_regular, remove_stray_dir};
+use super::scan::{Removal, remove_non_regular, remove_stray_dir};
 
 /// Consequence clause of every foreign-entry report in `tmp/`; spells out
 /// `FOREIGN_MAX_AGE`.
@@ -128,13 +128,17 @@ pub(super) async fn cleanup_tmp_dir(
         let removed = match entry.kind() {
             // Neither is counted towards the cache size, so neither frees
             // accounted bytes.
-            EntryKind::Dir => Reaped::unless_failed(remove_stray_dir(&path).await),
-            EntryKind::NonRegular => Reaped::unless_failed(remove_non_regular(&path).await),
+            EntryKind::Dir => remove_stray_dir(&path).await.into(),
+            EntryKind::NonRegular => remove_non_regular(&path).await.into(),
             EntryKind::File if is_partial => reap_partial(&path, &mdata, cutoffs),
             EntryKind::File => match tokio::fs::remove_file(&path).await {
                 Ok(()) => {
                     debug!("Removed stale tmp entry {path}");
                     Reaped::Removed(mdata.len())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    debug!("Stale tmp entry {path} vanished before it could be removed");
+                    Reaped::Kept
                 }
                 Err(err) => {
                     metrics::CACHE_IO_FAILURE.increment();
@@ -178,12 +182,12 @@ enum Reaped {
     Failed,
 }
 
-impl Reaped {
-    const fn unless_failed(removed: bool) -> Self {
-        if removed {
-            Self::Removed(0)
-        } else {
-            Self::Failed
+impl From<Removal> for Reaped {
+    fn from(removal: Removal) -> Self {
+        match removal {
+            Removal::Removed => Self::Removed(0),
+            Removal::Vanished => Self::Kept,
+            Removal::Failed => Self::Failed,
         }
     }
 }
