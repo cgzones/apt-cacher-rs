@@ -59,6 +59,34 @@ fn sigusr2_cleanup_with_registered_mirror_skips_empty_dir() {
     assert_eq!(webif_get(&server, "/").status(), 200);
 }
 
+/// With one upstream slot, the second mirror used to get a local 503
+/// while the first was probing for its Packages index.
+#[test]
+fn cleanup_fetches_both_mirrors_with_one_download_slot() {
+    let upstream = MockUpstream::routing(|req| {
+        if req.is_get_of("/Packages") {
+            ResponseSpec::new(200, b"Package: foo\nFilename: foo_1.0_amd64.deb\n\n")
+        } else {
+            ResponseSpec::new(404, b"")
+        }
+    });
+    let server = TestServer::for_mock("max_upstream_downloads = 1");
+    // Two flat cache hits register the mirrors without fetching either index.
+    for mirror in ["alpha", "beta"] {
+        let path = format!("/{mirror}/foo_1.0_amd64.deb");
+        server.seed_cache(&upstream.cache_rel(&format!("flat{path}")), b"deb");
+        assert_served(&server, upstream.url(&path), b"deb");
+        server.wait_for_mirror_registered(&upstream.cache_rel(mirror));
+    }
+
+    server.run_cleanup(2);
+    let paths = upstream.recorded_paths();
+    for mirror in ["alpha", "beta"] {
+        assert!(paths.contains(&format!("/{mirror}/Packages")), "{paths:?}");
+    }
+    assert!(!server.log_has("Max upstream downloads"));
+}
+
 #[test]
 fn cleanup_enumerates_udeb_in_structured_layout() {
     // Regression: an earlier `scan_cached_files` filter admitted only

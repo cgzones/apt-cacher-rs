@@ -17,6 +17,7 @@ use model::classify_mirror;
 pub(crate) use verify::{Verdict, verify_cache_file};
 
 use std::{
+    num::NonZero,
     sync::atomic::{AtomicI64, Ordering},
     time::Duration,
 };
@@ -168,8 +169,14 @@ fn publish_last_run(
     metrics::LAST_CLEANUP_FINISHED_AT.set(coarsetime::Clock::now_since_epoch().as_secs());
 }
 
+/// Each mirror fetches its indexes in sequence. Leave room for client
+/// downloads under a small cap, but always let one mirror make progress.
+fn cleanup_concurrency(max_upstream_downloads: Option<NonZero<usize>>) -> usize {
+    const MAX_MIRRORS: usize = 10;
+    max_upstream_downloads.map_or(MAX_MIRRORS, |cap| (cap.get() / 2).clamp(1, MAX_MIRRORS))
+}
+
 pub(crate) async fn task_cleanup(appstate: &AppState) {
-    const MAX_CONCURRENT_CLEANUP_TASKS: usize = 10;
     static CLEANUP_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
     // Skip a second scheduled or signal-triggered request during a run.
@@ -257,7 +264,7 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
         });
 
     let results = futures_util::stream::iter(cleanup_tasks)
-        .buffer_unordered(MAX_CONCURRENT_CLEANUP_TASKS)
+        .buffer_unordered(cleanup_concurrency(config.max_upstream_downloads))
         .collect::<Vec<_>>()
         .await;
 
@@ -369,4 +376,25 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
         files_removed,
         HumanFmt::Size(bytes_removed)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_uses_half_the_download_cap_within_one_to_ten_mirrors() {
+        for (cap, mirrors) in [
+            (0, 10), // unlimited
+            (1, 1),
+            (2, 1),
+            (5, 2),
+            (10, 5),
+            (19, 9),
+            (20, 10),
+            (100, 10),
+        ] {
+            assert_eq!(cleanup_concurrency(NonZero::new(cap)), mirrors, "cap {cap}");
+        }
+    }
 }
