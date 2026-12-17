@@ -82,10 +82,7 @@ pub(crate) enum Consequence {
     /// Nothing went out yet, so the failure still becomes a response.
     Respond,
     /// The response head is already on the wire.
-    #[cfg_attr(
-        not(any(feature = "splice", test)),
-        expect(dead_code, reason = "only the splice backend serves past its own head")
-    )]
+    #[cfg(any(feature = "splice", test))]
     CloseConnection,
     /// No response depends on the download any more: the detached download
     /// has no client, the buffered volatile path serves its client from
@@ -124,6 +121,7 @@ fn conclude(
     let status = failure.response_parts().0.as_u16();
     let consequence = fmt::from_fn(|f| match consequence {
         Consequence::Respond => write!(f, "; returning {status}"),
+        #[cfg(any(feature = "splice", test))]
         Consequence::CloseConnection => f.write_str("; closing the connection"),
         Consequence::Abandon => f.write_str("; abandoning the download"),
     });

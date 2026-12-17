@@ -29,13 +29,7 @@ pub(crate) const MAX_REQUEST_HEAD_SIZE: usize = 8 * 1024;
 /// Maximum size (bytes) of an upstream HTTP response header block, and of a
 /// chunked body's trailer section. Twice [`MAX_REQUEST_HEAD_SIZE`]: a
 /// response head also carries what the mirror's CDN adds.
-#[cfg_attr(
-    not(feature = "splice"),
-    expect(
-        dead_code,
-        reason = "splice/http.rs is the sole consumer; not compiled without splice"
-    )
-)]
+#[cfg(feature = "splice")]
 pub(crate) const MAX_UPSTREAM_HEADER_SIZE: usize = 16 * 1024;
 
 /// Maximum number of header fields parsed from an upstream HTTP response.
@@ -46,9 +40,9 @@ pub(crate) const MAX_UPSTREAM_HEADERS: usize = 100;
 
 /// Largest read buffer the hyper client grows per upstream connection, which
 /// also bounds the response head it accepts. hyper's default is ~400 KiB.
-/// Not [`MAX_UPSTREAM_HEADER_SIZE`]: the same buffer carries every body
-/// read, and at 16 KiB eight 256 MiB loopback downloads cost 1.5-2x the
-/// daemon CPU of the default, while 128 KiB measured within noise of it.
+/// This buffer also carries every body read. At splice's 16 KiB header
+/// limit, eight 256 MiB loopback downloads cost 1.5-2x the daemon CPU
+/// of the default, while 128 KiB measured within noise of it.
 #[cfg(feature = "hyper")]
 pub(crate) const MAX_UPSTREAM_READ_BUFFER: usize = 128 * 1024;
 
@@ -329,18 +323,13 @@ pub(crate) fn decompressed_limit(compressed_size: Option<NonZero<u64>>) -> NonZe
 #[derive(Debug)]
 pub(crate) enum PackagesInput {
     File(std::fs::File),
-    #[cfg_attr(
-        all(feature = "hyper", not(test)),
-        expect(
-            dead_code,
-            reason = "only cleanup's hyper-less fetch (`cleanup/fetch.rs`) decodes from memory"
-        )
-    )]
+    #[cfg(any(not(feature = "hyper"), test))]
     Bytes(Vec<u8>),
 }
 
 enum InputReader {
     File(tokio::fs::File),
+    #[cfg(any(not(feature = "hyper"), test))]
     Bytes(io::Cursor<Vec<u8>>),
 }
 
@@ -348,6 +337,7 @@ impl From<PackagesInput> for InputReader {
     fn from(input: PackagesInput) -> Self {
         match input {
             PackagesInput::File(file) => Self::File(tokio::fs::File::from_std(file)),
+            #[cfg(any(not(feature = "hyper"), test))]
             PackagesInput::Bytes(bytes) => Self::Bytes(io::Cursor::new(bytes)),
         }
     }
@@ -361,6 +351,7 @@ impl AsyncRead for InputReader {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Self::File(file) => Pin::new(file).poll_read(cx, buf),
+            #[cfg(any(not(feature = "hyper"), test))]
             Self::Bytes(bytes) => {
                 // A memory cursor never waits for I/O. Charge its reads to
                 // Tokio's budget so a large raw index cannot monopolize a
@@ -427,6 +418,7 @@ fn wrap_packages(
 fn blocking_input(input: PackagesInput) -> Box<dyn io::Read + Send> {
     match input {
         PackagesInput::File(file) => Box::new(file),
+        #[cfg(any(not(feature = "hyper"), test))]
         PackagesInput::Bytes(bytes) => Box::new(io::Cursor::new(bytes)),
     }
 }

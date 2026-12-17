@@ -280,15 +280,9 @@ pub(crate) async fn prepare_partial_resume(
 /// rendered here rather than by concatenating a prefix.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ResumeLog {
-    #[cfg_attr(
-        not(any(feature = "hyper", test)),
-        expect(dead_code, reason = "only the hyper backend logs unprefixed")
-    )]
+    #[cfg(any(feature = "hyper", test))]
     Unprefixed,
-    #[cfg_attr(
-        not(any(feature = "splice", test)),
-        expect(dead_code, reason = "only the splice backend carries a prefix")
-    )]
+    #[cfg(any(feature = "splice", test))]
     SpliceProxy,
 }
 
@@ -297,6 +291,7 @@ impl ResumeLog {
     /// after the `splice proxy:` prefix.
     fn lead(self, word: &'static str) -> impl fmt::Display {
         fmt::from_fn(move |f| match self {
+            #[cfg(any(feature = "hyper", test))]
             Self::Unprefixed => {
                 let mut chars = word.chars();
                 match chars.next() {
@@ -304,6 +299,7 @@ impl ResumeLog {
                     None => Ok(()),
                 }
             }
+            #[cfg(any(feature = "splice", test))]
             Self::SpliceProxy => write!(f, "splice proxy: {word}"),
         })
     }

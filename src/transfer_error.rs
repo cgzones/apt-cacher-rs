@@ -14,7 +14,7 @@
 
 #[cfg(feature = "sendfile")]
 use std::time::Duration;
-use std::{convert::Infallible, error::Error, fmt, io, path::Path, sync::Arc};
+use std::{error::Error, fmt, io, path::Path, sync::Arc};
 
 use http::StatusCode;
 
@@ -336,18 +336,12 @@ impl UpstreamError {
     /// Only a backend reading its response head off a raw socket produces an
     /// `io::Error` for the head phase; hyper's head failures are
     /// `Self::head_transport`. Counts `UPSTREAM_HEAD_FAILED` once concluded.
-    #[cfg_attr(
-        not(any(feature = "splice", test)),
-        expect(
-            dead_code,
-            reason = "the splice backend is the only head-phase io caller"
-        )
-    )]
+    #[cfg(any(feature = "splice", test))]
     pub(crate) fn head_io(operation: &'static str, error: io::Error) -> Self {
         Self::new(operation, UpstreamKind::Head, Cause::Io(error))
     }
 
-    /// Counts `UPSTREAM_HEAD_FAILED` once concluded, like [`Self::head_io`].
+    /// Counts `UPSTREAM_HEAD_FAILED` once concluded.
     #[cfg(feature = "hyper")]
     pub(crate) fn head_transport(
         operation: &'static str,
@@ -778,17 +772,11 @@ pub(crate) enum Descriptors {
     FileToSocket,
     /// `splice(2)` from a pipe into a socket: a pipe neither times out nor
     /// reports `EPIPE` on its read side.
-    #[cfg_attr(
-        all(not(feature = "splice"), not(test)),
-        expect(dead_code, reason = "only the splice backend splices into a socket")
-    )]
+    #[cfg(any(feature = "splice", test))]
     PipeToSocket,
     /// `splice(2)` from a socket into a pipe: `EPIPE` names the pipe
     /// destination, not the peer.
-    #[cfg_attr(
-        all(not(feature = "splice"), not(test)),
-        expect(dead_code, reason = "only the splice backend splices into a pipe end")
-    )]
+    #[cfg(any(feature = "splice", test))]
     SocketToPipe,
 }
 
@@ -828,8 +816,13 @@ pub(crate) fn classify_mixed_descriptor(
             | Errno::EHOSTUNREACH
     );
     let socket = socket_only
-        || (errno == Errno::EPIPE && !matches!(descriptors, Descriptors::SocketToPipe))
-        || (errno == Errno::ETIMEDOUT && !matches!(descriptors, Descriptors::FileToSocket));
+        || match descriptors {
+            Descriptors::FileToSocket => errno == Errno::EPIPE,
+            #[cfg(any(feature = "splice", test))]
+            Descriptors::PipeToSocket => matches!(errno, Errno::EPIPE | Errno::ETIMEDOUT),
+            #[cfg(any(feature = "splice", test))]
+            Descriptors::SocketToPipe => errno == Errno::ETIMEDOUT,
+        };
     let error = io::Error::from_raw_os_error(errno as i32);
     if socket {
         MixedFailure::Socket(error)
@@ -838,8 +831,9 @@ pub(crate) fn classify_mixed_descriptor(
     }
 }
 
-impl From<Infallible> for DeliveryFailure {
-    fn from(value: Infallible) -> Self {
+#[cfg(all(test, feature = "hyper"))]
+impl From<std::convert::Infallible> for DeliveryFailure {
+    fn from(value: std::convert::Infallible) -> Self {
         match value {}
     }
 }
