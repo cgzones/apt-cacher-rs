@@ -376,18 +376,6 @@ impl std::fmt::Display for DomainName {
     }
 }
 
-impl PartialEq<str> for DomainName {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<DomainName> for str {
-    fn eq(&self, other: &DomainName) -> bool {
-        self == other.as_str()
-    }
-}
-
 impl<'de> Deserialize<'de> for DomainName {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -399,16 +387,6 @@ impl<'de> Deserialize<'de> for DomainName {
         Self::new(&s).map_err(|err| {
             D::Error::custom(format!("Invalid domain `{}`: {err}", s.escape_debug()))
         })
-    }
-}
-
-impl From<DomainName> for String {
-    fn from(val: DomainName) -> Self {
-        match val {
-            DomainName(
-                DomainNameInner::Dns(s) | DomainNameInner::Ipv4(s) | DomainNameInner::Ipv6(s, _),
-            ) => Self::from(&*s),
-        }
     }
 }
 
@@ -541,18 +519,6 @@ impl std::fmt::Display for ClientHost {
 impl std::fmt::Display for CacheHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
-    }
-}
-
-impl PartialEq<str> for ClientHost {
-    fn eq(&self, other: &str) -> bool {
-        self.0 == *other
-    }
-}
-
-impl PartialEq<ClientHost> for str {
-    fn eq(&self, other: &ClientHost) -> bool {
-        *self == other.0
     }
 }
 

@@ -641,12 +641,6 @@ impl fmt::Display for TempPath {
     }
 }
 
-impl AsRef<Path> for TempPath {
-    fn as_ref(&self) -> &Path {
-        self
-    }
-}
-
 /// Appended to a `debname` to name its resumable download in the mirror's
 /// `tmp/` directory; `cache_layout::MAX_DEBNAME_LEN` reserves room for it.
 pub(crate) const PARTIAL_SUFFIX: &str = ".partial";

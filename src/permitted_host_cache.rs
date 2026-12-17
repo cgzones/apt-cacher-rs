@@ -56,7 +56,7 @@ pub(crate) fn cache_permitted(
         || config
             .aliases
             .iter()
-            .filter(|group| !group.remap && **group.main == *host)
+            .filter(|group| !group.remap && group.main.as_str() == host.as_str())
             .flat_map(|group| &group.aliases)
             .any(|alias| mirror_permitted(config, alias, port))
 }
