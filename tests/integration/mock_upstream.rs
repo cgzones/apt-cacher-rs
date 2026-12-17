@@ -508,13 +508,11 @@ pub(crate) struct MockUpstream {
     requests: Arc<Mutex<Vec<MockRequest>>>,
     sent_bytes: Arc<AtomicUsize>,
     routes: RouteTable,
-    #[cfg_attr(
-        feature = "webpki-roots",
-        expect(dead_code, reason = "only TLS mocks carry a certificate")
-    )]
+    #[cfg(not(feature = "webpki-roots"))]
     ca_pem: Option<String>,
     /// The SNI host name of every TLS connection that sent a request, in
     /// accept order; `None` for a handshake without SNI.
+    #[cfg(not(feature = "webpki-roots"))]
     server_names: Arc<Mutex<Vec<Option<String>>>>,
 }
 
@@ -592,14 +590,16 @@ impl MockUpstream {
         self.routes.lock().insert(path.to_owned(), body.to_vec());
     }
 
-    fn new(addr: SocketAddr, ca_pem: Option<String>) -> Self {
+    fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
             connections: Arc::new(AtomicUsize::new(0)),
             requests: Arc::default(),
             sent_bytes: Arc::new(AtomicUsize::new(0)),
             routes: Arc::default(),
-            ca_pem,
+            #[cfg(not(feature = "webpki-roots"))]
+            ca_pem: None,
+            #[cfg(not(feature = "webpki-roots"))]
             server_names: Arc::default(),
         }
     }
@@ -633,7 +633,7 @@ impl MockUpstream {
         F: Fn(&MockRequest, usize) -> Reply + Send + Sync + 'static,
     {
         let addr = listener.local_addr().expect("local_addr");
-        let this = Self::new(addr, None);
+        let this = Self::new(addr);
         let handle = this.clone();
         let reply = Arc::new(reply);
         std::thread::spawn(move || {
@@ -966,13 +966,13 @@ pub(crate) struct TlsOpts<'a> {
 /// Build a rustls server config with a fresh self-signed certificate for
 /// `127.0.0.1`, `::1` and `localhost`. If `versions` is empty, uses rustls
 /// defaults (TLS 1.2 + 1.3).
-/// Returns the config and the CA certificate PEM. Each certificate gets its
+/// Returns the config and the CA certificate. Each certificate gets its
 /// own subject, so several mocks' PEMs concatenated form a usable trust
 /// bundle: OpenSSL looks an issuer up by subject name and would otherwise
 /// find only the first of several identically named roots.
 fn tls_server_config(
     versions: &[&'static rustls::SupportedProtocolVersion],
-) -> (Arc<rustls::ServerConfig>, String) {
+) -> (Arc<rustls::ServerConfig>, rcgen::Certificate) {
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let mut params =
         rcgen::CertificateParams::new(["127.0.0.1", "::1", "localhost"].map(str::to_owned))
@@ -986,7 +986,6 @@ fn tls_server_config(
     );
     let key_pair = rcgen::KeyPair::generate().expect("mock TLS key");
     let cert = params.self_signed(&key_pair).expect("mock TLS certificate");
-    let ca_pem = cert.pem();
 
     let certs = vec![cert.der().clone()];
     let key =
@@ -1003,7 +1002,7 @@ fn tls_server_config(
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .expect("server config");
-    (Arc::new(server_config), ca_pem)
+    (Arc::new(server_config), cert)
 }
 
 impl MockUpstream {
@@ -1034,10 +1033,15 @@ impl MockUpstream {
             also_plain,
             impostor_from,
         } = opts;
-        let (server_config, ca_pem) = tls_server_config(versions);
+        let (server_config, cert) = tls_server_config(versions);
         let impostor_config = impostor_from.map(|_| tls_server_config(versions).0);
         let addr = listener.local_addr().expect("local_addr");
-        let this = Self::new(addr, Some(ca_pem));
+        let this = Self {
+            #[cfg(not(feature = "webpki-roots"))]
+            ca_pem: Some(cert.pem()),
+            ..Self::new(addr)
+        };
+        drop(cert);
         let handle = this.clone();
         let reply = Arc::new(reply);
 
@@ -1080,11 +1084,13 @@ impl MockUpstream {
                     tcp_stream
                         .set_read_timeout(Some(LINGER_TIMEOUT))
                         .expect("set_read_timeout");
+                    #[cfg(not(feature = "webpki-roots"))]
                     let mut sni_recorded = false;
                     loop {
                         let Some(req) = MockRequest::read(&mut reader) else {
                             return;
                         };
+                        #[cfg(not(feature = "webpki-roots"))]
                         if !sni_recorded {
                             sni_recorded = true;
                             handle
