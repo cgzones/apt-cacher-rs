@@ -46,7 +46,7 @@ use crate::lingering_close::{Linger, LingeringClose};
 use crate::write_stall::WriteStallTimeout;
 
 use crate::{
-    AppState, Never, Scheme,
+    AppState, Scheme,
     accounted_body::{AccountedBody, Subject},
     active_downloads::{
         Admission, Declined, JoinFailure, Origination, Progress, Serveable, StatusCell,
@@ -307,352 +307,255 @@ pub(crate) async fn request_with_retry(
     request: Request<Empty<bytes::Bytes>>,
     traffic: Traffic,
 ) -> Result<UpstreamExchange, RequestFailure> {
-    // Auto-mode's HTTPS-upgrade revert branch only fires once `attempt`
-    // has crossed this threshold; below it, transient connect errors
-    // retry without reverting the scheme.
-    const HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS: u32 = 2;
-    // If MAX_ATTEMPTS were ever <= HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS, Auto
-    // mode would exhaust its retries still probing and bump
-    // HTTPS_UPGRADE_FAILED instead of HTTPS_UPGRADE_REVERTED. (A wall-clock
-    // `upstream_retry_budget` spent before the third attempt has the same
-    // effect; the ATTEMPTED == SUCCEEDED + REVERTED + FAILED identity holds
-    // either way.)
-    static_assert!(upstream_retry::MAX_ATTEMPTS > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS);
-
     let (mut parts, _body) = request.into_parts();
 
-    // Key the scheme cache, and the `http_only_mirrors` match
-    // `scheme_cache::resolve` does, on the canonical host every other part of
-    // the proxy uses (`ClientHost`), as the splice backend's `Mirror` key
-    // already is: a DNS name lowercased, an IPv6 literal in its one text
-    // form. The raw spelling of a client URI or a redirect `Location` would
-    // miss an http-only entry and grow one cache entry per spelling. An
-    // explicit `:80` on an `http` URI goes too, as dispatch drops it from the
-    // mirror: kept, it would be a scheme-cache key of its own and the HTTPS
-    // upgrade below would dial TLS on port 80.
+    // Use the same key as dispatch and splice, including for redirects.
+    // In particular, an explicit HTTP :80 must not survive a TLS upgrade.
     if let Some(canonical) = canonical_upstream_authority(&parts.uri) {
         let mut uri_parts = parts.uri.into_parts();
         uri_parts.authority = Some(canonical);
         parts.uri = Uri::from_parts(uri_parts).expect("valid parts");
     }
 
-    let orig_scheme = parts.uri.scheme().cloned();
-
-    let mut probe = UpgradeProbe::NotProbing;
-    // Whether the scheme came from `scheme_cache::resolve`. One the target
-    // fixed (an `https://` URL, a redirect `Location` naming it) decides
-    // nothing, so the loop leaves the scheme cache alone for it, as splice
-    // does for its `scheme_override`: remembering it would let one redirect
-    // override `http_only_mirrors` / `https_upgrade_mode` for the host.
-    let mut scheme_decided = false;
-
-    if let Some(os) = &orig_scheme
-        && *os != http::uri::Scheme::HTTP
+    // An explicit HTTPS target bypasses the scheme cache entirely. In
+    // particular, a redirect cannot teach or evict a scheme for its host.
+    let original = parts.uri.clone();
+    let decision = if let Some(auth) = original.authority()
+        && original
+            .scheme()
+            .is_none_or(|scheme| *scheme == http::uri::Scheme::HTTP)
     {
-        // A non-HTTP original scheme (e.g. an explicit https:// proxied URL) is
-        // left untouched; the scheme cache is hyper-specifically not consulted.
-        debug!("Not altering {os} scheme for request {}", parts.uri);
-    } else if let Some(auth) = parts.uri.authority() {
         let decision = scheme_cache::resolve(auth.into(), global_config());
-        let upgrade = UpgradeProbe::of(decision);
-        let scheme = if upgrade.is_probing() {
-            debug!(
-                "No cached scheme for host {auth}, trying https upgrade from original scheme {orig_scheme:?}..."
-            );
-            http::uri::Scheme::HTTPS
-        } else {
-            let scheme = decision
-                .fixed_scheme()
-                .expect("non-upgrade decision has a fixed scheme");
-            debug!("Using {scheme} scheme for host {auth}, original scheme is {orig_scheme:?}");
-            scheme.into()
-        };
-        let mut uri_parts = parts.uri.clone().into_parts();
-        uri_parts.scheme = Some(scheme);
-        parts.uri = match Uri::from_parts(uri_parts) {
-            Ok(uri) => uri,
-            Err(err) => return Err(RequestFailure::invalid_uri(err, parts.uri, 0)),
-        };
-        // Counted only once the upgrade is really attempted, so the
-        // ATTEMPTED == SUCCEEDED + REVERTED + FAILED identity holds.
-        if upgrade.is_probing() {
-            traffic.count(|| metrics::HTTPS_UPGRADE_ATTEMPTED.increment());
+        let scheme = http::uri::Scheme::from(decision.fixed_scheme().unwrap_or(Scheme::Https));
+        debug!("Using {scheme} for host {auth} ({decision:?})");
+        if original.scheme() != Some(&scheme) {
+            let mut uri = parts.uri.into_parts();
+            uri.scheme = Some(scheme);
+            parts.uri = match Uri::from_parts(uri) {
+                Ok(uri) => uri,
+                Err(err) => return Err(RequestFailure::invalid_uri(err, original, 0)),
+            };
         }
-        probe = upgrade;
-        scheme_decided = true;
+        Some(decision)
+    } else {
+        None
+    };
+
+    if !decision.is_some_and(SchemeDecision::is_upgrade_attempt) {
+        return send_with_retry(client, parts, original, decision, traffic).await;
     }
 
-    #[expect(
-        clippy::items_after_statements,
-        reason = "keep definition before grouped call sites"
-    )]
-    async fn inner_loop(
-        client: &HttpClient,
-        mut parts: http::request::Parts,
-        orig_scheme: Option<http::uri::Scheme>,
-        mut probe: UpgradeProbe,
-        scheme_decided: bool,
-        traffic: Traffic,
-    ) -> Result<UpstreamExchange, RequestFailure> {
-        // Only an upgrade attempt learns a scheme: a configured or
-        // remembered one has nothing to teach, and in a full cache its entry
-        // would take a learned fallback's slot.
-        let learns_scheme = probe.is_probing();
-        let budget = global_config().upstream_retry_budget;
-        let now = coarsetime::Instant::now();
-        let mut backoff = match traffic {
-            Traffic::Proxied => upstream_retry::Backoff::new(budget, now),
-            Traffic::WarmUp => upstream_retry::Backoff::uncounted(budget, now),
-        };
+    // Let the probe initialize the scheme cache even if the client leaves.
+    traffic.count(|| metrics::HTTPS_UPGRADE_ATTEMPTED.increment());
+    let client = client.clone();
+    let uri = parts.uri.clone();
+    tokio::task::spawn(async move {
+        let result = send_with_retry(&client, parts, original, decision, traffic).await;
+        if let Err(err) = &result {
+            debug!(
+                "Failed to initialize scheme cache for host {} in background task:  {}",
+                err.uri()
+                    .authority()
+                    .expect("an upgrade probe has an authority"),
+                ErrorReport(err)
+            );
+        }
+        result
+    })
+    .await
+    .unwrap_or_else(|err| match err.try_into_panic() {
+        Ok(payload) => std::panic::resume_unwind(payload),
+        Err(_cancelled @ JoinError { .. }) => Err(RequestFailure::new(FailedRequest {
+            error: RequestError::Cancelled,
+            uri,
+            attempts: 0,
+            limit: None,
+        })),
+    })
+}
 
-        loop {
-            let req_clone = Request::from_parts(parts.clone(), Empty::new());
+/// A certificate rejection is deterministic. Auto may revert at once
+/// unless another probe has already verified this host.
+fn should_revert(auth: &Authority, certificate_rejected: bool, attempt: u32) -> bool {
+    // Auto retries transient connect errors twice before reverting. The
+    // wall-clock budget may still run out before the third attempt.
+    const HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS: u32 = 2;
+    static_assert!(upstream_retry::MAX_ATTEMPTS > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS);
 
-            // The client resolves once the response head is parsed; a
-            // connect it needs (no pooled connection) is part of the wait.
-            let attempt_started = PreciseInstant::now();
-            let _: Never = match client.request(req_clone).await {
-                Ok(response) => {
-                    let timing = HeadTiming {
+    if certificate_rejected {
+        !scheme_cache::https_verified_before(auth.into())
+    } else {
+        attempt > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS
+    }
+}
+
+async fn send_with_retry(
+    client: &HttpClient,
+    mut parts: http::request::Parts,
+    original: Uri,
+    decision: Option<SchemeDecision>,
+    traffic: Traffic,
+) -> Result<UpstreamExchange, RequestFailure> {
+    // A reverted probe still teaches the cache its successful fallback,
+    // but its upgrade outcome was already counted at the revert.
+    let learns_scheme = decision.is_some_and(SchemeDecision::is_upgrade_attempt);
+    let mut probing = learns_scheme;
+    let orig_scheme = original.scheme();
+    let budget = global_config().upstream_retry_budget;
+    let now = coarsetime::Instant::now();
+    let mut backoff = match traffic {
+        Traffic::Proxied => upstream_retry::Backoff::new(budget, now),
+        Traffic::WarmUp => upstream_retry::Backoff::uncounted(budget, now),
+    };
+
+    let (response, timing) = loop {
+        let attempt = backoff.attempt();
+        let request = Request::from_parts(parts.clone(), Empty::new());
+        let attempt_started = PreciseInstant::now();
+        let err = match client.request(request).await {
+            Ok(response) => {
+                break (
+                    response,
+                    HeadTiming {
                         attempt_started,
                         head_at: PreciseInstant::now(),
-                    };
-                    if probe.is_probing() {
-                        traffic.count(|| metrics::HTTPS_UPGRADE_SUCCEEDED.increment());
-                    }
-                    if learns_scheme && let Some(auth) = parts.uri.authority() {
-                        if let Some(scheme) = parts.uri.scheme().and_then(Scheme::from_uri_scheme) {
-                            if scheme_cache::record_success(auth.into(), scheme) {
-                                debug!(
-                                    "Added cached {scheme} scheme for host {auth}, original scheme was {orig_scheme:?}"
-                                );
-                            }
-                        } else {
-                            debug!(
-                                "Not caching unsupported scheme {:?} for host {auth}",
-                                parts.uri.scheme()
-                            );
-                        }
-                    }
-                    // Hyper's client frames a head splice refuses (it takes
-                    // the last `Transfer-Encoding` coding and ignores the
-                    // rest); refuse it here too, for every consumer, so no
-                    // relay, download or index fetch reads such a body.
-                    let fields = response
-                        .headers()
-                        .iter()
-                        .map(|(name, value)| (name.as_str(), value.as_bytes()));
-                    let framing = match resolve_body_framing(fields) {
-                        Ok(framing) => framing,
-                        Err(reason) => {
-                            traffic.count(|| metrics::UPSTREAM_PROTOCOL_VIOLATION.increment());
-                            return Err(RequestFailure::new(FailedRequest {
-                                error: RequestError::Framing(reason),
-                                uri: parts.uri,
-                                attempts: backoff.attempt(),
-                                limit: None,
-                            }));
-                        }
-                    };
-                    traffic.count(|| metrics::record_upstream_status(response.status()));
-                    return Ok(UpstreamExchange {
-                        response,
-                        request_parts: parts,
-                        timing,
-                        framing,
-                    });
-                }
-                Err(err) if !err.is_connect() => {
-                    if is_io_timed_out_in_chain(&err) {
-                        traffic.count(|| metrics::HTTP_TIMEOUT_UPSTREAM_READ.increment());
-                    }
-                    // Counted where detected, like the framing refusal above
-                    // and splice's head parser; every other failure here is
-                    // counted once its owner concludes it.
-                    let error = if is_head_parse_error(&err) {
-                        traffic.count(|| metrics::UPSTREAM_PROTOCOL_VIOLATION.increment());
-                        RequestError::MalformedHead(err)
-                    } else {
-                        err.into()
-                    };
-                    if probe.is_probing() {
-                        // A non-connect transport error ends the request
-                        // without retry; the attempted upgrade failed.
-                        traffic.count(|| metrics::HTTPS_UPGRADE_FAILED.increment());
-                    }
-                    return Err(RequestFailure::new(FailedRequest {
-                        error,
-                        uri: parts.uri,
-                        attempts: backoff.attempt(),
-                        limit: None,
-                    }));
-                }
-                Err(err) => {
-                    if is_io_timed_out_in_chain(&err) {
-                        traffic.count(|| metrics::HTTP_TIMEOUT_UPSTREAM_CONNECT.increment());
-                    }
-                    let attempt = backoff.attempt();
-                    // A rejected certificate is repeated identically by every
-                    // retry, so it never waits for another attempt: an Auto
-                    // probe of a host whose HTTPS never verified reverts at
-                    // once, anything else ends the loop.
-                    let certificate_rejected = is_tls_certificate_rejection(&err);
-                    let revert = probe == UpgradeProbe::Revertible
-                        && if certificate_rejected {
-                            parts.uri.authority().is_some_and(|auth| {
-                                !scheme_cache::https_verified_before(auth.into())
-                            })
-                        } else {
-                            attempt > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS
-                        };
-                    if revert {
-                        let auth = parts
-                            .uri
-                            .authority()
-                            .expect("authority must exist for a https upgrade");
-                        if certificate_rejected {
-                            warn_once_or_info!(
-                                "HTTPS certificate of host {auth} failed verification; falling back to plain HTTP (list the host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
-                                ErrorReport(&err)
-                            );
-                        } else {
-                            debug!(
-                                "Https upgrade failed for host {auth} after {attempt} connection attempts, re-trying with original scheme {orig_scheme:?}..."
-                            );
-                        }
+                    },
+                );
+            }
+            Err(err) => err,
+        };
 
-                        let mut uri_parts = parts.uri.clone().into_parts();
-                        uri_parts.scheme.clone_from(&orig_scheme);
-                        parts.uri = match Uri::from_parts(uri_parts) {
-                            Ok(uri) => uri,
-                            Err(err) => {
-                                traffic.count(|| metrics::HTTPS_UPGRADE_FAILED.increment());
-                                return Err(RequestFailure::invalid_uri(err, parts.uri, attempt));
-                            }
-                        };
-                        traffic.count(|| metrics::HTTPS_UPGRADE_REVERTED.increment());
-                        probe = UpgradeProbe::NotProbing;
-                        backoff.reset_delay();
-                        // The revert iteration is another upstream attempt
-                        // even though the retry budget is not consumed for it.
-                        // Match `Backoff::next_retry` in counting it as a retry.
-                        traffic.count(|| metrics::UPSTREAM_RETRIES.increment());
-                        continue;
-                    }
+        if !err.is_connect() {
+            if is_io_timed_out_in_chain(&err) {
+                traffic.count(|| metrics::HTTP_TIMEOUT_UPSTREAM_READ.increment());
+            }
+            if probing {
+                traffic.count(|| metrics::HTTPS_UPGRADE_FAILED.increment());
+            }
+            let error = if is_head_parse_error(&err) {
+                traffic.count(|| metrics::UPSTREAM_PROTOCOL_VIOLATION.increment());
+                RequestError::MalformedHead(err)
+            } else {
+                err.into()
+            };
+            return Err(RequestFailure::new(FailedRequest {
+                error,
+                uri: parts.uri,
+                attempts: attempt,
+                limit: None,
+            }));
+        }
 
-                    let next = if certificate_rejected {
-                        Err(RetryStop::Permanent)
-                    } else {
-                        backoff
-                            .next_retry(coarsetime::Instant::now())
-                            .map_err(RetryStop::from)
-                    };
-                    let delay = match next {
-                        Ok(delay) => delay,
-                        Err(limit) => {
-                            if probe.is_probing() {
-                                // Always mode never reverts, so an
-                                // attempted upgrade ends as a failure here.
-                                traffic.count(|| metrics::HTTPS_UPGRADE_FAILED.increment());
-                            }
-                            if certificate_rejected {
-                                // Terminal only where the proxy chose HTTPS (not
-                                // for an `https://` URL the client named); the
-                                // remembered scheme stays, as it is what keeps
-                                // the next request from falling back.
-                                if orig_scheme.as_ref() != Some(&http::uri::Scheme::HTTPS)
-                                    && let Some(auth) = parts.uri.authority()
-                                {
-                                    warn_once_or_info!(
-                                        "HTTPS certificate of host {auth} failed verification; not falling back to plain HTTP since {} (list the host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
-                                        scheme_cache::no_fallback_reason(
-                                            global_config().https_upgrade_mode
-                                        )
-                                    );
-                                }
-                            } else if scheme_decided
-                                && let Some(auth) = parts.uri.authority()
-                                && let Some(scheme) = scheme_cache::record_failure(auth.into())
-                            {
-                                // A learned scheme is sticky, so losing it silently
-                                // changes how every later request to this host is
-                                // dialled (an evicted https entry can hand the host
-                                // back to plain http under Auto mode).
-                                warn_once_or_info!(
-                                    "Evicted cached {scheme} scheme for host {auth} after {attempt} connection attempts, original scheme was {orig_scheme:?}; the next request re-decides the scheme"
-                                );
-                            }
+        if is_io_timed_out_in_chain(&err) {
+            traffic.count(|| metrics::HTTP_TIMEOUT_UPSTREAM_CONNECT.increment());
+        }
+        let certificate_rejected = is_tls_certificate_rejection(&err);
+        if probing
+            && decision == Some(SchemeDecision::AutoUpgrade)
+            && let Some(auth) = parts.uri.authority()
+            && should_revert(auth, certificate_rejected, attempt)
+        {
+            if certificate_rejected {
+                warn_once_or_info!(
+                    "HTTPS certificate of host {auth} failed verification; falling back to plain HTTP (list the host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
+                    ErrorReport(&err)
+                );
+            } else {
+                debug!(
+                    "Https upgrade failed for host {auth} after {attempt} connection attempts, re-trying with original scheme {orig_scheme:?}..."
+                );
+            }
+            parts.uri = original.clone();
+            probing = false;
+            backoff.reset_delay();
+            // The fallback is an extra attempt outside the backoff budget.
+            traffic.count(|| {
+                metrics::HTTPS_UPGRADE_REVERTED.increment();
+                metrics::UPSTREAM_RETRIES.increment();
+            });
+            continue;
+        }
 
-                            debug!(
-                                "Upstream retries ended after {attempt} connection attempts ({limit})"
-                            );
-                            return Err(RequestFailure::new(FailedRequest {
-                                error: err.into(),
-                                uri: parts.uri,
-                                attempts: attempt,
-                                limit: Some(limit),
-                            }));
-                        }
-                    };
-
+        let limit = if certificate_rejected {
+            RetryStop::Permanent
+        } else {
+            match backoff.next_retry(coarsetime::Instant::now()) {
+                Ok(delay) => {
                     debug!(
                         "Failed to connect to {} after {attempt} connection attempts, will retry in {} ms:  {}",
                         parts.uri,
                         delay.as_millis(),
                         ErrorReport(&err)
                     );
-
                     tokio::time::sleep(delay).await;
-
                     continue;
                 }
-            };
+                Err(limit) => limit.into(),
+            }
+        };
+
+        if probing {
+            traffic.count(|| metrics::HTTPS_UPGRADE_FAILED.increment());
         }
-    }
-
-    if probe.is_probing() {
-        let client = client.clone();
-        let uri = parts.uri.clone();
-
-        // Spawn a new task such that even if the client disconnects,
-        // the task will continue to run and initialize the scheme cache.
-        tokio::task::spawn(async move {
-            let result =
-                inner_loop(&client, parts, orig_scheme, probe, scheme_decided, traffic).await;
-            if let Err(ref err) = result {
-                // The caller owns the terminal failure report. This background
-                // task only records scheme initialization context.
-                debug!(
-                    "Failed to initialize scheme cache for host {} in background task:  {}",
-                    err.uri()
-                        .authority()
-                        .expect("authority exists in case of https upgrade test"),
-                    ErrorReport(err)
+        if decision.is_some()
+            && let Some(auth) = parts.uri.authority()
+        {
+            if certificate_rejected {
+                // Keep a remembered HTTPS scheme so the next request also
+                // refuses to fall back.
+                warn_once_or_info!(
+                    "HTTPS certificate of host {auth} failed verification; not falling back to plain HTTP since {} (list the host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
+                    scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
+                );
+            } else if let Some(scheme) = scheme_cache::record_failure(auth.into()) {
+                warn_once_or_info!(
+                    "Evicted cached {scheme} scheme for host {auth} after {attempt} connection attempts, original scheme was {orig_scheme:?}; the next request re-decides the scheme"
                 );
             }
-            result
-        })
-        .await
-        .unwrap_or_else(|err| match err.try_into_panic() {
-            Ok(payload) => std::panic::resume_unwind(payload),
-            Err(_cancelled @ JoinError { .. }) => Err(RequestFailure::new(FailedRequest {
-                error: RequestError::Cancelled,
-                uri,
-                attempts: 0,
-                limit: None,
-            })),
-        })
-    } else {
-        inner_loop(
-            client,
-            parts,
-            orig_scheme,
-            UpgradeProbe::NotProbing,
-            scheme_decided,
-            traffic,
-        )
-        .await
+        }
+
+        debug!("Upstream retries ended after {attempt} connection attempts ({limit})");
+        return Err(RequestFailure::new(FailedRequest {
+            error: err.into(),
+            uri: parts.uri,
+            attempts: attempt,
+            limit: Some(limit),
+        }));
+    };
+
+    if probing {
+        traffic.count(|| metrics::HTTPS_UPGRADE_SUCCEEDED.increment());
     }
+    if learns_scheme
+        && let Some(auth) = parts.uri.authority()
+        && let Some(scheme) = parts.uri.scheme().and_then(Scheme::from_uri_scheme)
+        && scheme_cache::record_success(auth.into(), scheme)
+    {
+        debug!("Added cached {scheme} scheme for host {auth}, original scheme was {orig_scheme:?}");
+    }
+
+    // Hyper accepts some Transfer-Encoding lists splice refuses. Apply
+    // the shared framing rules before any consumer can read the body.
+    let fields = response
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()));
+    let framing = resolve_body_framing(fields).map_err(|reason| {
+        traffic.count(|| metrics::UPSTREAM_PROTOCOL_VIOLATION.increment());
+        RequestFailure::new(FailedRequest {
+            error: RequestError::Framing(reason),
+            uri: parts.uri.clone(),
+            attempts: backoff.attempt(),
+            limit: None,
+        })
+    })?;
+    traffic.count(|| metrics::record_upstream_status(response.status()));
+    Ok(UpstreamExchange {
+        response,
+        request_parts: parts,
+        timing,
+        framing,
+    })
 }
 
 /// Synthetic `502 Bad Gateway` for an upstream-fetch failure, carrying the real
@@ -698,41 +601,6 @@ fn upstream_error_response(err: RequestFailure) -> Response<ProxyCacheBody> {
         reason: ErrorReport(reported.get()).to_string(),
     });
     response
-}
-
-/// Whether an upstream request is an HTTPS-upgrade probe, and whether it may
-/// fall back to the original scheme.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum UpgradeProbe {
-    /// Not an upgrade attempt: the scheme is fixed (cached, configured, or
-    /// the one the client asked for).
-    NotProbing,
-    /// `Auto` mode with no cached scheme: revert to the original scheme once
-    /// the connect attempts cross `HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS`, or
-    /// at once on a rejected certificate -- unless HTTPS to the host has
-    /// verified meanwhile (`scheme_cache::https_verified_before`), which makes
-    /// that rejection terminal. `scheme_cache::decide` only reaches it when no
-    /// cached scheme exists, so nothing is lost by reverting.
-    Revertible,
-    /// `Always` mode: an upgrade attempt with no fallback.
-    Committed,
-}
-
-impl UpgradeProbe {
-    const fn of(decision: SchemeDecision) -> Self {
-        match decision {
-            SchemeDecision::Http | SchemeDecision::Https => Self::NotProbing,
-            SchemeDecision::AutoUpgrade => Self::Revertible,
-            SchemeDecision::AlwaysUpgrade => Self::Committed,
-        }
-    }
-
-    const fn is_probing(self) -> bool {
-        match self {
-            Self::NotProbing => false,
-            Self::Revertible | Self::Committed => true,
-        }
-    }
 }
 
 /// Put the accounting owner outside both source and downstream-rate adapters.

@@ -240,10 +240,8 @@ impl SchemeDecision {
         }
     }
 
-    /// Only splice reads this, for its upgrade accounting and whether the
-    /// answer teaches the scheme cache; hyper folds the same distinction
-    /// into its own `UpgradeProbe`.
-    #[cfg(feature = "splice")]
+    /// Only an upgrade attempt teaches the scheme cache and counts toward
+    /// HTTPS upgrade outcomes.
     pub(crate) fn is_upgrade_attempt(self) -> bool {
         matches!(self, Self::AlwaysUpgrade | Self::AutoUpgrade)
     }
