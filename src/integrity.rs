@@ -50,7 +50,7 @@ use crate::{
     cache_layout::{ByHashContent, CacheEntryKeyRef, ConnectionDetails, ResourceKind},
     deb_mirror::{Mirror, normalize_uri_path},
     error::ErrorReport,
-    fs_open::nofollow_nonblock_options,
+    fs_open::{count_index_read_failure, nofollow_nonblock_options},
     global_checksum_registry, global_config,
     http_range::HttpDate,
     index_parser::{self, ReleaseHeader, StanzaStream},
@@ -381,6 +381,7 @@ fn report_ingest(result: &Result<(), IngestError>, mirror: &Mirror, dest: &Path)
             Outcome::Retry
         }
         Err(IngestError::Io(err)) if retryable_io(err) => {
+            count_index_read_failure(err);
             warn_once_or_debug!(
                 "Failed to ingest index {} for host {authority} mirror {mirror_path}; retrying on its next request:  {}",
                 dest.log_path(),
@@ -1874,6 +1875,7 @@ mod tests {
         let invalid = std::io::Error::new(std::io::ErrorKind::InvalidInput, "decoder input");
         let mirror = structured_mirror("h", "debian");
         let outcome = |result| report_ingest(&result, &mirror, Path::new("index"));
+        let io_failure = metrics::CACHE_IO_FAILURE.get();
         assert_eq!(outcome(Ok(())), Outcome::Ingested);
         for err in [nonregular, os, gone] {
             assert_eq!(outcome(Err(err.into())), Outcome::Retry);
@@ -1881,6 +1883,11 @@ mod tests {
         for err in [unsupported, invalid, cap, corrupt] {
             assert_eq!(outcome(Err(err.into())), Outcome::Failed);
         }
+        assert_eq!(
+            metrics::CACHE_IO_FAILURE.get(),
+            io_failure + 1,
+            "only `os` is a failed file operation"
+        );
     }
 
     #[test]

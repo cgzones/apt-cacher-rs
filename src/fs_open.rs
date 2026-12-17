@@ -281,6 +281,18 @@ pub(crate) fn count_cache_failure(err: &std::io::Error) {
     }
 }
 
+/// Count a failed read of a cached index; whether it was an I/O failure.
+/// Only a failed syscall counts: bad content carries no errno, a non-regular
+/// file found by its `fstat` was counted there, and a missing file was
+/// removed since it was listed or requested.
+pub(crate) fn count_index_read_failure(err: &std::io::Error) -> bool {
+    if err.raw_os_error().is_none() || err.kind() == std::io::ErrorKind::NotFound {
+        return false;
+    }
+    count_cache_failure(err);
+    !is_non_regular_errno(err)
+}
+
 /// Marker for a cache-file access that failed and was already logged, with
 /// the matching `CACHE_IO_FAILURE` / `CACHE_NON_REGULAR` bump. Callers only
 /// map it to their transport's 500 - never log it a second time; the carried

@@ -18,6 +18,7 @@ use crate::{
     database::{Database, OriginEntry},
     deb_mirror::{Mirror, MirrorKind},
     error::ErrorReport,
+    fs_open::count_index_read_failure,
     global_checksum_registry, global_config,
     humanfmt::HumanFmt,
     index_parser::{self, Digest},
@@ -349,6 +350,7 @@ async fn freshest_release(
             Ok(content) => content,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
+                count_index_read_failure(&err);
                 warn!(
                     "Not using cached index {path} to register digests at startup:  {}",
                     ErrorReport(&err)
@@ -599,6 +601,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_read_raises_the_matching_counter() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror("restart-unreadable.test", "debian");
+        let inrelease = cache.entry_file(
+            CacheLayout::Dists,
+            mirror.site(),
+            Path::new("sid_InRelease"),
+        );
+        let dists = inrelease.parent().expect("parent");
+        let counters = || {
+            (
+                metrics::CACHE_NON_REGULAR.get(),
+                metrics::CACHE_IO_FAILURE.get(),
+            )
+        };
+
+        let (non_regular, io_failure) = counters();
+        std::fs::create_dir_all(dists).expect("mkdir");
+        std::os::unix::fs::symlink("elsewhere", &inrelease).expect("symlink");
+        assert!(freshest_release(cache, &mirror, "sid").await.is_none());
+        assert_eq!(counters(), (non_regular + 1, io_failure));
+
+        // Their directory is a file: ENOTDIR for both, also for root.
+        std::fs::remove_dir_all(dists).expect("rmdir");
+        std::fs::write(dists, b"").expect("write");
+        assert!(freshest_release(cache, &mirror, "sid").await.is_none());
+        assert_eq!(counters(), (non_regular + 1, io_failure + 2));
     }
 
     #[tokio::test]

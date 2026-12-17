@@ -9,7 +9,7 @@ use crate::cache_layout::CacheLayout;
 use crate::cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker};
 use crate::database::OriginEntry;
 use crate::error::ErrorReport;
-use crate::fs_open::{count_cache_failure, is_non_regular_errno};
+use crate::fs_open::count_index_read_failure;
 use crate::index_parser::{ByHashRef, HashAlgo, hex_decode_exact, parse_release_byhash_digests};
 use crate::integrity::read_release_to_string;
 use crate::log_once::Logged;
@@ -131,14 +131,7 @@ pub(super) async fn build_byhash_reference_set(
         let content = match read_release_to_string(&path).await {
             Ok(c) => c,
             Err(err) => {
-                // Only a failed syscall counts: an oversized or non-UTF-8
-                // Release (an errno-less `InvalidData` from the reader) is a
-                // content problem, and one removed since the walk listed it
-                // is a concurrent removal.
-                if err.raw_os_error().is_some() && err.kind() != std::io::ErrorKind::NotFound {
-                    count_cache_failure(&err);
-                    *failed |= !is_non_regular_errno(&err);
-                }
+                *failed |= count_index_read_failure(&err);
                 warn!(
                     "Failed to read Release file {path} for by-hash reconciliation; falling back to age-based retention:  {}",
                     ErrorReport(&err)
