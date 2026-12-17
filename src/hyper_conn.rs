@@ -759,7 +759,13 @@ struct CachedFileBody {
 const SINGLE_FRAME_MAX: usize = 256 * 1024;
 
 impl CachedFileBody {
-    fn new(file: PositionalReader, length: u64, capacity: usize, path: CachePath) -> Self {
+    fn new(
+        file: PositionalReader,
+        length: u64,
+        capacity: usize,
+        path: CachePath,
+        client: ClientInfo,
+    ) -> Self {
         // Every read of a `PositionalReader` is a blocking-pool round trip:
         // seven for a 200 KiB `InRelease` at the default 32 KiB. A body that
         // fits one frame has no later read for the write of the first to
@@ -767,6 +773,10 @@ impl CachedFileBody {
         // it whole.
         let capacity = match usize::try_from(length) {
             Ok(length) if length <= SINGLE_FRAME_MAX => capacity.max(length),
+            // Cleanup buffers the entire index into a memfd before parsing.
+            // There is no socket write to overlap, so use larger frames to
+            // save blocking-pool round trips even for a multi-frame body.
+            _ if client.is_cleanup_synthetic() => capacity.max(SINGLE_FRAME_MAX),
             Ok(_) | Err(_) => capacity,
         };
         Self {
@@ -1071,7 +1081,13 @@ fn serve_cached_file(
     // AccountedBody would then see transferred != size and account a fully
     // served request as aborted.
     let body = rated_client_body(
-        CachedFileBody::new(file, content_length, config.buffer_size, file_path),
+        CachedFileBody::new(
+            file,
+            content_length,
+            config.buffer_size,
+            file_path,
+            conn_details.client,
+        ),
         Subject::Cached {
             conn_details,
             mechanism: Mechanism::Stream,
@@ -3885,8 +3901,13 @@ mod tests {
         use http_body_util::BodyExt as _;
         let before = metrics::CACHE_IO_FAILURE.get();
         let file = tempfile::tempfile().unwrap();
-        let mut body =
-            CachedFileBody::new(positional(file), 4, 4096, "truncated-cache-file".into());
+        let mut body = CachedFileBody::new(
+            positional(file),
+            4,
+            4096,
+            "truncated-cache-file".into(),
+            crate::test_support::local_client(),
+        );
         let error = body.frame().await.unwrap().unwrap_err();
         assert!(error.to_string().contains("file shorter than promised"));
         assert_eq!(
@@ -3899,11 +3920,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cached_file_body_frames_small_files_whole() {
-        use super::{CachedFileBody, SINGLE_FRAME_MAX};
+    async fn cached_file_body_frame_sizes() {
+        use super::{CachedFileBody, ClientInfo, SINGLE_FRAME_MAX};
+        use crate::test_support::local_client;
         use http_body_util::BodyExt as _;
 
-        async fn frame_lengths(len: usize, buffer_size: usize) -> Vec<usize> {
+        async fn frame_lengths(len: usize, buffer_size: usize, client: ClientInfo) -> Vec<usize> {
             let file = tempfile::tempfile().unwrap();
             file.set_len(len as u64).unwrap();
             let mut body = CachedFileBody::new(
@@ -3911,6 +3933,7 @@ mod tests {
                 len as u64,
                 buffer_size,
                 "cached-file".into(),
+                client,
             );
             let mut lengths = Vec::new();
             while let Some(frame) = body.frame().await {
@@ -3919,14 +3942,24 @@ mod tests {
             lengths
         }
 
-        assert_eq!(frame_lengths(1000, 4096).await, [1000]);
+        assert_eq!(frame_lengths(1000, 4096, local_client()).await, [1000]);
         assert_eq!(
-            frame_lengths(SINGLE_FRAME_MAX, 4096).await,
+            frame_lengths(SINGLE_FRAME_MAX, 4096, local_client()).await,
             [SINGLE_FRAME_MAX]
         );
-        let big = frame_lengths(SINGLE_FRAME_MAX + 1, 4096).await;
+        let big = frame_lengths(SINGLE_FRAME_MAX + 1, 4096, local_client()).await;
         assert_eq!(big.iter().sum::<usize>(), SINGLE_FRAME_MAX + 1);
         assert!(big.iter().all(|&len| len <= 4096), "{big:?}");
+
+        let cleanup = ClientInfo::new_cleanup();
+        assert_eq!(
+            frame_lengths(SINGLE_FRAME_MAX + 1, 4096, cleanup).await,
+            [SINGLE_FRAME_MAX, 1]
+        );
+        assert_eq!(
+            frame_lengths(SINGLE_FRAME_MAX + 1, SINGLE_FRAME_MAX * 2, cleanup).await,
+            [SINGLE_FRAME_MAX + 1]
+        );
     }
 
     #[test]
