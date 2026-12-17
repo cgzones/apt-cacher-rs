@@ -898,6 +898,31 @@ fn passthrough_of_an_uncacheable_index_path_mints_no_origin() {
     );
 }
 
+/// Hyper follows one permitted redirect even for an uncached GET. The
+/// second redirect belongs to the client.
+#[cfg(not(feature = "splice"))]
+#[test]
+fn hyper_passthrough_follows_one_redirect_with_the_target_host() {
+    let last = MockUpstream::status(200, b"too far");
+    let target = MockUpstream::fixed(
+        ResponseSpec::new(302, b"second redirect")
+            .header(format!("Location: {}", last.url("/last"))),
+    );
+    let first = MockUpstream::fixed(
+        ResponseSpec::new(302, b"first redirect")
+            .header(format!("Location: {}", target.url("/next"))),
+    );
+    let server = TestServer::for_mock("");
+    assert_served_status(&server, first.url("/README.txt"), 302, b"second redirect");
+
+    let requests = target.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path(), "/next");
+    let host = format!("127.0.0.1:{}", target.port());
+    assert_eq!(requests[0].header("host"), Some(host.as_str()));
+    assert_eq!(last.connection_count(), 0);
+}
+
 #[test]
 fn uncacheable_passthrough_listed_on_dashboard() {
     // An unrecognized resource path is proxied uncached and recorded in the
