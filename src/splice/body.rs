@@ -4,10 +4,8 @@
 //! plus client demotion to file serving and [`CacheBatch`], both loops'
 //! policy for when received bytes reach the cache file.
 //!
-//! Both loops also run client-less: an absent client (the parallel-hack
-//! nudge's detached download, `super::detached`) starts the transfer in
-//! [`ClientStatus::Absent`], which every client-facing step already treats
-//! as cache-only.
+//! Both loops keep filling the cache after a client disconnects or starts
+//! reading from the file. Detached downloads run cache-only from the start.
 
 use std::{
     future::Future as _,
@@ -28,6 +26,7 @@ use tokio::{
 };
 use tracing::{debug, info};
 
+use crate::cache_conditional::ServeParams;
 use crate::error::{ErrorReport, errno_to_io_error};
 use crate::fs_open::{CacheFile, hint_sequential_read};
 use crate::guards::{DownloadBarrier, DownloadWriteLease};
@@ -44,15 +43,46 @@ use crate::{
 
 use super::upstream::UpstreamConn;
 
-/// Pre-computed byte offsets for range-filtering the splice loop output.
-/// `skip` bytes are suppressed at the start, then `send` bytes are forwarded.
-#[derive(Clone, Copy)]
+/// The client receives `send` bytes after skipping `skip` bytes. Start in
+/// file coordinates and clip to each prefix, body or read as it arrives.
+#[derive(Clone, Copy, Default)]
 pub(super) struct SpliceRangeFilter {
     pub(super) skip: u64,
     pub(super) send: u64,
 }
 
+impl From<&ServeParams> for SpliceRangeFilter {
+    fn from(plan: &ServeParams) -> Self {
+        Self {
+            skip: plan.content_start(),
+            send: plan.content_length(),
+        }
+    }
+}
+
 impl SpliceRangeFilter {
+    /// Express the overlap in offsets relative to the start of this chunk.
+    pub(super) fn within(self, start: u64, len: u64) -> Self {
+        let local = |offset: u64| offset.saturating_sub(start).min(len);
+        let skip = local(self.skip);
+        let end = local(self.skip + self.send);
+        Self {
+            skip,
+            send: end - skip,
+        }
+    }
+
+    pub(super) fn indices(self, start: u64, len: usize) -> Range<usize> {
+        let Self { skip, send } = self.within(start, len as u64);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "both offsets are bounded by len"
+        )]
+        {
+            skip as usize..(skip + send) as usize
+        }
+    }
+
     /// The next client-range edge past body offset `at`, and whether the
     /// bytes from `at` up to it are the client's.
     const fn next_edge(self, at: u64) -> (u64, bool) {
@@ -212,32 +242,19 @@ fn internal_io(err: std::io::Error) -> DownloadFailure {
     InternalError::io("splice pipe operation", err).into()
 }
 
-/// The client a body transfer starts with.
-///
-/// Only `Attached` arms the client-side accounting and has a socket to
-/// write to; the other two run the loop cache-only from the first chunk and
-/// differ only in how the transfer ends ([`ClientEnd`]).
-#[derive(Clone)]
+/// Only an attached client can receive bytes from the body loop. Once the
+/// loop goes cache-only it carries the delivery outcome through to commit.
 pub(super) enum BodyClient<'a> {
-    /// The connection's client, still receiving, and who it is (a
-    /// client-side failure counts against it, `client_trouble`).
     Attached(&'a TcpStream, ClientInfo),
-    /// There never was one: the parallel-hack nudge answered the request
-    /// and the download runs detached.
-    Absent,
-    /// A header or prefix write already failed and was concluded: its
-    /// response is short and nothing more may be written to it.
-    Aborted(ReportedDelivery),
+    CacheOnly(ClientEnd),
 }
 
 impl BodyClient<'_> {
-    /// How the transfer ends when no body loop runs at all (the whole body
-    /// was in the prefix).
+    /// Called after the last body byte, including a body that fit in the prefix.
     pub(super) fn settled(self) -> ClientEnd {
         match self {
-            Self::Attached(_, _) => ClientEnd::Served,
-            Self::Absent => ClientEnd::Absent,
-            Self::Aborted(failure) => ClientEnd::Aborted(failure),
+            Self::Attached(..) => ClientEnd::Served,
+            Self::CacheOnly(end) => end,
         }
     }
 }
@@ -251,11 +268,10 @@ impl BodyClient<'_> {
 pub(super) enum ClientEnd {
     /// Every byte the response promised went out on the connection itself.
     Served,
-    /// There never was a client ([`BodyClient::Absent`]).
+    /// The parallel-download nudge already answered this request.
     Absent,
-    /// The client is gone, or was never written to again after its prefix
-    /// failed ([`BodyClient::Aborted`]); the response is short, and the
-    /// failure that ended it is concluded.
+    /// The delivery failed during the headers, a prefix or the body loop.
+    /// The owner that ended it has already reported the failure.
     Aborted(ReportedDelivery),
     /// The client was handed to a file-serve task that is still writing the
     /// response through a duplicate of the connection's socket.
@@ -293,7 +309,7 @@ impl std::ops::Deref for CacheWriter {
 
 /// Typed borrow of the active sink. The owner retains the sink across failure
 /// and cancellation so the salvage path can still land its bytes.
-pub(super) struct CacheWriterRef<'a, S> {
+struct CacheWriterRef<'a, S> {
     core: &'a mut CacheWriterCore,
     sink: &'a mut S,
 }
@@ -323,7 +339,7 @@ fn unfinished_write() -> CacheError {
 
 /// The batch a [`CacheWriter`] lands from, installed by the body loop that
 /// fills it.
-pub(super) enum CacheSink {
+enum CacheSink {
     /// No body loop yet: a prefix or a fully buffered body writes straight
     /// through, with nothing batched.
     Direct,
@@ -371,11 +387,32 @@ impl CacheWriter {
         Ok(())
     }
 
+    /// The transport determines both the read loop and the batch it fills.
+    /// Keep the batch in the writer so a failed loop leaves it for salvage.
+    pub(super) async fn transfer(
+        &mut self,
+        upstream: &mut UpstreamConn,
+        barrier: &mut DownloadBarrier,
+        client: BodyClient<'_>,
+        range: SpliceRangeFilter,
+        count: u64,
+        mirror_peak: Option<NonZero<u64>>,
+    ) -> Result<BodyOutcome, DownloadFailure> {
+        let config = global_config();
+        if let Some(tcp) = upstream.zero_copy() {
+            let cache = self.install_pipes()?;
+            let xfer = BodyTransfer::new(client, cache, barrier, range, count, mirror_peak, config);
+            splice_proxy_body(xfer, tcp).await
+        } else {
+            let cache = self.install_buffer(count)?;
+            let xfer = BodyTransfer::new(client, cache, barrier, range, count, mirror_peak, config);
+            splice_proxy_body_tls(xfer, upstream).await
+        }
+    }
+
     /// Install the zero-copy loop's pipes as the batch. Its bytes never
     /// reach userspace, so the transfer has no streamed digest.
-    pub(super) fn install_pipes(
-        &mut self,
-    ) -> Result<CacheWriterRef<'_, SplicePipes>, DownloadFailure> {
+    fn install_pipes(&mut self) -> Result<CacheWriterRef<'_, SplicePipes>, DownloadFailure> {
         self.sink = CacheSink::Pipes(SplicePipes::new().map_err(internal_io)?);
         self.core.hasher = None;
         match &mut self.sink {
@@ -391,7 +428,7 @@ impl CacheWriter {
 
     /// Install the userspace loop's read buffer as the batch, for a body of
     /// `body_len` bytes.
-    pub(super) fn install_buffer(
+    fn install_buffer(
         &mut self,
         body_len: u64,
     ) -> Result<CacheWriterRef<'_, CacheBatch<BufferSink>>, DownloadFailure> {
@@ -409,7 +446,11 @@ impl CacheWriter {
 
     /// Join the final write and consume the writer before handing its file to commit.
     pub(super) async fn finish(mut self) -> Result<DrainedCacheWriter, DownloadFailure> {
-        self.sink.flush(&mut self.core).await?;
+        match &mut self.sink {
+            CacheSink::Direct => {}
+            CacheSink::Pipes(pipes) => pipes.flush(&mut self.core).await?,
+            CacheSink::Buffer(batch) => batch.flush(&mut self.core).await?,
+        }
         let digest = self.core.hasher.take().map(StreamHasher::finalize);
         Ok(DrainedCacheWriter {
             file: self.core.into_file()?,
@@ -521,29 +562,12 @@ impl CacheWriterCore {
     }
 }
 
-pub(super) trait CacheMode {
+trait CacheMode {
     fn cache_due(&self, landed_once: bool) -> bool;
     fn flush(
         &mut self,
         core: &mut CacheWriterCore,
     ) -> impl Future<Output = Result<(), DownloadFailure>> + Send;
-}
-
-impl CacheMode for CacheSink {
-    fn cache_due(&self, landed_once: bool) -> bool {
-        match self {
-            Self::Direct => false,
-            Self::Pipes(pipes) => pipes.cache_due(landed_once),
-            Self::Buffer(batch) => batch.is_due(landed_once),
-        }
-    }
-    async fn flush(&mut self, core: &mut CacheWriterCore) -> Result<(), DownloadFailure> {
-        match self {
-            Self::Direct => Ok(()),
-            Self::Pipes(pipes) => pipes.flush(core).await,
-            Self::Buffer(batch) => CacheMode::flush(batch, core).await,
-        }
-    }
 }
 
 impl CacheMode for SplicePipes {
@@ -737,13 +761,9 @@ impl std::fmt::Display for DemoteTrigger {
 /// how they pull a chunk from upstream and hand it to the cache file and the
 /// client.
 ///
-/// A client-less transfer ([`BodyClient::Absent`], [`BodyClient::Aborted`])
-/// starts the state machine in the matching [`ClientStatus`] with the
-/// client-side accounting (`counter`, `client_rate_checker`,
-/// `demotion_floor`) unarmed; the socket itself is reachable only through
-/// [`ClientStatus::client_to_write`], so the client-less form needs no arms
-/// of its own.
-pub(super) struct BodyTransfer<'a, S> {
+/// Only transfers that start with an attached client arm the client counter
+/// and rate checks.
+struct BodyTransfer<'a, S> {
     /// Dropped at the demotion transition, where the spawned file-serve
     /// task's own `ClientDownload` (in `async_sendfile_unfinished`) takes
     /// over the accounting. `None` from the start for a client-less
@@ -756,7 +776,7 @@ pub(super) struct BodyTransfer<'a, S> {
     demotion_floor: Option<DemotionFloor>,
     /// Body bytes still to be pulled from upstream.
     remaining: u64,
-    client_status: ClientStatus<'a>,
+    client: BodyClient<'a>,
     /// Body bytes pulled from upstream so far (the next chunk starts here).
     bytes_done: u64,
     /// Absolute cache-file offset of the next byte the client expects: with
@@ -767,10 +787,6 @@ pub(super) struct BodyTransfer<'a, S> {
     /// Bytes still owed to the client.
     client_remaining: u64,
     range_filter: SpliceRangeFilter,
-    /// Who the delivery is for: a client-side failure counts against it
-    /// (`client_trouble`), here and in a demoted file-serve task. `None`
-    /// for a client-less transfer.
-    peer: Option<ClientInfo>,
 }
 
 /// What a body loop hands back to `splice_proxy`.
@@ -784,7 +800,7 @@ impl<'a, S> BodyTransfer<'a, S> {
     /// `content_length` is the byte count the loop has to pull from
     /// upstream; the cache writer, with the loop's batch installed,
     /// supplies its starting file offset.
-    pub(super) fn new(
+    fn new(
         client: BodyClient<'a>,
         cache: CacheWriterRef<'a, S>,
         barrier: &'a mut DownloadBarrier,
@@ -795,22 +811,13 @@ impl<'a, S> BodyTransfer<'a, S> {
     ) -> Self {
         let file_start_offset = cache.core.position();
         let rate_checker = RateChecker::from_config(config);
-        // A transfer that ships no bytes to any client must not bump
-        // `ACTIVE_CLIENT_DOWNLOADS`. (`REQUESTS_SPLICE` is counted by
-        // `splice_proxy` with the response headers, since the body loops are
-        // skipped when the whole response fits in the body prefix.)
-        let (counter, client_rate_checker, demotion_floor, client_status, peer) = match client {
-            BodyClient::Attached(stream, peer) => (
+        let (counter, client_rate_checker, demotion_floor) = match client {
+            BodyClient::Attached(..) => (
                 Some(client_counter::ClientDownload::new()),
                 RateChecker::from_config(config),
                 DemotionFloor::new(mirror_peak, config),
-                ClientStatus::Active(stream),
-                Some(peer),
             ),
-            BodyClient::Absent => (None, None, None, ClientStatus::Absent, None),
-            BodyClient::Aborted(failure) => {
-                (None, None, None, ClientStatus::Aborted(failure), None)
-            }
+            BodyClient::CacheOnly(_) => (None, None, None),
         };
 
         Self {
@@ -821,17 +828,16 @@ impl<'a, S> BodyTransfer<'a, S> {
             client_rate_checker,
             demotion_floor,
             remaining: content_length,
-            client_status,
+            client,
             bytes_done: 0,
             client_file_pos: file_start_offset + range_filter.skip,
             client_remaining: range_filter.send,
             range_filter,
-            peer,
         }
     }
 }
 
-impl<'a, S: CacheMode> BodyTransfer<'a, S> {
+impl<S: CacheMode> BodyTransfer<'_, S> {
     fn check_upstream_rate(&self) -> Result<(), DownloadFailure> {
         if let Some(rate) = self.rate_checker.as_ref().and_then(RateChecker::check_fail) {
             return Err(UpstreamError::rate(rate).into());
@@ -866,9 +872,8 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
     /// between arriving and being noted, and the exit salvage that lands it
     /// then must not have to know whether it was counted.
     ///
-    /// The upstream RC is fed up-front so the `DemoteRequested` adjudication
-    /// in [`Self::maybe_demote`] later in this iteration sees the freshest
-    /// window, not one a chunk behind the client RC's.
+    /// Feed the upstream checker first so a demotion decision includes the
+    /// same chunk on both sides.
     fn note_chunk(&mut self, got: usize) -> Range<u64> {
         if let Some(ref mut rate_checker) = self.rate_checker {
             rate_checker.add(got);
@@ -886,8 +891,7 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
     /// Record bytes just delivered to the client and feed them to both
     /// client checkers. Returns why the client is to be demoted when one of
     /// them tripped, `min_download_rate` first; the caller lands the batch
-    /// and hands the trigger to [`Self::request_demote`]. Never for the
-    /// client's last bytes, which leave nothing to hand over.
+    /// and calls [`Self::demote`]. The last write leaves nothing to hand over.
     ///
     /// Only a successful write feeds the floor. A parked write ticks the
     /// `min_download_rate` checker alone (`wait_writable_rated`), whose
@@ -916,28 +920,39 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
         below_min.map(DemoteTrigger::MinRate).or(below_floor)
     }
 
-    /// A client checker tripped after progress: the cache already has the
-    /// bytes, so hand off to [`Self::maybe_demote`] for adjudication.
-    fn request_demote(&mut self, client: &'a TcpStream, trigger: DemoteTrigger) {
-        self.client_status = ClientStatus::DemoteRequested { client, trigger };
+    /// Flush before parking on a slow client so joiners can keep reading.
+    /// Both transports clear socket readiness at the failed write, before
+    /// the flush, to preserve a wakeup that arrives during it.
+    async fn wait_for_client(&mut self, client: &TcpStream) -> Result<(), DownloadFailure> {
+        self.flush().await?;
+        if let Err(err) = wait_writable_rated(
+            client,
+            &mut self.client_rate_checker,
+            global_config().http_timeout,
+        )
+        .await
+        {
+            self.abort_client(err.into());
+        }
+        Ok(())
     }
 
-    /// Only this delivery stops; the download continues cache-only.
+    /// Half-close a short response while the download continues. Never shut
+    /// down a demoted socket: the file-serve task writes through its duplicate.
     fn abort_client(&mut self, failure: DeliveryFailure) {
-        // The response is short from here on: half-close so the peer stops
-        // waiting for the promised length instead of blocking until the
-        // cache-only remainder of the download releases the connection. A
-        // `DemoteRequested` socket is still this transfer's own -- the demote
-        // it asked for is what just failed, so no other writer exists. Never
-        // `Demoted`: the spawned file-serve task writes through a dup of this
-        // socket and `shutdown(2)` is socket-wide, so it would cut off a
-        // delivery that is still running.
-        if let ClientStatus::Active(client) | ClientStatus::DemoteRequested { client, trigger: _ } =
-            self.client_status
-        {
-            shutdown_client_write(client);
-        }
-        self.client_status = ClientStatus::Aborted(self.conclude_delivery(failure));
+        let BodyClient::Attached(client, peer) = self.client else {
+            return;
+        };
+        shutdown_client_write(client);
+        let client_total = self.range_filter.send;
+        let client_sent = client_total - self.client_remaining;
+        let reported = failure.conclude(Some(&peer), format_args!(
+            "splice proxy: delivery of {} stopped after {} of the {} streamed past the body prefix; continuing cache-only",
+            self.cache.path,
+            HumanFmt::Size(client_sent),
+            HumanFmt::Size(client_total),
+        ));
+        self.client = BodyClient::CacheOnly(ClientEnd::Aborted(reported));
     }
 
     /// Whether a zero-copy batch ending at body offset `chunk_end` is teed
@@ -945,13 +960,13 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
     /// (`in_range`, decided with `edge`) is, every other batch is cache-only.
     ///
     /// The batch cap stops every batch at `edge`, so a batch reaching past it
-    /// is an invariant breach, caught by `drive_batches`'s `debug_assert!`.
+    /// is an invariant breach, caught by `splice_proxy_body`'s `debug_assert!`.
     /// In a release build it aborts the client and the batch goes cache-only:
     /// teeing it would send out-of-range bytes, or skip in-range ones, and
     /// corrupt a 206. The client gets a short body instead, and the download
     /// continues.
     fn batch_to_client(&mut self, chunk_end: u64, edge: u64, in_range: bool) -> bool {
-        if chunk_end > edge && self.client_status.client_to_write().is_some() {
+        if chunk_end > edge && matches!(self.client, BodyClient::Attached(..)) {
             self.abort_client(
                 InternalError::invalid(
                     "splice body loop",
@@ -960,33 +975,15 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
                 .into(),
             );
         }
-        in_range && self.client_status.client_to_write().is_some()
+        in_range && matches!(self.client, BodyClient::Attached(..))
     }
 
-    fn conclude_delivery(&self, failure: DeliveryFailure) -> ReportedDelivery {
-        let client_total = self.range_filter.send;
-        let client_sent = client_total - self.client_remaining;
-        failure.conclude(self.peer.as_ref(), format_args!(
-            "splice proxy: delivery of {} stopped after {} of the {} streamed past the body prefix; continuing cache-only",
-            self.cache.path,
-            HumanFmt::Size(client_sent),
-            HumanFmt::Size(client_total),
-        ))
-    }
-
-    /// Adjudicate a `DemoteRequested` client: no-op in every other state.
-    ///
-    /// Slow upstream is the most common reason the client RC trips, so the
-    /// upstream rate is checked first and its failure surfaces the root
-    /// cause instead of spinning up a doomed file-serve task. Once the whole
-    /// body arrived, that check is skipped: failing would discard a complete
-    /// download. If no failure surfaces, the client is the bottleneck:
-    /// accounting is handed to the spawned task (its
-    /// `async_sendfile_unfinished` creates its own `ClientDownload`, so
-    /// `ACTIVE_CLIENT_DOWNLOADS` stays at 1 across the transition).
-    fn maybe_demote(&mut self) -> Result<(), DownloadFailure> {
-        let ClientStatus::DemoteRequested { client, trigger } = self.client_status else {
-            return Ok(());
+    /// Hand off a slow client once the current batch is safe in the cache.
+    /// A slow upstream can trip the client checker too. Surface that failure
+    /// first unless the whole body has already arrived.
+    fn demote(&mut self, trigger: DemoteTrigger) -> Result<(), DownloadFailure> {
+        let BodyClient::Attached(client, peer) = self.client else {
+            unreachable!("only a successful client write can trigger demotion");
         };
 
         if self.remaining > 0 {
@@ -1013,9 +1010,9 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
             demote_pos,
             demote_remaining,
             self.barrier,
-            self.peer,
+            peer,
         ) {
-            Ok(task) => self.client_status = ClientStatus::Demoted(task),
+            Ok(task) => self.client = BodyClient::CacheOnly(ClientEnd::Demoted(task)),
             Err(err) => {
                 self.abort_client(InternalError::io("prepare demoted delivery", err).into());
             }
@@ -1024,69 +1021,24 @@ impl<'a, S: CacheMode> BodyTransfer<'a, S> {
     }
 
     fn finish(mut self) -> BodyOutcome {
-        let client = match std::mem::replace(&mut self.client_status, ClientStatus::Absent) {
-            ClientStatus::Active(_) => ClientEnd::Served,
-            ClientStatus::Absent => ClientEnd::Absent,
-            ClientStatus::Aborted(reported) => ClientEnd::Aborted(reported),
-            // Every loop adjudicates a `DemoteRequested` on the iteration
-            // that raised it, so a body cannot end in it -- and if one ever
-            // did, the bytes it still owes would have no sender: a short
-            // response, concluded like any other.
-            ClientStatus::DemoteRequested { client, trigger: _ } => {
-                shutdown_client_write(client);
-                ClientEnd::Aborted(
-                    self.conclude_delivery(
-                        InternalError::invalid(
-                            "splice body loop",
-                            "the body ended with a demotion still unadjudicated",
-                        )
-                        .into(),
-                    ),
+        debug_assert_eq!(self.remaining, 0, "the body loop runs to exhaustion");
+        if self.client_remaining != 0 && matches!(self.client, BodyClient::Attached(..)) {
+            self.abort_client(
+                InternalError::invalid(
+                    "splice body loop",
+                    "the body ended with unsent client bytes",
                 )
-            }
-            ClientStatus::Demoted(handle) => ClientEnd::Demoted(handle),
-        };
-        let Self {
-            counter: _counter,
-            cache: _,
-            barrier: _,
-            rate_checker: _,
-            client_rate_checker: _,
-            demotion_floor: _,
-            remaining,
-            client_status: _,
-            bytes_done: _,
-            client_file_pos: _,
-            client_remaining,
-            range_filter,
-            peer: _,
-        } = self;
-        debug_assert_eq!(
-            remaining, 0,
-            "the body loop runs until the body is exhausted"
-        );
+                .into(),
+            );
+        }
         BodyOutcome {
-            client,
-            client_bytes: range_filter.send - client_remaining,
+            client: self.client.settled(),
+            client_bytes: self.range_filter.send - self.client_remaining,
         }
     }
 }
 
 impl BodyTransfer<'_, SplicePipes> {
-    /// End the client's delivery partway through a teed batch and drop the
-    /// duplicate it will no longer take; the cache keeps its copy.
-    async fn abort_client_mid_tee(
-        &mut self,
-        failure: DeliveryFailure,
-    ) -> Result<(), DownloadFailure> {
-        self.abort_client(failure);
-        self.cache
-            .pipes_mut()
-            .discard_duplicate()
-            .await
-            .map_err(internal_io)
-    }
-
     async fn write_through(&mut self) -> Result<(), DownloadFailure> {
         let before = self.cache.position();
         self.cache.write_through().await?;
@@ -1146,24 +1098,10 @@ impl BodyTransfer<'_, SplicePipes> {
 /// On error the upstream is left mid-message (fewer than `content_length`
 /// bytes consumed), so its socket still holds undelivered bytes -- the caller
 /// drops the unfinished response, keeping the connection out of the pool.
-pub(super) async fn splice_proxy_body(
+async fn splice_proxy_body(
     mut xfer: BodyTransfer<'_, SplicePipes>,
     upstream: &TcpStream,
 ) -> Result<BodyOutcome, DownloadFailure> {
-    drive_batches(&mut xfer, upstream).await?;
-    xfer.flush().await?;
-    Ok(xfer.finish())
-}
-
-/// The batch loop of [`splice_proxy_body`]: pull a batch from upstream into
-/// `pipe_A`, fan it out, repeat until the body is exhausted.
-///
-/// Every failure returns straight out; the caller's [`CacheWriter::salvage`]
-/// lands whatever either pipe still holds.
-async fn drive_batches(
-    xfer: &mut BodyTransfer<'_, SplicePipes>,
-    upstream: &TcpStream,
-) -> Result<(), DownloadFailure> {
     let config = global_config();
 
     let range_filter = xfer.range_filter;
@@ -1284,15 +1222,15 @@ async fn drive_batches(
         );
 
         if xfer.batch_to_client(chunk.end, edge, in_range) {
-            tee_and_splice(xfer, got).await?;
-            xfer.maybe_demote()?;
+            tee_and_splice(&mut xfer, got).await?;
         } else {
             // Outside the client range, or no client to write: cache only.
             xfer.write_cache_only(got).await?;
         }
     }
 
-    Ok(())
+    xfer.flush().await?;
+    Ok(xfer.finish())
 }
 
 /// Write at the cache cursor without moving the open-file cursor shared with readers.
@@ -1334,25 +1272,10 @@ fn pwrite_all(file: &CacheFile, mut bytes: &[u8], mut offset: i64) -> std::io::R
 /// the batch is due, under the same policy as the zero-copy loop's `pipe_B`.
 ///
 /// Errors leave the upstream as [`splice_proxy_body`]'s do.
-pub(super) async fn splice_proxy_body_tls(
+async fn splice_proxy_body_tls(
     mut xfer: BodyTransfer<'_, CacheBatch<BufferSink>>,
     upstream: &mut UpstreamConn,
 ) -> Result<BodyOutcome, DownloadFailure> {
-    drive_reads(&mut xfer, upstream).await?;
-    xfer.flush().await?;
-    Ok(xfer.finish())
-}
-
-/// The read loop of [`splice_proxy_body_tls`]: accumulate a read into the
-/// batch buffer, land the batch when due, deliver the read to the client,
-/// repeat until the body is exhausted.
-///
-/// Every failure returns straight out, leaving the not-yet-written bytes in
-/// the batch for the caller's [`CacheWriter::salvage`].
-async fn drive_reads(
-    xfer: &mut BodyTransfer<'_, CacheBatch<BufferSink>>,
-    upstream: &mut UpstreamConn,
-) -> Result<(), DownloadFailure> {
     let config = global_config();
     let range_filter = xfer.range_filter;
 
@@ -1490,80 +1413,49 @@ async fn drive_reads(
 
         // Step 3: deliver the read. It stays in the buffer until the next
         // iteration, landed or not, so the delivery reads it in place.
-        let client_range = range_overlap(chunk.start, got, range_filter.skip, range_filter.send);
-        if let Some(client) = xfer.client_status.client_to_write()
-            && !client_range.is_empty()
-        {
+        let client_range = range_filter.indices(chunk.start, got);
+        if !client_range.is_empty() {
             let batched = start + client_range.start..start + client_range.end;
-            write_client_or_demote(xfer, client, batched).await?;
-            xfer.maybe_demote()?;
+            write_client_or_demote(&mut xfer, batched).await?;
         }
     }
 
-    Ok(())
+    xfer.flush().await?;
+    Ok(xfer.finish())
 }
 
 fn tls_premature_eof() -> DownloadFailure {
     UpstreamError::protocol("TLS upstream closed prematurely").into()
 }
 
-/// Write `batched`, a range of the userspace loop's batch buffer, to the
-/// client with rate checking, translating client failures into
-/// [`ClientStatus`] transitions instead of hard errors: a slow or gone client
-/// must not abort the download (late joiners depend on it).
-///
-/// A client rate-check trip after progress leaves `DemoteRequested` (the
-/// caller adjudicates via [`BodyTransfer::maybe_demote`]); every client
-/// failure goes through [`BodyTransfer::abort_client`] and leaves `Aborted`,
-/// so the download continues cache-only. The only error returned is a cache
-/// failure from one of the two [`CacheBatch`] flush points in here: before
-/// parking on a back-pressuring client, and before a demotion hand-off,
-/// whose file-serve task reads the partial from `client_file_pos`.
-///
-/// The range is read in place on every write attempt: the delivery flushes
-/// the batch, which borrows the buffer, so it cannot hold a slice of it
-/// across one.
-async fn write_client_or_demote<'a>(
-    xfer: &mut BodyTransfer<'a, CacheBatch<BufferSink>>,
-    client: &'a TcpStream,
-    batched: Range<usize>,
+/// Deliver a read in place. A flush temporarily transfers ownership of the
+/// buffer to a blocking job, so borrow the unsent slice anew on each attempt.
+async fn write_client_or_demote(
+    xfer: &mut BodyTransfer<'_, CacheBatch<BufferSink>>,
+    mut batched: Range<usize>,
 ) -> Result<(), DownloadFailure> {
-    let mut written = 0;
-    while written < batched.len() {
-        let unsent = &xfer.cache.buffer().sink.buf[batched.start + written..batched.end];
+    while !batched.is_empty()
+        && let BodyClient::Attached(client, _) = xfer.client
+    {
+        let unsent = &xfer.cache.buffer().sink.buf[batched.clone()];
         match client.try_write(unsent) {
             Ok(0) => {
                 xfer.abort_client(
                     ClientError::io("write client body", ErrorKind::WriteZero.into()).into(),
                 );
-                return Ok(());
             }
             Ok(n) => {
-                written += n;
+                batched.start += n;
                 if let Some(trigger) = xfer.note_client_bytes(n) {
                     xfer.flush().await?;
-                    xfer.request_demote(client, trigger);
-                    return Ok(());
+                    return xfer.demote(trigger);
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                // Nothing grows the partial while this task waits here, so a
-                // slow client would otherwise throttle every other reader.
-                xfer.flush().await?;
-                if let Err(err) = wait_writable_rated(
-                    client,
-                    &mut xfer.client_rate_checker,
-                    global_config().http_timeout,
-                )
-                .await
-                {
-                    xfer.abort_client(err.into());
-                    return Ok(());
-                }
+                xfer.wait_for_client(client).await?;
             }
             Err(err) => {
                 xfer.abort_client(ClientError::io("splice client write", err).into());
-                return Ok(());
             }
         }
     }
@@ -1585,7 +1477,7 @@ fn spawn_file_serve(
     content_start: u64,
     content_length: u64,
     barrier: &DownloadBarrier,
-    peer: Option<ClientInfo>,
+    peer: ClientInfo,
 ) -> std::io::Result<DemotedDelivery> {
     // The duplicate shares the Tokio socket's nonblocking flag.
     let client = TcpStream::from_std(client.as_fd().try_clone_to_owned()?.into())?;
@@ -1627,7 +1519,7 @@ fn spawn_file_serve(
                 // The connection task still owns the original descriptor while
                 // it fills the cache. Dropping this task's dup alone sends no FIN.
                 shutdown_client_write(&client);
-                DeliveryEnd::Aborted(failure.conclude(peer.as_ref(), format_args!(
+                DeliveryEnd::Aborted(failure.conclude(Some(&peer), format_args!(
                     "splice proxy: demoted client delivery of {cache_path} stopped at cache offset {}; the client did not get the full body",
                     content_start + transferred,
                 )))
@@ -1648,7 +1540,7 @@ enum PipeHead {
 /// `duplicate` tees them; `send_to_client` and `discard_duplicate` retire only
 /// that duplicated head. Failure recovery first lands B, discards A's copies,
 /// then lands its unique tail, including a tail behind a partial tee.
-pub(super) struct SplicePipes {
+struct SplicePipes {
     upstream_tx: pipe::Sender,
     upstream_rx: pipe::Receiver,
     upstream_fd: Arc<OwnedFd>,
@@ -1832,7 +1724,7 @@ impl SplicePipes {
 /// `pending` is a heuristic for that policy, never a splice count: the
 /// pipe drains empty the pipe whatever it says, so a drift could only
 /// mis-time a flush, not wedge one.
-pub(super) struct CacheBatch<S> {
+struct CacheBatch<S> {
     sink: S,
     /// Bytes queued since the last flush.
     pending: usize,
@@ -1916,7 +1808,7 @@ impl PipeSink {
 /// bytes before `landed` are in the cache file, the rest are the batch.
 /// Landed bytes stay until [`Self::recycle`], because a delivery may still
 /// be reading them: the client is written from the buffer in place.
-pub(super) struct BufferSink {
+struct BufferSink {
     buf: Vec<u8>,
     landed: usize,
 }
@@ -1961,243 +1853,92 @@ impl BufferSink {
     }
 }
 
-/// Status of the first (splice) client after a tee+splice iteration.
-///
-/// The socket lives in the two variants that still own one, so "is there a
-/// client to write to" and "where is it" are one question -- answered by
-/// [`Self::client_to_write`], the only way to reach the socket at all.
-enum ClientStatus<'a> {
-    /// Client is still connected and receiving data at acceptable speed.
-    Active(&'a TcpStream),
-    /// No client was ever attached (parallel-hack nudge): cache-only from
-    /// the first byte. Unlike [`Self::Aborted`] there is no metric and
-    /// no log line -- nothing was lost -- and the transfer ends as
-    /// [`ClientEnd::Absent`], not [`ClientEnd::Aborted`].
-    Absent,
-    /// The delivery ended mid-transfer; its failure is concluded.
-    Aborted(ReportedDelivery),
-    /// A client checker (`trigger`) asked for a demotion and the teed bytes
-    /// still in `pipe_A` have been drained; `BodyTransfer::maybe_demote`
-    /// adjudicates.
-    DemoteRequested {
-        /// The socket the spawned file-serve task takes over.
-        client: &'a TcpStream,
-        /// Which client checker asked for the demotion, for its log line.
-        trigger: DemoteTrigger,
-    },
-    /// A file-serve task has been spawned and is now responsible for the
-    /// client; the loop carries on cache-only.
-    Demoted(DemotedDelivery),
-}
-
-impl<'a> ClientStatus<'a> {
-    /// The socket this transfer may still write body bytes to.  `None`
-    /// once the client is absent, gone, or owned by a file-serve task --
-    /// all of which mean "carry on cache-only".
-    const fn client_to_write(&self) -> Option<&'a TcpStream> {
-        // `DemoteRequested` still holds the socket, but the bytes it owes are
-        // the file-serve task's to send once `maybe_demote` hands it over;
-        // every other non-`Active` state has nothing attached at all.
-        match self {
-            Self::Active(client) => Some(client),
-            Self::Absent | Self::Aborted(_) | Self::DemoteRequested { .. } | Self::Demoted(_) => {
-                None
+/// Duplicate the next part of the batch into the cache pipe. Only this
+/// loop drains it, so waiting for space in a nonempty pipe could deadlock.
+/// This also handles a pipe smaller than the requested batch size.
+async fn tee_to_cache(
+    xfer: &mut BodyTransfer<'_, SplicePipes>,
+    remaining: usize,
+) -> Result<usize, DownloadFailure> {
+    loop {
+        match xfer.cache.pipes_mut().duplicate(remaining) {
+            Ok(0) => {
+                return Err(internal_io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "tee returned 0",
+                )));
             }
+            Ok(n) => return Ok(n),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(nix::errno::Errno::EAGAIN) if !xfer.cache.batch().is_empty() => {
+                xfer.flush().await?;
+            }
+            Err(nix::errno::Errno::EAGAIN) => {
+                let pipes = xfer.cache.pipes();
+                clear_pipe_readable_cache(&pipes.upstream_rx);
+                clear_pipe_writable_cache(&pipes.cache.sink.tx);
+                tokio::select! {
+                    r = pipes.upstream_rx.readable() => r.map_err(internal_io)?,
+                    w = pipes.cache.sink.tx.writable() => w.map_err(internal_io)?,
+                }
+            }
+            Err(err) => return Err(internal_io(errno_to_io_error(err, "tee failed"))),
         }
     }
 }
 
-/// Shared tee+splice fan-out: consume `got` bytes from `pipe_A`, duplicate to `pipe_B`,
-/// splice `pipe_A→client` and, once the batch is due, `pipe_B→cache`.
-///
-/// If the client disconnects mid-transfer, the function continues to drain `pipe_A` and
-/// write to the cache file so concurrent clients can still complete. A
-/// tripped client checker leaves `ClientStatus::DemoteRequested` for
-/// [`BodyTransfer::maybe_demote`].
+/// Tee each part of the batch into the cache before splicing it to the client.
+/// If delivery stops, discard only the duplicate head and cache the unique tail.
 async fn tee_and_splice(
     xfer: &mut BodyTransfer<'_, SplicePipes>,
-    got: usize,
+    mut remaining: usize,
 ) -> Result<(), DownloadFailure> {
-    let mut remaining = got;
-
     while remaining > 0 {
-        if let Some(client) = xfer.client_status.client_to_write() {
-            // Step 2: tee pipe_A → pipe_B (duplicates without consuming from pipe_A)
-            // Same optimistic-then-park pattern as Step 1: try tee first and
-            // only `select!`-park on EAGAIN, after clearing both caches.
-            let teed: usize = loop {
-                let res = xfer.cache.pipes_mut().duplicate(remaining);
+        let teed = tee_to_cache(xfer, remaining).await?;
+        remaining -= teed;
+        xfer.flush_if_due().await?;
 
-                let _: Never = match res {
-                    Ok(0) => {
-                        return Err(internal_io(std::io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            "tee returned 0",
-                        )));
-                    }
-                    Ok(n) => break n,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    // `pipe_B` is full: nothing but this loop drains it, so
-                    // parking on its writability would hang. This is also the
-                    // path that keeps the batch correct when `F_SETPIPE_SZ`
-                    // failed and the pipe is smaller than
-                    // `CacheBatch::FLUSH_THRESHOLD`.
-                    Err(nix::errno::Errno::EAGAIN) if !xfer.cache.batch().is_empty() => {
-                        xfer.flush().await?;
+        // Pipe A already holds these bytes. Only the socket can stall.
+        while xfer.cache.pipes().has_duplicate()
+            && let BodyClient::Attached(client, _) = xfer.client
+        {
+            let result = raw_socket_io(client, Interest::WRITABLE, || {
+                xfer.cache.pipes_mut().send_to_client(client, usize::MAX)
+            });
+            match result {
+                Ok(0) => xfer.abort_client(zero_client_splice_failure()),
+                Ok(n) => {
+                    let Some(trigger) = xfer.note_client_bytes(n) else {
                         continue;
-                    }
-                    Err(nix::errno::Errno::EAGAIN) => {
-                        clear_pipe_readable_cache(&xfer.cache.pipes().upstream_rx);
-                        clear_pipe_writable_cache(&xfer.cache.batch().sink.tx);
-                        tokio::select! {
-                            r = xfer.cache.pipes().upstream_rx.readable() => r.map_err(internal_io)?,
-                            w = xfer.cache.batch().sink.tx.writable() => w.map_err(internal_io)?,
-                        }
-                        continue;
-                    }
-                    Err(err) => {
-                        return Err(internal_io(errno_to_io_error(err, "tee failed")));
-                    }
-                };
-            };
-
-            // Step 3: hand the teed bytes to the cache batch, which drains
-            // `pipe_B` to the file once the batch is due (see [`CacheBatch`]).
-            // A due batch is written before the client splice below, so
-            // concurrent clients still see progress without being gated on a
-            // potentially slow first client.
-            xfer.flush_if_due().await?;
-
-            // Step 4: splice pipe_A → client (may be slow, but no longer blocks cache)
-            // pipe_A always has data on entry (just filled by tee), so try the
-            // splice optimistically and only park on EAGAIN. This keeps
-            // `wait_writable_rated`'s rc.add(0) ticks and http_timeout intact
-            // — they only run when the client is actually back-pressuring,
-            // not on every busy iteration where pipe-readable would otherwise
-            // win the `select!` race and cancel them mid-flight.
-            while xfer.cache.pipes().has_duplicate() {
-                let result = raw_socket_io(client, Interest::WRITABLE, || {
-                    xfer.cache.pipes_mut().send_to_client(client, usize::MAX)
-                });
-
-                let _: Never = match result {
-                    Ok(0) => {
-                        xfer.abort_client_mid_tee(zero_client_splice_failure())
-                            .await?;
-                        break;
-                    }
-                    Ok(n) => {
-                        if let Some(trigger) = xfer.note_client_bytes(n) {
-                            // A client checker tripped: discard the remaining
-                            // teed bytes (the cache already has them) and
-                            // hand off to the caller's `maybe_demote`.
-                            xfer.cache
-                                .pipes_mut()
-                                .discard_duplicate()
-                                .await
-                                .map_err(internal_io)?;
-
-                            // The file-serve task the caller may spawn
-                            // takes over from `client_file_pos` by reading
-                            // the partial file, so every byte delivered so
-                            // far has to be on disk first.
-                            xfer.flush().await?;
-                            xfer.request_demote(client, trigger);
-                            break;
-                        }
-
-                        continue;
-                    }
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(nix::errno::Errno::EAGAIN) => {
-                        // About to park on a back-pressuring client. Land the
-                        // batch first: a joiner reads the partial file, and
-                        // nothing else grows it while this task waits here, so
-                        // deferring would let one slow client throttle every
-                        // other reader until it recovers, times out or is
-                        // demoted. Parking on *upstream* is deliberately not a
-                        // flush point -- see [`CacheBatch`]. A wakeup from the
-                        // client draining during the flush stays cached:
-                        // `raw_socket_io` cleared the cache at the EAGAIN, not
-                        // after the flush. Waiting on the client alone
-                        // suffices: `pipe_A` already holds the bytes and only
-                        // this task writes to it.
-                        xfer.flush().await?;
-                        if let Err(err) = wait_writable_rated(
-                            client,
-                            &mut xfer.client_rate_checker,
-                            global_config().http_timeout,
-                        )
+                    };
+                    // The file-serve task reads from the first unsent byte.
+                    // Land the tee and queue any unteed tail before handing off.
+                    xfer.cache
+                        .pipes_mut()
+                        .discard_duplicate()
                         .await
-                        {
-                            xfer.abort_client_mid_tee(err.into()).await?;
-                            break;
-                        }
-                        continue;
+                        .map_err(internal_io)?;
+                    xfer.flush().await?;
+                    if remaining > 0 {
+                        xfer.write_cache_only(remaining).await?;
                     }
-                    Err(err) => {
-                        xfer.abort_client_mid_tee(client_splice_failure(err))
-                            .await?;
-                        break;
-                    }
-                };
+                    return xfer.demote(trigger);
+                }
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(nix::errno::Errno::EAGAIN) => xfer.wait_for_client(client).await?,
+                Err(err) => xfer.abort_client(client_splice_failure(err)),
             }
-
-            remaining = remaining
-                .checked_sub(teed)
-                .expect("splice should not return more than requested");
-        } else {
-            // Client is absent, gone or demoted — cache only (no tee
-            // needed). The batch's `remaining` bytes are all `pipe_A` holds.
-            xfer.write_cache_only(remaining).await?;
-            remaining = 0;
+        }
+        if matches!(xfer.client, BodyClient::CacheOnly(_)) {
+            xfer.cache
+                .pipes_mut()
+                .discard_duplicate()
+                .await
+                .map_err(internal_io)?;
+            return xfer.write_cache_only(remaining).await;
         }
     }
-
     Ok(())
-}
-
-/// Return the sub-slice of `buf` (which represents file bytes at
-/// `[buf_file_start, buf_file_start + buf.len())`) that overlaps the client
-/// range `[range_start, range_start + range_len)`.
-#[must_use]
-pub(super) fn range_slice(
-    buf: &[u8],
-    buf_file_start: u64,
-    range_start: u64,
-    range_len: u64,
-) -> &[u8] {
-    &buf[range_overlap(buf_file_start, buf.len(), range_start, range_len)]
-}
-
-/// The index range within a buffer of `buf_len` bytes at file offset
-/// `buf_file_start` that overlaps the client range `[range_start,
-/// range_start + range_len)`; empty when they do not overlap.
-#[must_use]
-fn range_overlap(
-    buf_file_start: u64,
-    buf_len: usize,
-    range_start: u64,
-    range_len: u64,
-) -> Range<usize> {
-    let buf_end = buf_file_start + buf_len as u64;
-    let range_end = range_start + range_len;
-    let overlap_start = buf_file_start.max(range_start);
-    let overlap_end = buf_end.min(range_end);
-    if overlap_start >= overlap_end {
-        return 0..0;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "overlap offsets are bounded by buf_len which fits in usize"
-    )]
-    let local_start = (overlap_start - buf_file_start) as usize;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "overlap offsets are bounded by buf_len which fits in usize"
-    )]
-    let local_end = (overlap_end - buf_file_start) as usize;
-    local_start..local_end
 }
 
 /// Splice everything a pipe holds into the cache file at `offset`, and
@@ -2291,7 +2032,8 @@ mod tests {
             std::fs::rename(&scratch.path, scratch.path.with_extension("complete")).unwrap();
             std::fs::write(&scratch.path, b"wrong contents").unwrap();
             let (peer, client) = connected_tcp_pair().await;
-            let delivery = spawn_file_serve(&client, &writer, 7, 6, &barrier, None).unwrap();
+            let delivery =
+                spawn_file_serve(&client, &writer, 7, 6, &barrier, local_client()).unwrap();
             drop(client);
             let (file, _) = writer.finish().await.unwrap().into_parts();
             drop(barrier);
@@ -2329,7 +2071,7 @@ mod tests {
         std::fs::remove_file(&*path).unwrap();
         path.defuse();
         let (peer, client) = connected_tcp_pair().await;
-        let delivery = spawn_file_serve(&client, &writer, 7, 6, &barrier, None).unwrap();
+        let delivery = spawn_file_serve(&client, &writer, 7, 6, &barrier, local_client()).unwrap();
         drop(client);
         // The reader has started sending from the unlinked inode and still
         // needs three bytes that the producer has yet to write.
@@ -2684,32 +2426,24 @@ mod tests {
             None,
             &config,
         );
-        assert!(matches!(xfer.client_status, ClientStatus::Active(_)));
+        assert!(matches!(xfer.client, BodyClient::Attached(..)));
         assert_eq!(xfer.note_chunk(1), 0..1);
         assert!(xfer.check_upstream_rate().is_err(), "the window is armed");
 
         let mut starved = RateChecker::with_timeframe(nonzero!(1_000_000), nonzero!(1));
         starved.add(0);
         let trigger = DemoteTrigger::MinRate(starved.check_fail().expect("0 B in a 1 s window"));
-        xfer.request_demote(&client, trigger);
         assert_eq!(xfer.client_file_pos, 9);
         assert_eq!(xfer.client_remaining, 1);
-        assert!(xfer.client_status.client_to_write().is_none());
         let err = xfer
-            .maybe_demote()
+            .demote(trigger)
             .expect_err("a starved upstream must win over the demote");
         assert!(
             matches!(err, DownloadFailure::Upstream(ref upstream) if upstream.is_rate()),
             "the typed upstream-rate failure surfaces: {err:?}"
         );
         assert!(
-            matches!(
-                xfer.client_status,
-                ClientStatus::DemoteRequested {
-                    client: _,
-                    trigger: DemoteTrigger::MinRate(_),
-                }
-            ),
+            matches!(xfer.client, BodyClient::Attached(..)),
             "no file-serve task may have been spawned"
         );
         assert!(
@@ -2725,15 +2459,13 @@ mod tests {
                 ClientEnd::Aborted(ref reported)
                     if matches!(reported.get(), DeliveryFailure::Internal(_))
             ),
-            "an unadjudicated demote is a short response"
+            "a client still owed bytes cannot finish as served"
         );
         assert_eq!(outcome.client_bytes, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn resumed_prefix_uses_original_descriptor_and_preserves_cursor() {
-        use crate::cache_conditional::ServeParams;
-
         install_runtime_details();
         let details = connection_details("writer.deb");
         for replace in [false, true] {
@@ -2758,7 +2490,7 @@ mod tests {
                     BodyClient::Attached(&client, local_client()),
                     &details,
                     writer.file(),
-                    &range,
+                    SpliceRangeFilter::from(&range),
                     6,
                 )
                 .await;
@@ -2779,28 +2511,81 @@ mod tests {
         }
     }
 
+    /// Both transports must consume exactly one body and cache all of it,
+    /// even if the socket fails at the first in-range byte.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn body_loops_cache_the_whole_range_request_even_after_client_loss() {
+        use tokio::io::AsyncWriteExt as _;
+
+        install_runtime_details();
+        for buffered in [false, true] {
+            for disconnect in [false, true] {
+                let scratch = ScratchFile::new();
+                let mut barrier = cache_barrier(&scratch.path).await;
+                let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
+                let (mut origin, upstream) = connected_tcp_pair().await;
+                origin.write_all(b"abCDEFgh!").await.unwrap();
+                drop(origin);
+                let mut upstream = UpstreamConn::Tcp(upstream);
+                let (mut peer, client) = connected_tcp_pair().await;
+                if disconnect {
+                    shutdown_client_write(&client);
+                }
+                let attached = BodyClient::Attached(&client, local_client());
+                let range = SpliceRangeFilter { skip: 2, send: 4 };
+                let outcome = if buffered {
+                    // Feed the userspace loop plaintext, as a TLS stream would.
+                    let xfer = BodyTransfer::new(
+                        attached,
+                        writer.install_buffer(8).unwrap(),
+                        &mut barrier,
+                        range,
+                        8,
+                        None,
+                        global_config(),
+                    );
+                    splice_proxy_body_tls(xfer, &mut upstream).await
+                } else {
+                    writer
+                        .transfer(&mut upstream, &mut barrier, attached, range, 8, None)
+                        .await
+                }
+                .unwrap();
+                drop(client);
+                let mut delivered = Vec::new();
+                peer.read_to_end(&mut delivered).await.unwrap();
+                if disconnect {
+                    assert!(matches!(outcome.client, ClientEnd::Aborted(_)));
+                    assert_eq!(delivered, b"");
+                } else {
+                    assert!(matches!(outcome.client, ClientEnd::Served));
+                    assert_eq!(delivered, b"CDEF");
+                }
+                assert_eq!(outcome.client_bytes, delivered.len() as u64);
+                assert_eq!(std::fs::read(&scratch.path).unwrap(), b"abCDEFgh");
+                assert_eq!(upstream.read_u8().await.unwrap(), b'!');
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn successful_demotion_serves_only_the_remaining_range_after_client_progress() {
         use crate::nonzero;
-        use tokio::io::AsyncWriteExt as _;
 
         install_runtime_details();
         let scratch = ScratchFile::new();
         std::fs::write(&scratch.path, b"resume-").unwrap();
         let mut barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 7, None, &barrier, &scratch.path);
-        let (mut peer, mut client) = connected_tcp_pair().await;
-        client.write_all(b"sent").await.unwrap();
-        let mut delivered = [0; 4];
-        peer.read_exact(&mut delivered).await.unwrap();
-        assert_eq!(&delivered, b"sent");
+        let (mut peer, client) = connected_tcp_pair().await;
+        client.writable().await.unwrap();
 
         let mut config = crate::config::Config::default();
         config.min_download_rate = Some(nonzero!(10));
         config.rate_check_timeframe = nonzero!(1);
         let mut xfer = BodyTransfer::new(
             BodyClient::Attached(&client, local_client()),
-            writer.install_pipes().unwrap(),
+            writer.install_buffer(20).unwrap(),
             &mut barrier,
             SpliceRangeFilter { skip: 2, send: 10 },
             20,
@@ -2808,19 +2593,19 @@ mod tests {
             &config,
         );
         // The range excludes both "xx" and "-outside" from the resumed body.
-        accumulate(xfer.cache.pipes_mut(), b"xxsentsuffix-outside");
-        xfer.write_cache_only(20).await.unwrap();
+        let batch = xfer.cache.buffer_mut();
+        batch.sink.buf.extend_from_slice(b"xxsentsuffix-outside");
+        batch.queue(20);
         assert_eq!(xfer.note_chunk(20), 0..20);
-        let trigger = xfer
-            .note_client_bytes(4)
-            .expect("4 client bytes fall below the 10 B/s floor");
-        assert_eq!(xfer.client_file_pos, 13);
-        assert_eq!(xfer.client_remaining, 6);
         xfer.check_upstream_rate()
             .expect("20 upstream bytes exceed the 10 B/s floor");
-        xfer.request_demote(&client, trigger);
-        assert!(xfer.client_status.client_to_write().is_none());
-        xfer.maybe_demote().unwrap();
+
+        // A short write from the buffer trips the client checker. The
+        // handoff has to flush the batch before the file reader takes over.
+        write_client_or_demote(&mut xfer, 2..6).await.unwrap();
+        assert_eq!(xfer.client_file_pos, 13);
+        assert_eq!(xfer.client_remaining, 6);
+        assert_eq!(xfer.cache.position(), 27);
         assert!(xfer.counter.is_none(), "client accounting was handed off");
         let outcome = xfer.finish();
         assert_eq!(outcome.client_bytes, 4);
@@ -2830,6 +2615,9 @@ mod tests {
         drop(client);
 
         let _rename = barrier.begin_rename();
+        let mut delivered = [0; 4];
+        peer.read_exact(&mut delivered).await.unwrap();
+        assert_eq!(&delivered, b"sent");
         assert_demotion_suffix(handle, peer).await;
     }
 
@@ -2843,7 +2631,7 @@ mod tests {
         let scratch = ScratchFile::new();
         let mut barrier = cache_barrier(&scratch.path).await;
         let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
-        let (peer, client) = connected_tcp_pair().await;
+        let (mut peer, client) = connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
         config.min_download_rate = Some(nonzero!(1_000_000));
@@ -2857,26 +2645,34 @@ mod tests {
             None,
             &config,
         );
-        accumulate(xfer.cache.pipes_mut(), b"sentsuffix");
-        xfer.write_cache_only(10).await.unwrap();
-        xfer.flush().await.unwrap();
+        // A one-page cache pipe can only tee the first of these two pipe
+        // buffers. The client trips the rate checker after "sent", leaving
+        // a unique tail that must still land exactly once.
+        nix::fcntl::fcntl(
+            &xfer.cache.batch().sink.tx,
+            nix::fcntl::FcntlArg::F_SETPIPE_SZ(1),
+        )
+        .unwrap();
+        accumulate(xfer.cache.pipes_mut(), b"sent");
+        accumulate(xfer.cache.pipes_mut(), b"suffix");
         assert_eq!(xfer.note_chunk(10), 0..10);
         assert!(xfer.check_upstream_rate().is_err(), "the window is armed");
-        let trigger = xfer
-            .note_client_bytes(4)
-            .expect("4 client bytes fall below the minimum");
-        xfer.request_demote(&client, trigger);
-        xfer.maybe_demote()
+        tee_and_splice(&mut xfer, 10)
+            .await
             .expect("no upstream byte is left to be slow");
-
-        let delivery = match xfer.finish().client {
-            ClientEnd::Demoted(handle) => Some(handle),
-            ClientEnd::Served | ClientEnd::Absent | ClientEnd::Aborted(_) => None,
+        xfer.flush().await.unwrap();
+        let outcome = xfer.finish();
+        assert_eq!(outcome.client_bytes, 4);
+        assert_eq!(std::fs::read(&scratch.path).unwrap(), b"sentsuffix");
+        let ClientEnd::Demoted(handle) = outcome.client else {
+            unreachable!("the unsent bytes are the file-serve task's");
         };
-        let handle = delivery.expect("the unsent bytes are the file-serve task's");
         drop(client);
 
         let _rename = barrier.begin_rename();
+        let mut delivered = [0; 4];
+        peer.read_exact(&mut delivered).await.unwrap();
+        assert_eq!(&delivered, b"sent");
         assert_demotion_suffix(handle, peer).await;
     }
 
@@ -2983,7 +2779,7 @@ mod tests {
         let receiver = barrier.subscribe();
         let mut writer = CacheWriter::new(scratch.file, 7, None, &barrier, &scratch.path);
         let mut xfer = BodyTransfer::new(
-            BodyClient::Absent,
+            BodyClient::CacheOnly(ClientEnd::Absent),
             writer.install_pipes().unwrap(),
             &mut barrier,
             SpliceRangeFilter { skip: 0, send: 0 },
@@ -3014,7 +2810,7 @@ mod tests {
         let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
         let filter = SpliceRangeFilter { skip: 0, send: 0 };
         let mut xfer = BodyTransfer::new(
-            BodyClient::Absent,
+            BodyClient::CacheOnly(ClientEnd::Absent),
             writer.install_pipes().unwrap(),
             &mut barrier,
             filter,
@@ -3181,7 +2977,7 @@ mod tests {
         let mut stale_flushed = false;
         let mut landed_mid_buffer = 0;
         while sent < body.len() {
-            // The loop's make-room step, as in `drive_reads` -- skipped
+            // The loop's make-room step, as in `splice_proxy_body_tls` -- skipped
             // after a stale flush, which continues the accumulation instead.
             if view.buffer().sink.is_full() {
                 view.flush().await.unwrap();
@@ -3335,13 +3131,13 @@ mod tests {
         );
         assert!(!xfer.batch_to_client(2, 2, false), "before the range");
         assert!(xfer.batch_to_client(12, 12, true), "inside the range");
-        assert!(xfer.client_status.client_to_write().is_some());
+        assert!(matches!(xfer.client, BodyClient::Attached(..)));
 
         assert!(
             !xfer.batch_to_client(13, 12, true),
             "straddles the range end"
         );
-        assert!(xfer.client_status.client_to_write().is_none());
+        assert!(matches!(xfer.client, BodyClient::CacheOnly(_)));
         let outcome = xfer.finish();
         assert!(
             matches!(
@@ -3359,7 +3155,7 @@ mod tests {
         assert_eq!(rest, b"", "nothing more reaches the aborted client");
 
         let mut xfer = BodyTransfer::new(
-            BodyClient::Absent,
+            BodyClient::CacheOnly(ClientEnd::Absent),
             writer.install_buffer(0).unwrap(),
             &mut barrier,
             filter,
@@ -3430,7 +3226,7 @@ mod tests {
     }
 
     #[test]
-    fn range_slice_clips_a_chunk_to_the_client_range() {
+    fn range_filter_clips_a_chunk_to_the_client_range() {
         let buf: &[u8] = &[10, 20, 30, 40, 50];
         // (chunk, range start, range length, expected); every chunk starts at file offset 100.
         let cases: &[(&[u8], u64, u64, &[u8])] = &[
@@ -3451,7 +3247,11 @@ mod tests {
         ];
         for &(chunk, start, len, expected) in cases {
             assert_eq!(
-                range_slice(chunk, 100, start, len),
+                &chunk[SpliceRangeFilter {
+                    skip: start,
+                    send: len
+                }
+                .indices(100, chunk.len())],
                 expected,
                 "chunk {chunk:?}, range start {start}, length {len}"
             );

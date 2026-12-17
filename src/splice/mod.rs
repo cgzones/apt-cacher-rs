@@ -1,6 +1,6 @@
 //! Splice-based upstream proxy for the sendfile backend: connects to the
 //! mirror (HTTP or HTTPS), moves the response body to the client socket via
-//! tee+splice fan-out while caching it to disk, and commits the download
+//! pipes or a userspace buffer while caching it to disk, and commits the download
 //! through `RenameBarrier` -- the `Download -> Verifying` flip on the
 //! connection task, everything with I/O in it on a task of its own
 //! ([`commit::CommitTail`]), so the connection returns to its request loop
@@ -56,7 +56,7 @@ use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
 use crate::cache_quota::QuotaExceeded;
 use crate::error::ErrorReport;
 use crate::fs_open::{CacheFile, RegularCacheFile, regular_file_metadata_typed};
-use crate::guards::{Consequence, DownloadBarrier, InitBarrier};
+use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
 use crate::humanfmt::HumanFmt;
@@ -98,10 +98,7 @@ use acquire::{
     warn_upstream_reject,
 };
 pub(crate) use body::DrainedCacheWriter;
-use body::{
-    BodyClient, BodyOutcome, BodyTransfer, CacheWriter, ClientEnd, SpliceRangeFilter, range_slice,
-    shutdown_client_write, splice_proxy_body, splice_proxy_body_tls,
-};
+use body::{BodyClient, CacheWriter, ClientEnd, SpliceRangeFilter, shutdown_client_write};
 use commit::{CompletionBytes, Served};
 use detached::DetachedDownload;
 use http::{UpstreamRequest, UpstreamResponse};
@@ -257,7 +254,7 @@ async fn write_splice_response_headers(
         &conn_details.debname,
     );
     // Bump once per splice-served response, regardless of whether the body
-    // ends up flowing through `splice_proxy_body{,_tls}`, the body-prefix
+    // ends up flowing through a body loop, the body-prefix
     // direct write, or the buffered volatile write.
     metrics::REQUESTS_SPLICE.increment();
     let t_client_first = PreciseInstant::now();
@@ -301,44 +298,6 @@ struct CacheTarget {
     /// The validators the response head carries and a client `If-Range` is
     /// resolved against.
     validators: HeadValidators,
-}
-
-impl CacheTarget {
-    /// Run `work` on the writer under the download runner (`DownloadBarrier::run`),
-    /// which owns the barrier while `work` borrows it and the writer. A
-    /// failure is concluded by the runner first; only then are the bytes
-    /// already received but not yet in the file salvaged
-    /// ([`CacheWriter::salvage`]). The failed download publishes the failure
-    /// and hands any resumable prefix to a background sync.
-    async fn run<T>(
-        self,
-        consequence: Consequence,
-        work: impl AsyncFnOnce(&mut CacheWriter, &mut DownloadBarrier) -> Result<T, DownloadFailure>,
-    ) -> Result<(Self, T), ReportedDownloadFailure> {
-        let Self {
-            mut writer,
-            dbarrier,
-            dest_path,
-            validators,
-        } = self;
-        match dbarrier
-            .run(consequence, async |barrier| {
-                work(&mut writer, barrier).await
-            })
-            .await
-        {
-            Ok((dbarrier, value)) => Ok((
-                Self {
-                    writer,
-                    dbarrier,
-                    dest_path,
-                    validators,
-                },
-                value,
-            )),
-            Err(failed) => Err(failed.salvage(writer.salvage()).await),
-        }
-    }
 }
 
 /// The validators of a splice-served head: the download's settled metadata
@@ -934,10 +893,11 @@ fn lost_prefix_client(
     failure: impl EndsDelivery,
 ) -> BodyClient<'static> {
     shutdown_client_write(client);
-    BodyClient::Aborted(failure.conclude(Some(&conn_details.client), format_args!(
+    let reported = failure.conclude(Some(&conn_details.client), format_args!(
         "splice proxy: failed to write {phase} to client {} for {} from mirror {}; continuing cache-only",
         conn_details.client, conn_details.debname, conn_details.mirror,
-    )))
+    ));
+    BodyClient::CacheOnly(ClientEnd::Aborted(reported))
 }
 
 /// Send the overlap of the existing partial with the requested range. A
@@ -948,24 +908,17 @@ async fn send_resumed_prefix<'a>(
     client: BodyClient<'a>,
     conn_details: &ConnectionDetails,
     partial_reader: &CacheFile,
-    range_plan: &ServeParams,
+    range: SpliceRangeFilter,
     resume_offset: u64,
 ) -> (BodyClient<'a>, u64) {
     let BodyClient::Attached(client_stream, _peer) = client else {
         return (client, 0);
     };
-    let send_start = range_plan.content_start().min(resume_offset);
-    let send_end = range_plan.content_end().min(resume_offset);
-    if send_end <= send_start {
+    let SpliceRangeFilter { skip, send } = range.within(0, resume_offset);
+    if send == 0 {
         return (client, 0);
     }
-    let outcome = async_sendfile(
-        client_stream,
-        partial_reader,
-        send_start,
-        send_end - send_start,
-    )
-    .await;
+    let outcome = async_sendfile(client_stream, partial_reader, skip, send).await;
     match outcome.end {
         DeliveryEnd::Complete => (client, outcome.transferred),
         DeliveryEnd::Aborted(failure) => (
@@ -975,23 +928,25 @@ async fn send_resumed_prefix<'a>(
     }
 }
 
-/// Land a prefix or a buffered volatile body under the download runner.
+/// A prefix or buffered volatile body has no pending batch to salvage.
 async fn cache_body_bytes(
-    target: CacheTarget,
+    mut target: CacheTarget,
     body: Bytes,
     consequence: Consequence,
 ) -> Result<CacheTarget, ReportedDownloadFailure> {
     let len = body.len();
-    if len == 0 {
-        return Ok(target);
+    if len != 0 {
+        let (barrier, ()) = target
+            .dbarrier
+            .run(consequence, async |barrier| {
+                target.writer.write_owned(body).await?;
+                barrier.ping_batched(len as u64);
+                Ok(())
+            })
+            .await
+            .map_err(FailedDownload::into_reported)?;
+        target.dbarrier = barrier;
     }
-    let (target, ()) = target
-        .run(consequence, async |writer, barrier| {
-            writer.write_owned(body).await?;
-            barrier.ping_batched(len as u64);
-            Ok(())
-        })
-        .await?;
     Ok(target)
 }
 
@@ -1002,7 +957,7 @@ async fn write_body_prefix<'a>(
     conn_details: &ConnectionDetails,
     target: CacheTarget,
     body_prefix: Bytes,
-    range_plan: &ServeParams,
+    range: SpliceRangeFilter,
     resume_offset: u64,
     rates: &mut RateTimestamps,
 ) -> Result<(CacheTarget, BodyClient<'a>), SpliceProxyError> {
@@ -1012,12 +967,7 @@ async fn write_body_prefix<'a>(
     let BodyClient::Attached(client_stream, _peer) = client else {
         return Ok((target, client));
     };
-    let client_slice = range_slice(
-        &body_prefix,
-        resume_offset,
-        range_plan.content_start(),
-        range_plan.content_length(),
-    );
+    let client_slice = &body_prefix[range.indices(resume_offset, body_prefix.len())];
     if !client_slice.is_empty() {
         // The loop's `BodyTransfer` binds its own once it starts; a body that
         // fits the prefix never reaches it.
@@ -1033,117 +983,75 @@ async fn write_body_prefix<'a>(
     Ok((target, client))
 }
 
-/// A completed body transfer ([`transfer_body`]): [`body::BodyOutcome`] with
-/// the owning target and the delivered byte count folded into the rate timestamps.
+/// The upstream can return to the pool once the whole body is on disk.
 struct BodyTransferred {
     target: CacheTarget,
-    /// How the client came out of the body; a demoted one's handle rides in
-    /// here and is settled by `commit::ClientSettlement::settle`.
+    upstream: ResponseBody,
     client: ClientEnd,
 }
 
-/// Transfer the remaining `splice_count` body bytes after the prefix:
-/// zero-copy `splice(2)` for a plain-TCP upstream, userspace read
-/// plus tee+splice fan-out for userspace TLS. Both rate windows end here
-/// when the loop ran.
-///
-/// `client` is [`BodyClient::Absent`] for the client-less detached download,
-/// which also passes a zero-length `range_plan` so the loops run cache-only,
-/// and [`BodyClient::Aborted`] when the prefix write already failed;
-/// `consequence` follows the same split, ending the reported failure's line.
-/// `mirror_peak` is the mirror's peak throughput, the reference of an
-/// attached client's demotion floor (`body::DemotionFloor`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the drive's per-download state, each owned elsewhere"
-)]
+/// Stream the body after the prefixes. Only success hands the upstream
+/// connection back to the caller.
 async fn transfer_body(
-    upstream: &mut Option<ResponseBody>,
+    mut upstream: ResponseBody,
     client: BodyClient<'_>,
-    target: CacheTarget,
+    mut target: CacheTarget,
     splice_count: u64,
-    range_plan: &ServeParams,
+    range: SpliceRangeFilter,
     mirror_peak: Option<NonZero<u64>>,
     rates: &mut RateTimestamps,
-    consequence: Consequence,
 ) -> Result<BodyTransferred, ReportedDownloadFailure> {
     if splice_count == 0 {
         return Ok(BodyTransferred {
             target,
+            upstream,
             client: client.settled(),
         });
     }
 
-    // Clamp the client's range to the splice region: whatever part of it
-    // lies before `splice_file_start` already went out with the prefixes.
-    let splice_file_start = target.writer.position();
-    let client_range_end = range_plan.content_end();
-    let splice_file_end = splice_file_start + splice_count;
-    let client_skip = range_plan.content_start().saturating_sub(splice_file_start);
-    let client_send = client_range_end
-        .min(splice_file_end)
-        .saturating_sub(splice_file_start + client_skip);
-    let range_filter = SpliceRangeFilter {
-        skip: client_skip,
-        send: client_send,
+    let consequence = match client {
+        BodyClient::CacheOnly(ClientEnd::Absent) => Consequence::Abandon,
+        BodyClient::Attached(..) | BodyClient::CacheOnly(_) => Consequence::CloseConnection,
     };
-
-    // Close a failed upstream response before the runner salvages the
-    // partial and releases the upstream slot.
-    let (
-        target,
-        BodyOutcome {
-            client,
-            client_bytes,
-        },
-    ) = target
-        .run(consequence, async |writer, barrier| {
-            async {
-                let upstream = upstream.as_mut().expect("response for this body transfer");
-                let config = global_config();
-                if let Some(tcp) = upstream.zero_copy() {
-                    let xfer = BodyTransfer::new(
-                        client,
-                        writer.install_pipes()?,
-                        barrier,
-                        range_filter,
-                        splice_count,
-                        mirror_peak,
-                        config,
-                    );
-                    splice_proxy_body(xfer, tcp).await
-                } else {
-                    let xfer = BodyTransfer::new(
-                        client,
-                        writer.install_buffer(splice_count)?,
-                        barrier,
-                        range_filter,
-                        splice_count,
-                        mirror_peak,
-                        config,
-                    );
-                    splice_proxy_body_tls(xfer, upstream).await
-                }
-            }
-            .await
-            .inspect_err(|_| drop(upstream.take()))
+    let range = range.within(target.writer.position(), splice_count);
+    let result = target
+        .dbarrier
+        .run(consequence, async |barrier| {
+            target
+                .writer
+                .transfer(
+                    &mut upstream,
+                    barrier,
+                    client,
+                    range,
+                    splice_count,
+                    mirror_peak,
+                )
+                .await
         })
-        .await?;
-    // Every body byte is on disk now (the loops' final `cache.flush`); the
-    // readers learn that from `begin_rename`, which every caller reaches
-    // next: its flush of the last sub-`PING_BATCH_THRESHOLD` chunk and its
-    // drop of the watch sender.
+        .await;
+    let (barrier, outcome) = match result {
+        Ok(done) => done,
+        Err(failed) => {
+            // Close the unfinished response before draining received bytes
+            // to the partial and releasing the upstream slot.
+            drop(upstream);
+            return Err(failed.salvage(target.writer.salvage()).await);
+        }
+    };
+    target.dbarrier = barrier;
     rates.t_upstream_done = PreciseInstant::now();
     rates.t_client_done = rates.t_upstream_done;
-    rates.client_bytes_sent += client_bytes;
-    Ok(BodyTransferred { target, client })
+    rates.client_bytes_sent += outcome.client_bytes;
+    Ok(BodyTransferred {
+        target,
+        upstream,
+        client: outcome.client,
+    })
 }
 
-/// The request drive: the download as a sequence of phases.
-///
-/// For plain TCP upstreams, the entire path is zero-copy (splice from socket).
-/// For TLS upstreams, the upstream read goes through userspace (decryption),
-/// but the fan-out to client + cache still benefits from tee+splice.
+/// Stream plain TCP responses through pipes and decrypted TLS bytes
+/// through a shared buffer for the client and the cache.
 pub(crate) async fn splice_proxy(
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
@@ -1520,11 +1428,12 @@ pub(crate) async fn splice_proxy(
         }
         Err(err) => lost_prefix_client(conn_details, client.stream, head_phase, err),
     };
+    let range = SpliceRangeFilter::from(&range_plan);
     let (body_client, resumed_bytes) = send_resumed_prefix(
         body_client,
         conn_details,
         target.writer.file(),
-        &range_plan,
+        range,
         resume_offset,
     )
     .await;
@@ -1534,26 +1443,25 @@ pub(crate) async fn splice_proxy(
         conn_details,
         target,
         body_prefix,
-        &range_plan,
+        range,
         resume_offset,
         &mut rates,
     )
     .await?;
     rates.t_client_done = PreciseInstant::now();
 
-    let mut upstream = Some(upstream);
     let BodyTransferred {
         target,
+        upstream,
         client: client_end,
     } = transfer_body(
-        &mut upstream,
+        upstream,
         body_client,
         target,
         splice_count,
-        &range_plan,
+        range,
         mirror_perf::peak_throughput(&conn_details.mirror),
         &mut rates,
-        Consequence::CloseConnection,
     )
     .await
     .map_err(SpliceProxyError::ReportedAfterHeader)?;
@@ -1567,7 +1475,7 @@ pub(crate) async fn splice_proxy(
     drop(cork);
 
     // Only successful body completion can return this connection to the pool.
-    upstream.expect("successful body transfer").complete();
+    upstream.complete();
 
     // End the download on this task; `commit`'s module docs say why here.
     let tail = target

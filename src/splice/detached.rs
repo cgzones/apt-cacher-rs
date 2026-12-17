@@ -8,7 +8,7 @@
 //!
 //! `DetachedDownload::run` mirrors the tail of `splice_proxy` from the
 //! body-prefix step on, minus every client write: the body loops run in
-//! `ClientStatus::Absent` (see `super::body`), and the commit and the
+//! `BodyClient::CacheOnly` (see `super::body`), and the commit and the
 //! completion line are the same `super::commit::CommitTail`, awaited in
 //! place since this task is already off the connection.
 
@@ -18,14 +18,13 @@ use crate::cache_layout::ConnectionDetails;
 use crate::guards::Consequence;
 use crate::precise_instant::PreciseInstant;
 
-use super::body::{BodyClient, ClientEnd};
+use super::body::{BodyClient, ClientEnd, SpliceRangeFilter};
 use super::commit::{CompletionBytes, CompletionClient};
 use super::upstream::{ConnLabel, ResponseBody};
 use super::{
     BodyTransferred, CacheTarget, RateTimestamps, cache_body_bytes, log_download_start,
     transfer_body,
 };
-use crate::cache_conditional::ServeParams;
 
 /// A download whose client has been nudged away: everything
 /// `splice_proxy` had in hand at the gate, owned rather than borrowed,
@@ -43,11 +42,6 @@ pub(super) struct DetachedDownload {
     /// When its response head was parsed: the throughput window's start.
     pub(super) head_at: PreciseInstant,
 }
-
-/// The serve plan of a client-less transfer: a zero `content_length` makes
-/// `transfer_body`'s range arithmetic yield `send == 0`, so the body loops
-/// take their cache-only branch for every chunk.
-const NO_CLIENT_RANGE: ServeParams = ServeParams::full(0);
 
 impl DetachedDownload {
     /// Fire-and-forget: the connection task returns to its next request
@@ -80,39 +74,32 @@ impl DetachedDownload {
             true,
         );
 
-        let target = match cache_body_bytes(target, body_prefix, Consequence::Abandon).await {
-            Ok(target) => target,
-            // The runner concluded the failure and published it to readers;
-            // a permanent partial stays on disk for a later resume.
-            Err(_reported) => return,
+        // A failed runner has already reported the failure to readers.
+        let Ok(target) = cache_body_bytes(target, body_prefix, Consequence::Abandon).await else {
+            return;
         };
-
-        let mut upstream = Some(upstream);
-        let target = match transfer_body(
-            &mut upstream,
-            BodyClient::Absent,
+        let Ok(BodyTransferred {
+            target,
+            upstream,
+            client,
+        }) = transfer_body(
+            upstream,
+            BodyClient::CacheOnly(ClientEnd::Absent),
             target,
             splice_count,
-            &NO_CLIENT_RANGE,
+            SpliceRangeFilter::default(),
             None,
             &mut rates,
-            Consequence::Abandon,
         )
         .await
-        {
-            Ok(BodyTransferred { target, client }) => {
-                debug_assert!(
-                    matches!(client, ClientEnd::Absent),
-                    "a client-less transfer has no client to demote or lose"
-                );
-                target
-            }
-            Err(_reported) => {
-                return;
-            }
+        else {
+            return;
         };
-
-        upstream.expect("successful body transfer").complete();
+        debug_assert!(
+            matches!(client, ClientEnd::Absent),
+            "a detached download cannot acquire a client"
+        );
+        upstream.complete();
 
         // Upstream side only: no client was ever served, so there is no
         // `SERVED_*` / `BYTES_SERVED_SPLICE` bump and no `Delivery` row.
