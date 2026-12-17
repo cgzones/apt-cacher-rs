@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn parse_query_oversize_dropped_entirely() {
         let mut q = String::with_capacity(MAX_QUERY_LEN + 32);
-        q.push_str("theme=dark&");
+        q.push_str("theme=dark&refresh=5&");
         while q.len() <= MAX_QUERY_LEN {
             q.push_str("pad=x&");
         }

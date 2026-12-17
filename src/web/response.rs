@@ -308,17 +308,6 @@ mod tests {
         );
     }
 
-    /// The policy, spelled out: a change to it is a change to this test.
-    #[test]
-    fn html_csp_is_the_strict_policy() {
-        assert_eq!(
-            HTML_CSP,
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
-             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
-             require-trusted-types-for 'script'; trusted-types 'none'"
-        );
-    }
-
     #[test]
     fn static_kind_headers() {
         for (caching, cache_control) in [

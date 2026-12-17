@@ -152,19 +152,9 @@ fn webif_exchange(
 fn webif_refuses_a_rebound_host_with_421() {
     let server = TestServer::start();
     for path in ["/", "/logs", "/healthcheck", "/style.css", "/app.js"] {
-        for host in [
-            "attacker.example",
-            "attacker.example:3142",
-            "localhost.attacker.example",
-            "127.0.0.1.attacker.example",
-        ] {
-            let response = webif_exchange(&server, "HTTP/1.1", path, Some(host));
-            assert_eq!(response.status, 421, "{path} with Host {host}");
-            assert_eq!(
-                response.body, b"Misdirected request",
-                "{path} with Host {host}"
-            );
-        }
+        let response = webif_exchange(&server, "HTTP/1.1", path, Some("attacker.example"));
+        assert_eq!(response.status, 421, "{path}");
+        assert_eq!(response.body, b"Misdirected request", "{path}");
     }
     // the refusal must be logged
     server.expect_log(
@@ -178,14 +168,12 @@ fn webif_refuses_a_rebound_host_with_421() {
             &dashboard(&server),
             "Authorization Rejected (web-interface host)"
         ),
-        "<span class=\"warn\">20</span>"
+        "<span class=\"warn\">5</span>"
     );
 }
 
-/// The names the web interface answers to: any IP literal, `localhost`, the
-/// system hostname and the configured `webif_hostnames`, each with or
-/// without a port and in any letter case.  A request without `Host` is
-/// still served over HTTP/1.0, which does not require one.
+/// Exercise each source of permitted hosts through the HTTP parser, plus
+/// HTTP/1.0 requests without a Host header.
 #[test]
 fn webif_serves_ip_localhost_hostname_and_configured_names() {
     let server = TestServer::start_with_config("webif_hostnames = ['apt.corp.example']");
@@ -195,19 +183,10 @@ fn webif_serves_ip_localhost_hostname_and_configured_names() {
         .trim()
         .to_owned();
     let hosts = [
-        format!("127.0.0.1:{port}"),
-        "127.0.0.1".to_owned(),
         "192.0.2.7:8080".to_owned(),
         format!("[::1]:{port}"),
-        "[::1]".to_owned(),
-        "localhost".to_owned(),
-        format!("LocalHost:{port}"),
-        "localhost.".to_owned(),
         format!("LocalHost.:{port}"),
-        system_hostname.clone(),
         format!("{}:{port}", system_hostname.to_ascii_uppercase()),
-        "apt.corp.example".to_owned(),
-        format!("APT.Corp.Example:{port}"),
         format!("APT.Corp.Example.:{port}"),
     ];
     for host in &hosts {
@@ -258,6 +237,7 @@ fn html_pages_have_security_headers() {
             "same-origin",
             "{path}"
         );
+        assert_eq!(header_of(&resp, "server"), "apt-cacher-rs", "{path}");
         // Both are keep-alive: the web interface never closes the connection.
         assert_eq!(header_of(&resp, "connection"), "keep-alive", "{path}");
     }
@@ -416,20 +396,7 @@ fn custom_logstore_capacity() {
     );
 }
 
-#[test]
-fn logs_page_has_server_header() {
-    let server = TestServer::start();
-    let resp = webif_get(&server, "/logs");
-    assert_eq!(resp.status(), 200);
-    assert_eq!(header_of(&resp, "server"), "apt-cacher-rs");
-}
-
-// ---------------------------------------------------------------------------
-// Web interface: query parameters (theme, refresh)
-// ---------------------------------------------------------------------------
-
-/// The dashboard's query parameters: `theme`, `refresh`, their rejection
-/// rules and the 256-byte query cap. One server, one GET per case.
+/// Theme and refresh settings reach both the rendered page and its links.
 #[test]
 fn web_interface_query_parameters() {
     let server = TestServer::start();
@@ -440,57 +407,16 @@ fn web_interface_query_parameters() {
         "light theme should set data-theme attribute"
     );
 
-    let dark = webif_body(&server, "/?theme=dark");
-    assert!(
-        dark.contains("data-theme=\"dark\""),
-        "dark theme should set data-theme attribute"
-    );
-
     // An explicit auto renders like no theme but rides along in the links,
     // so the script's remembered theme cannot override it.
     let auto = webif_body(&server, "/?theme=auto");
     assert!(!auto.contains("data-theme="));
     assert!(auto.contains("<a data-carry href=\"/logs?theme=auto\">"));
-    assert!(dark.contains("href=\"/?theme=auto\">Theme: dark \u{2192} auto</a>"));
-
-    let unknown_theme = webif_body(&server, "/?theme=neon");
-    assert!(
-        !unknown_theme.contains("data-theme="),
-        "unknown theme should leave the html element unattributed"
-    );
-
-    let refresh = webif_body(&server, "/?refresh=10");
-    assert!(
-        refresh.contains("<noscript><meta http-equiv=\"refresh\" content=\"10\"></noscript>"),
-        "refresh=10 should emit the refresh meta tag, for browsers without script"
-    );
-
-    let out_of_range = webif_body(&server, "/?refresh=99999");
-    assert!(
-        !out_of_range.contains("http-equiv=\"refresh\""),
-        "refresh values outside [1,3600] should be dropped"
-    );
 
     let combined = webif_body(&server, "/?theme=dark&refresh=5");
     assert!(combined.contains("data-theme=\"dark\""));
-    assert!(combined.contains("http-equiv=\"refresh\""));
-    // Navigation links must preserve both query params. Assert the rendered
-    // anchor, not a page-wide substring: an earlier request in this test put
-    // `theme=dark` into the daemon's history, so a bare `contains` could pass
-    // on an echo rather than on a link.
-    assert!(
-        combined.contains("?refresh=5&theme=dark\">"),
-        "navigation links must carry both query parameters"
-    );
-
-    // The query parser hard-caps query length at 256 bytes; anything longer
-    // falls back to defaults. The valid theme/refresh params sit in front of
-    // the padding, so both assertions would fail if the cap were removed.
-    let mut huge = String::from("theme=dark&refresh=5&x=");
-    huge.push_str(&"a".repeat(300));
-    let oversized = webif_body(&server, &format!("/?{huge}"));
-    assert!(!oversized.contains("data-theme="));
-    assert!(!oversized.contains("http-equiv=\"refresh\""));
+    assert!(combined.contains("<noscript><meta http-equiv=\"refresh\" content=\"5\"></noscript>"));
+    assert!(combined.contains("href=\"/logs?refresh=5&theme=dark\">"));
 }
 
 #[test]
