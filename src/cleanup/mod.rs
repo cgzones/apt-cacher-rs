@@ -310,15 +310,12 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
     // those (`CacheQuota::subtract_and_reconcile`).
     let quota = global_cache_quota();
     let window = quota.begin_reconcile_window();
+    // Reaped `tmp/` files were accounted like cached ones.
+    let removed = bytes_removed.saturating_add(tmp_bytes_removed);
     match task_cache_scan(&appstate.database).await {
         Ok(scanned) => {
             let actual_cache_size = scanned.bytes;
-            // Reaped `tmp/` files were accounted like cached ones.
-            let reconciled = quota.subtract_and_reconcile(
-                bytes_removed.saturating_add(tmp_bytes_removed),
-                actual_cache_size,
-                window,
-            );
+            let reconciled = quota.subtract_and_reconcile(removed, actual_cache_size, window);
 
             if reconciled.difference != 0 {
                 warn!(
@@ -347,8 +344,9 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
         }
         Err(err) => {
             failures += 1;
+            quota.subtract_unreconciled(removed);
             error!(
-                "Failed to rescan the cache directory after cleanup; skipping the cache-size reconciliation:  {}",
+                "Failed to rescan the cache directory after cleanup; only subtracting the removed files from the cache size, without reconciling it:  {}",
                 ErrorReport(&err)
             );
         }

@@ -827,6 +827,16 @@ impl CacheQuota {
         }
     }
 
+    /// Subtract what a cleanup run deleted when the scan to reconcile
+    /// against failed. Left charged, the freed space would keep refusing
+    /// downloads until the next run.
+    pub(crate) fn subtract_unreconciled(&self, removed: u64) {
+        self.inner
+            .accounting
+            .lock()
+            .subtract(removed, "cleanup removal");
+    }
+
     /// Atomically subtract `removed` bytes (what this cleanup run deleted)
     /// and reconcile against `actual_cache_size`, the on-disk total the scan
     /// after those deletions produced.
@@ -1292,6 +1302,25 @@ mod tests {
         assert_eq!(r.stored, b(60));
         assert_eq!(r.difference, b(0));
         assert_eq!(quota.current_size(), b(60));
+    }
+
+    /// After a failed scan the removals alone are credited, so the next
+    /// reconcile finds nothing to repair.
+    #[test]
+    fn removals_without_a_scan_free_quota_and_leave_no_drift() {
+        let quota = CacheQuota::new(b(100), Some(nz(100)));
+        assert!(quota.try_acquire(exact(40), 0, None, "full").is_err());
+        quota.subtract_unreconciled(b(40));
+        assert_eq!(quota.current_size(), b(60));
+        drop(
+            quota
+                .try_acquire(exact(40), 0, None, "freed")
+                .expect("the freed space admits a download"),
+        );
+
+        let window = quota.begin_reconcile_window();
+        let r = quota.subtract_and_reconcile(0, b(60), window);
+        assert_eq!(r.difference, 0);
     }
 
     #[test]
