@@ -294,19 +294,18 @@ impl Traffic {
 #[derive(Debug)]
 pub(crate) struct UpstreamExchange {
     pub(crate) response: Response<Incoming>,
-    request_parts: http::request::Parts,
+    /// Start of the exchange, including retries. `timing` covers only the last attempt.
+    sent: PreciseInstant,
     timing: HeadTiming,
     framing: BodyFraming,
 }
 
-/// On success the request `Parts` are handed back alongside the response,
-/// so the rare redirect-follow path can rebuild a request without the caller
-/// cloning the whole `HeaderMap` up front.
 pub(crate) async fn request_with_retry(
     client: &HttpClient,
     request: Request<Empty<bytes::Bytes>>,
     traffic: Traffic,
 ) -> Result<UpstreamExchange, RequestFailure> {
+    let sent = PreciseInstant::now();
     let (mut parts, _body) = request.into_parts();
 
     // Use the same key as dispatch and splice, including for redirects.
@@ -342,7 +341,7 @@ pub(crate) async fn request_with_retry(
     };
 
     if !decision.is_some_and(SchemeDecision::is_upgrade_attempt) {
-        return send_with_retry(client, parts, original, decision, traffic).await;
+        return send_with_retry(client, parts, original, decision, traffic, sent).await;
     }
 
     // Let the probe initialize the scheme cache even if the client leaves.
@@ -350,7 +349,7 @@ pub(crate) async fn request_with_retry(
     let client = client.clone();
     let uri = parts.uri.clone();
     tokio::task::spawn(async move {
-        let result = send_with_retry(&client, parts, original, decision, traffic).await;
+        let result = send_with_retry(&client, parts, original, decision, traffic, sent).await;
         if let Err(err) = &result {
             debug!(
                 "Failed to initialize scheme cache for host {} in background task:  {}",
@@ -395,6 +394,7 @@ async fn send_with_retry(
     original: Uri,
     decision: Option<SchemeDecision>,
     traffic: Traffic,
+    sent: PreciseInstant,
 ) -> Result<UpstreamExchange, RequestFailure> {
     // A reverted probe still teaches the cache its successful fallback,
     // but its upgrade outcome was already counted at the revert.
@@ -544,7 +544,7 @@ async fn send_with_retry(
         traffic.count(|| metrics::UPSTREAM_PROTOCOL_VIOLATION.increment());
         RequestFailure::new(FailedRequest {
             error: RequestError::Framing(reason),
-            uri: parts.uri.clone(),
+            uri: parts.uri,
             attempts: backoff.attempt(),
             limit: None,
         })
@@ -552,7 +552,7 @@ async fn send_with_retry(
     traffic.count(|| metrics::record_upstream_status(response.status()));
     Ok(UpstreamExchange {
         response,
-        request_parts: parts,
+        sent,
         timing,
         framing,
     })
@@ -1593,99 +1593,81 @@ async fn serve_new_file(
     }
 }
 
+/// Build a new GET for each target. Only proxy-owned fields reach the shared
+/// upstream pool, never client credentials, body framing or a client-chosen
+/// virtual host. Via catches loops and identity avoids caching a coded body
+/// without its Content-Encoding.
 #[must_use]
 fn build_fwd_request(
-    uri: Uri,
-    host: Option<&HeaderValue>,
+    uri: &Uri,
     mode: FetchMode<'_, &UpstreamMetadata>,
 ) -> Request<Empty<bytes::Bytes>> {
-    // `Via` names this proxy so a request looping back into it (an
-    // `allowed_mirrors` entry covering the proxy's own name) is refused
-    // by `preflight_via` instead of served. `Accept-Encoding: identity`:
-    // a request without the field accepts any content coding (RFC 9110
-    // §12.5.3), and a coded body would be cached without its
-    // `Content-Encoding`.
-    let mut builder = Request::builder()
-        .method(Method::GET)
-        .uri(uri)
-        .header(USER_AGENT, HeaderValue::from_static(APP_USER_AGENT));
-    if let Some(host) = host {
-        builder = builder.header(HOST, host);
-    }
-    let mut request = builder
+    let mut builder = Request::get(uri)
+        .header(USER_AGENT, HeaderValue::from_static(APP_USER_AGENT))
+        .header(HOST, host_header_from_uri(uri))
         .header(VIA, HeaderValue::from_static(APP_VIA))
-        .header(ACCEPT_ENCODING, HeaderValue::from_static("identity"))
+        .header(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+
+    match mode {
+        FetchMode::Fresh(_) => {}
+        FetchMode::Revalidate(UpstreamMetadata {
+            etag,
+            last_modified,
+        }) => {
+            // Only the upstream date can validate the representation. The
+            // local mtime dates our last fetch or revalidation.
+            if let Some(date) = last_modified {
+                builder = builder.header(IF_MODIFIED_SINCE, date.time().format());
+            }
+            builder = builder.header(CACHE_CONTROL, HeaderValue::from_static("max-age=300"));
+            if let Some(etag) = etag.as_deref() {
+                builder = builder.header(IF_NONE_MATCH, etag);
+            }
+        }
+        FetchMode::Resume(resume) => {
+            builder = builder
+                .header(RANGE, format!("bytes={}-", resume.offset()))
+                .header(IF_RANGE, resume.if_range().as_ref());
+        }
+    }
+
+    builder
         .body(Empty::new())
-        .expect("request should be valid");
-
-    if let FetchMode::Revalidate(UpstreamMetadata {
-        etag,
-        last_modified,
-    }) = mode
-    {
-        // The upstream's own `Last-Modified`, never the local mtime:
-        // that only dates the last fetch or revalidation, so a copy
-        // replayed or lagging behind the upstream would keep drawing
-        // 304s. Without a stored date, `If-None-Match` alone asks.
-        if let Some(date) = last_modified {
-            let r = request.headers_mut().append(
-                IF_MODIFIED_SINCE,
-                HeaderValue::try_from(date.time().format()).expect("HTTP datetime should be valid"),
-            );
-            assert!(!r, "header does not exist by previous construction");
-        }
-
-        let r = request
-            .headers_mut()
-            .append(CACHE_CONTROL, HeaderValue::from_static("max-age=300"));
-        assert!(!r, "header does not exist by previous construction");
-
-        if let Some(etag) = etag.as_deref() {
-            let r = request.headers_mut().append(
-                IF_NONE_MATCH,
-                HeaderValue::try_from(etag).expect("ETag is validated by read_etag"),
-            );
-            assert!(!r, "header does not exist by previous construction");
-        }
-    }
-
-    if let FetchMode::Resume(resume) = mode {
-        let resume_offset = resume.offset();
-        let r = request.headers_mut().append(
-            RANGE,
-            HeaderValue::try_from(format!("bytes={resume_offset}-")).expect("range value is valid"),
-        );
-        assert!(!r, "header does not exist by previous construction");
-
-        {
-            let if_range = resume.if_range();
-            let r = request.headers_mut().append(
-                IF_RANGE,
-                HeaderValue::try_from(if_range.as_ref()).expect("If-Range value is valid"),
-            );
-            assert!(!r, "header does not exist by previous construction");
-        }
-    }
-
-    request
+        .expect("validated upstream request")
 }
 
-/// One upstream exchange of [`serve_new_file_worker`] (its first request, a
-/// followed redirect, the refetch after a resume anomaly), with the instant
-/// its request was sent. A failure ends the revalidation as failed.
+async fn forward_get(
+    client: &HttpClient,
+    uri: &Uri,
+    mode: FetchMode<'_, &UpstreamMetadata>,
+) -> Result<UpstreamExchange, RequestFailure> {
+    let request = build_fwd_request(uri, mode);
+    trace!("Forwarded request: {request:?}");
+    let exchange = request_with_retry(client, request, Traffic::Proxied).await?;
+    trace!("Forwarded response: {:?}", exchange.response);
+    Ok(exchange)
+}
+
+/// Follow at most one permitted redirect, carrying any validators or resume
+/// range along. Keep the Location before scheme selection so a fresh refetch
+/// can target the same resource and apply the usual scheme policy again.
 async fn fetch_upstream(
     client: &HttpClient,
-    request: Request<Empty<bytes::Bytes>>,
-    revalidation: &mut Revalidation,
-) -> Result<(UpstreamExchange, PreciseInstant), DownloadFailure> {
-    let sent = PreciseInstant::now();
-    match request_with_retry(client, request, Traffic::Proxied).await {
-        Ok(exchange) => Ok((exchange, sent)),
-        Err(error) => {
-            revalidation.failed();
-            Err(error.into_failure("request upstream response"))
-        }
-    }
+    uri: &Uri,
+    mode: FetchMode<'_, &UpstreamMetadata>,
+    source: &(impl fmt::Display + Sync + ?Sized),
+    what: &str,
+) -> Result<(UpstreamExchange, Option<Uri>), RequestFailure> {
+    let exchange = forward_get(client, uri, mode).await?;
+    let Some(target) =
+        followed_redirect_location(&exchange.response, source, what).filter(redirect_permitted)
+    else {
+        return Ok((exchange, None));
+    };
+    debug!("Requested URI: {uri}, Moved URI: {target}");
+    drop(exchange);
+    let redirected = forward_get(client, &target, mode).await?;
+    Ok((redirected, Some(target)))
 }
 
 /// Runs inline in the connection future, which puts it within roughly 2 KiB
@@ -1711,13 +1693,12 @@ async fn serve_new_file_worker(
     // download that committed in between replaced it. Everything below reads
     // the copy at the path now -- its size for the quota, and its validators,
     // which are looked up by key.
-    let miss = reopen_stale(miss, &cache_path)?;
-    // A stale copy's size was read when it was opened, so the quota
-    // reservation needs no second metadata fetch.
-    let (warn_on_override, prev_file_size) = match &miss {
-        CacheMiss::StaleVolatile { reason: _, file } => (false, file.metadata().len()),
-        CacheMiss::NotFound => (true, 0),
+    let cached = match reopen_stale(miss, &cache_path)? {
+        CacheMiss::StaleVolatile { file, .. } => Some(file),
+        CacheMiss::NotFound => None,
     };
+    let warn_on_override = cached.is_none();
+    let prev_file_size = cached.as_ref().map_or(0, |file| file.metadata().len());
 
     for (name, value) in req.headers() {
         match name {
@@ -1739,110 +1720,41 @@ async fn serve_new_file_worker(
             }
         }
     }
-    // RFC 3986 §3.2.2: IPv6 addresses must be bracketed in Host headers.
-    // The upstream authority, not the canonical mirror: an aliased request
-    // dials the host the client named, a remapped one its group's main
-    // host. Replaced together with `req_uri` when a redirect is followed,
-    // so every later request (a refetch after a resume anomaly) names the
-    // host it is sent to.
-    let upstream_authority = conn_details.upstream_authority();
-    let mut host =
-        HeaderValue::from_str(&upstream_authority).expect("connection host should be valid");
-
-    let mut req_uri = upstream_uri(req.uri(), &upstream_authority);
-
     if let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
         return Ok(decline_with_response(ibarrier, why));
     }
 
-    let prefetched_upstream_metadata = match &miss {
-        CacheMiss::StaleVolatile {
-            reason: _,
-            file: cached,
-        } => Some(cache_metadata::store().resolve(&conn_details.key(), cached.file(), &cache_path)),
-        CacheMiss::NotFound => None,
-    };
-    let revalidate = prefetched_upstream_metadata.as_deref();
-
-    // Permanent files only; see `partial_file::PartialDownload` for the
-    // open-once and keep-on-drop rules this relies on.
-    let mut partial = if conn_details.cached_flavor() == CachedFlavor::Permanent
-        && matches!(miss, CacheMiss::NotFound)
-    {
+    let metadata = cached
+        .as_ref()
+        .map(|file| cache_metadata::store().resolve(&conn_details.key(), file.file(), &cache_path));
+    let revalidate = metadata.as_deref();
+    let flavor = conn_details.cached_flavor();
+    let mut partial = if flavor == CachedFlavor::Permanent && cached.is_none() {
         partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::Unprefixed).await?
     } else {
         partial_file::PartialDownload::Scratch
     };
 
-    let fwd_request = build_fwd_request(
-        Uri::clone(&req_uri),
-        Some(&host),
-        partial.fetch_mode(conn_details.cached_flavor(), revalidate),
-    );
-    trace!("Forwarded request: {fwd_request:?}");
-
     let mut revalidation = Revalidation::new(
         conn_details,
         revalidate.map(|meta| (meta.etag.is_some(), meta.last_modified.is_some())),
     );
-    // The timing of the exchange whose answer is used: replaced below with
-    // every followed redirect and refetch, like the response.
-    let (
-        UpstreamExchange {
-            response: mut fwd_response,
-            timing: mut head_timing,
-            framing: mut body_framing,
-            ..
-        },
-        mut upstream_request_sent,
-    ) = fetch_upstream(&appstate.https_client, fwd_request, &mut revalidation).await?;
+    let upstream = upstream_uri(req.uri(), &conn_details.upstream_authority());
+    let (mut exchange, redirect) = fetch_upstream(
+        &appstate.https_client,
+        &upstream,
+        partial.fetch_mode(flavor, revalidate),
+        &conn_details.mirror,
+        &conn_details.debname,
+    )
+    .await
+    .map_err(|error| {
+        revalidation.failed();
+        error.into_failure("request upstream response")
+    })?;
+    let req_uri = redirect.as_ref().unwrap_or(&upstream);
 
-    trace!("Forwarded response: {fwd_response:?}");
-
-    if let Some(moved_uri) =
-        followed_redirect_location(&fwd_response, &conn_details.mirror, &conn_details.debname)
-    {
-        debug!("Requested URI: {}, Moved URI: {moved_uri:?}", req.uri());
-
-        if redirect_permitted(&moved_uri) {
-            host = host_header_from_uri(&moved_uri);
-            req_uri = Cow::Owned(moved_uri);
-
-            let redirected_request = build_fwd_request(
-                Uri::clone(&req_uri),
-                Some(&host),
-                partial.fetch_mode(conn_details.cached_flavor(), revalidate),
-            );
-
-            trace!("Forwarded redirected request: {redirected_request:?}");
-
-            (
-                UpstreamExchange {
-                    response: fwd_response,
-                    timing: head_timing,
-                    framing: body_framing,
-                    ..
-                },
-                upstream_request_sent,
-            ) = fetch_upstream(
-                &appstate.https_client,
-                redirected_request,
-                &mut revalidation,
-            )
-            .await?;
-
-            trace!("Forwarded redirected response: {fwd_response:?}");
-        }
-    }
-
-    // `miss` was only needed by reference for the conditional headers of
-    // the requests above; a retry below is an unconditional fresh fetch.
-    let cached = match miss {
-        CacheMiss::StaleVolatile { reason: _, file } => Some(file),
-        CacheMiss::NotFound => None,
-    };
-
-    let mut head = UpstreamHead::from_response(&fwd_response, body_framing);
+    let head = UpstreamHead::from_response(&exchange.response, exchange.framing);
 
     if cached.is_some() && head.status != StatusCode::NOT_MODIFIED {
         debug!(
@@ -1853,7 +1765,7 @@ async fn serve_new_file_worker(
 
     let plan = match plan_download(
         &head,
-        partial.fetch_mode(conn_details.cached_flavor(), cached),
+        partial.fetch_mode(flavor, cached),
         config.max_object_size,
     ) {
         Ok(plan) => plan,
@@ -1871,37 +1783,28 @@ async fn serve_new_file_worker(
             partial.discard_resume().await?;
 
             if anomaly.needs_refetch() {
-                // Deliberately no validators and no Range: the partial file
-                // has been discarded.
-                let retry_request = build_fwd_request(
-                    Uri::clone(&req_uri),
-                    Some(&host),
-                    FetchMode::Fresh(conn_details.cached_flavor()),
-                );
-
-                (
-                    UpstreamExchange {
-                        response: fwd_response,
-                        timing: head_timing,
-                        framing: body_framing,
-                        ..
-                    },
-                    upstream_request_sent,
-                ) = fetch_upstream(&appstate.https_client, retry_request, &mut revalidation)
-                    .await?;
-                head = UpstreamHead::from_response(&fwd_response, body_framing);
+                // A failed resume is never a revalidation. Retry the final
+                // target unconditionally, without following another redirect.
+                exchange = forward_get(&appstate.https_client, req_uri, FetchMode::Fresh(flavor))
+                    .await
+                    .map_err(|error| error.into_failure("request upstream response"))?;
             }
 
-            // A resume never revalidates: there is no cached copy to serve.
             plan_fresh_download(
-                &head,
-                conn_details.cached_flavor(),
+                &UpstreamHead::from_response(&exchange.response, exchange.framing),
+                flavor,
                 None,
                 config.max_object_size,
             )
         }
     };
-    revalidation.responded(head.status);
+    let UpstreamExchange {
+        response: fwd_response,
+        timing: head_timing,
+        sent: upstream_request_sent,
+        ..
+    } = exchange;
+    revalidation.responded(fwd_response.status());
     // The final exchange answered with a body or a 304: this is the point
     // the request's Origin row is earned, and its time to first byte is the
     // mirror's (splice records both at the same point).
@@ -1985,7 +1888,7 @@ async fn serve_new_file_worker(
             } else {
                 let Some(slot) = passthrough_limiter::admit(
                     config.max_passthrough_relays,
-                    &req_uri,
+                    req_uri,
                     &conn_details.client,
                 ) else {
                     return Ok(decline_with_response(ibarrier, Declined::RelayRefused));
@@ -2133,7 +2036,7 @@ async fn serve_new_file_worker(
     // an upstream change) early, so they survive an interrupted download.
     // Only a permanent `.partial` is ever resumed; a volatile temp file is
     // removed on failure, so it skips the size.
-    let expected_size = match (conn_details.cached_flavor(), total_content_length) {
+    let expected_size = match (flavor, total_content_length) {
         (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
         (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
     };
@@ -2196,7 +2099,7 @@ async fn serve_new_file_worker(
     // late-joins it. `splice/mod.rs` gates on the same `should_nudge`.
     if should_nudge(
         config,
-        conn_details.cached_flavor(),
+        flavor,
         || appstate.active_downloads.upstream_slots(),
         total_content_length.upper(),
     ) {
@@ -2599,98 +2502,38 @@ async fn serve_passthrough(
         passthrough_reason.label()
     );
 
-    // Built from scratch like the cache fetch (and the splice passthrough):
-    // no client header is forwarded. Client credentials
-    // (`Proxy-Authorization`), hop-by-hop fields and a `Content-Length` for
-    // the body `strip_request_body` dropped must never reach the shared
-    // upstream pool. The upstream `Host` is the request-target authority,
-    // never the client's own header, and the client's own `Accept-Encoding`
-    // stays behind too: a coding the upstream picked for it could be one it
-    // cannot decode. The redirect follow below reuses these headers.
-    let (mut parts, _body) = req.into_parts();
     let upstream_authority = upstream_host.format_authority(requested_port);
-    if let Cow::Owned(uri) = upstream_uri(&parts.uri, &upstream_authority) {
-        parts.uri = uri;
-    }
-    let host = parts
-        .uri
-        .authority()
-        .map(|_| host_header_from_uri(&parts.uri));
-    let fwd_request = build_fwd_request(
-        parts.uri,
-        host.as_ref(),
+    let uri = upstream_uri(req.uri(), &upstream_authority);
+    let (exchange, redirect) = match fetch_upstream(
+        upstream_client,
+        &uri,
         FetchMode::Fresh(CachedFlavor::Permanent),
-    );
-
-    trace!("Forwarded request: {fwd_request:?}");
-
-    let mut fwd_request_sent = PreciseInstant::now();
-    // The returned parts serve the origin extraction and the rare
-    // redirect-follow below. A passthrough records no time to first byte
-    // (`mirror_perf`).
-    let UpstreamExchange {
-        response: mut fwd_response,
-        request_parts: mut parts,
-        ..
-    } = match request_with_retry(upstream_client, fwd_request, Traffic::Proxied).await {
-        Ok(exchange) => exchange,
+        &upstream_authority,
+        uri.path(),
+    )
+    .await
+    {
+        Ok(result) => result,
         Err(err) => return upstream_error_response(err),
     };
-    let request_path = parts.uri.path().to_owned();
 
-    trace!("Forwarded response: {fwd_response:?}");
-
-    // Only a 2xx proves the index exists; `from_path` mints nothing the
-    // cache itself would refuse. The row names the alias' main host, like a
-    // cached request's.
-    if fwd_response.status().is_success()
-        && let Some(origin) =
-            Origin::from_path(parts.uri.path(), canonical_host, requested_port, &client)
+    // Only a 2xx from the original mirror proves the index exists there.
+    if redirect.is_none()
+        && exchange.response.status().is_success()
+        && let Some(origin) = Origin::from_path(uri.path(), canonical_host, requested_port, &client)
     {
         debug!("Extracted origin: {origin:?}");
-
-        // TODO: cache some of them?
-        let cmd = DatabaseCommand::Origin(origin, OriginSighting::Upstream);
-        send_db_command(cmd).await;
-    }
-
-    if let Some(moved_uri) =
-        followed_redirect_location(&fwd_response, &upstream_authority, parts.uri.path())
-    {
-        debug!("Requested URI: {}, Moved URI: {moved_uri}", parts.uri);
-
-        if redirect_permitted(&moved_uri) {
-            // Update the Host header so it matches the redirect target,
-            // otherwise the header from the original request would be
-            // sent to a different mirror.
-            let redirected_host = host_header_from_uri(&moved_uri);
-            parts.headers.insert(HOST, redirected_host);
-            parts.uri = moved_uri;
-            let redirected_request = Request::from_parts(parts, Empty::new());
-
-            trace!("Redirected request: {redirected_request:?}");
-
-            fwd_request_sent = PreciseInstant::now();
-            fwd_response =
-                match request_with_retry(upstream_client, redirected_request, Traffic::Proxied)
-                    .await
-                {
-                    Ok(UpstreamExchange { response, .. }) => response,
-                    Err(err) => return upstream_error_response(err),
-                };
-
-            trace!("Redirected response: {fwd_response:?}");
-        }
+        send_db_command(DatabaseCommand::Origin(origin, OriginSighting::Upstream)).await;
     }
 
     passthrough_response(
-        fwd_response,
+        exchange.response,
         Subject::Passthrough {
             host: upstream_authority.into_owned(),
-            path: request_path,
+            path: uri.path().to_owned(),
             client,
             request_received_at: passthrough_request_received_at,
-            request_sent: fwd_request_sent,
+            request_sent: exchange.sent,
             relay_slot,
         },
     )
@@ -3416,11 +3259,7 @@ mod tests {
 
         let uri: Uri = "http://mirror.example/package.deb".parse().unwrap();
         let host = host_header_from_uri(&uri);
-        let fresh = super::build_fwd_request(
-            uri.clone(),
-            Some(&host),
-            FetchMode::Fresh(CachedFlavor::Permanent),
-        );
+        let fresh = super::build_fwd_request(&uri, FetchMode::Fresh(CachedFlavor::Permanent));
         assert_eq!(fresh.method(), Method::GET);
         assert_eq!(fresh.uri(), &uri);
         assert_eq!(
@@ -3446,8 +3285,7 @@ mod tests {
             Some("\"v1\""),
             Some("Thu, 01 Jan 1970 00:00:00 +0000"),
         );
-        let conditional =
-            super::build_fwd_request(uri.clone(), Some(&host), FetchMode::Revalidate(&metadata));
+        let conditional = super::build_fwd_request(&uri, FetchMode::Revalidate(&metadata));
         assert_eq!(conditional.headers()[IF_MODIFIED_SINCE], date);
         assert_eq!(conditional.headers()[IF_NONE_MATCH], "\"v1\"");
         assert_eq!(conditional.headers()[CACHE_CONTROL], "max-age=300");
@@ -3458,8 +3296,7 @@ mod tests {
             .into_strong()
             .unwrap();
         let resumed = super::build_fwd_request(
-            uri,
-            Some(&host),
+            &uri,
             FetchMode::Resume(crate::upstream_head::ResumeState::new(
                 crate::nonzero!(40),
                 None,
