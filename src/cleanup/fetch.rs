@@ -289,7 +289,7 @@ mod via_hyper {
     use std::num::NonZero;
 
     use bytes::Buf as _;
-    use http::{Method, Request, StatusCode, Uri, header::CACHE_CONTROL};
+    use http::{Request, StatusCode, Uri};
     use http_body_util::{BodyExt as _, Empty};
     use nix::sys::memfd::{MFdFlags, memfd_create};
     use tokio::io::{AsyncWriteExt as _, BufWriter};
@@ -301,7 +301,7 @@ mod via_hyper {
         cache_layout::ConnectionDetails,
         error::{ErrorReport, UpstreamFetchError},
         hyper_conn::process_cache_request,
-        limits::{PackagesCompression, PackagesInput, VOLATILE_CACHE_MAX_AGE, packages_file_cap},
+        limits::{PackagesCompression, PackagesInput, packages_file_cap},
         proxy_body::ProxyCacheBody,
         transfer_error::DeliveryFailure,
     };
@@ -317,13 +317,7 @@ mod via_hyper {
         name: Quoted<String>,
         appstate: &AppState,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(uri)
-            .header(
-                CACHE_CONTROL,
-                format!("max-age={}", VOLATILE_CACHE_MAX_AGE.as_secs()),
-            )
+        let req = Request::get(uri)
             .body(Empty::new())
             .expect("Request should be valid");
 

@@ -165,13 +165,11 @@ struct FailedRequest {
     /// upgrade probe, and the revert back to the original scheme), so a
     /// caller-side copy would name a URL the proxy never dialled.
     uri: Uri,
-    attempts: u32,
-    limit: Option<RetryStop>,
+    /// Only a terminal connect failure has a retry count and stop reason.
+    connect: Option<(u32, RetryStop)>,
 }
 
-/// A terminal [`request_with_retry`] failure. `limit` is `Some` only when
-/// the connect-retry loop ran out of budget, which is what separates a
-/// connect-phase failure from a head-phase transport failure.
+/// A terminal [`request_with_retry`] failure.
 ///
 /// The payload is boxed because it is well past `clippy::result_large_err`'s
 /// threshold.
@@ -180,17 +178,8 @@ pub(crate) struct RequestFailure(Box<FailedRequest>);
 
 impl fmt::Display for RequestFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Every report of this error already names the failed request, so
-        // this layer only adds the retry context an exhausted connect loop
-        // has and a head-phase transport failure has not.
-        let FailedRequest {
-            error: _,
-            uri: _,
-            attempts,
-            limit,
-        } = &*self.0;
         f.write_str("upstream request")?;
-        if let Some(limit) = limit {
+        if let Some((attempts, limit)) = self.0.connect {
             write!(f, " after {attempts} connection attempts ({limit})")?;
         }
         Ok(())
@@ -213,12 +202,11 @@ impl RequestFailure {
     /// expected to be reachable: it fails the request instead of panicking
     /// the task, which the release profile's `panic = 'abort'` turns into a
     /// daemon exit.
-    fn invalid_uri(error: http::uri::InvalidUriParts, uri: Uri, attempts: u32) -> Self {
+    fn invalid_uri(error: http::uri::InvalidUriParts, uri: Uri) -> Self {
         Self::new(FailedRequest {
             error: RequestError::InvalidUri(error),
             uri,
-            attempts,
-            limit: None,
+            connect: None,
         })
     }
 
@@ -226,19 +214,16 @@ impl RequestFailure {
         &self.0.uri
     }
 
-    /// An exhausted connect budget is a connect-phase failure; anything else
-    /// happened once a connection was up, so it is a head-phase transport
-    /// failure -- or a head-phase protocol failure for a refused framing,
-    /// as splice reports the same head. A URI this proxy failed to rebuild
-    /// never reached the mirror: an internal failure.
-    fn into_failure(self, operation: &'static str) -> DownloadFailure {
+    /// A transport failure after connecting belongs to the head phase.
+    /// A URI this proxy failed to rebuild never reached the mirror.
+    fn into_failure(self) -> DownloadFailure {
+        const OPERATION: &str = "request upstream response";
         let FailedRequest {
             error,
             uri,
-            attempts,
-            limit,
+            connect,
         } = *self.0;
-        let upstream = match (error, limit) {
+        let upstream = match (error, connect) {
             (RequestError::InvalidUri(error), _) => {
                 return InternalError::transport("rebuild the upstream request URI", error).into();
             }
@@ -247,11 +232,11 @@ impl RequestFailure {
             (RequestError::MalformedHead(error), _) => {
                 UpstreamError::head_protocol(ErrorReport(&error).to_string())
             }
-            (error @ RequestError::Transport(_), Some(limit)) => {
-                UpstreamError::connect(operation, std::io::Error::other(error), attempts, limit)
+            (error @ RequestError::Transport(_), Some((attempts, limit))) => {
+                UpstreamError::connect(OPERATION, std::io::Error::other(error), attempts, limit)
             }
             (error @ RequestError::Transport(_), None) => {
-                UpstreamError::head_transport(operation, error)
+                UpstreamError::head_transport(OPERATION, error)
             }
         };
         upstream.with_target(uri.to_string()).into()
@@ -330,7 +315,7 @@ pub(crate) async fn request_with_retry(
             uri.scheme = Some(scheme);
             parts.uri = match Uri::from_parts(uri) {
                 Ok(uri) => uri,
-                Err(err) => return Err(RequestFailure::invalid_uri(err, original, 0)),
+                Err(err) => return Err(RequestFailure::invalid_uri(err, original)),
             };
         }
         Some(decision)
@@ -365,8 +350,7 @@ pub(crate) async fn request_with_retry(
         Err(_cancelled @ JoinError { .. }) => Err(RequestFailure::new(FailedRequest {
             error: RequestError::Cancelled,
             uri,
-            attempts: 0,
-            limit: None,
+            connect: None,
         })),
     })
 }
@@ -439,8 +423,7 @@ async fn send_with_retry(
             return Err(RequestFailure::new(FailedRequest {
                 error,
                 uri: parts.uri,
-                attempts: attempt,
-                limit: None,
+                connect: None,
             }));
         }
 
@@ -516,8 +499,7 @@ async fn send_with_retry(
         return Err(RequestFailure::new(FailedRequest {
             error: err.into(),
             uri: parts.uri,
-            attempts: attempt,
-            limit: Some(limit),
+            connect: Some((attempt, limit)),
         }));
     };
 
@@ -543,8 +525,7 @@ async fn send_with_retry(
         RequestFailure::new(FailedRequest {
             error: RequestError::Framing(reason),
             uri: parts.uri,
-            attempts: backoff.attempt(),
-            limit: None,
+            connect: None,
         })
     })?;
     traffic.count(|| metrics::record_upstream_status(response.status()));
@@ -556,16 +537,12 @@ async fn send_with_retry(
     })
 }
 
-/// Synthetic `502 Bad Gateway` for an upstream-fetch failure, carrying the real
-/// transport reason as an `http::Extensions` value so an internal caller (cleanup)
-/// can recover it instead of seeing only the laundered status. Real clients ignore
-/// the extension (it is never serialised to the wire). Registered downloads
-/// report through their guard; this adapter owns unregistered passthrough
-/// failures, so it concludes them: counted once, like a download's.
+/// Conclude an unregistered passthrough failure. Registered downloads
+/// report through their guard.
 #[must_use]
 fn upstream_error_response(err: RequestFailure) -> Response<ProxyCacheBody> {
-    let uri = err.uri().to_string();
-    let err = match err.into_failure("request upstream response") {
+    let uri = err.uri().clone();
+    let err = match err.into_failure() {
         DownloadFailure::Upstream(err) => err,
         failure @ (DownloadFailure::Cache(_)
         | DownloadFailure::Internal(_)
@@ -588,17 +565,13 @@ fn upstream_error_response(err: RequestFailure) -> Response<ProxyCacheBody> {
             return quick_response(status, body);
         }
     };
-    let reported = err.conclude(None, |err| {
+    let _reported = err.conclude(None, |err| {
         warn_once_or_info_logged!(
             "Upstream request failed; returning 502:  {}",
             ErrorReport(err)
         )
     });
-    let mut response = quick_response(StatusCode::BAD_GATEWAY, "Upstream Error");
-    response.extensions_mut().insert(UpstreamFetchError {
-        reason: ErrorReport(reported.get()).to_string(),
-    });
-    response
+    quick_response(StatusCode::BAD_GATEWAY, "Upstream Error")
 }
 
 /// Put the accounting owner outside both source and downstream-rate adapters.
@@ -1573,7 +1546,9 @@ async fn serve_new_file(
             // transport reason cleanup can recover.
             let (status, body) = reported.failure().response_parts();
             let mut response = quick_response(status, body);
-            if let DownloadFailure::Upstream(_) = reported.failure() {
+            if conn_details.client.is_cleanup_synthetic()
+                && matches!(reported.failure(), DownloadFailure::Upstream(_))
+            {
                 response.extensions_mut().insert(UpstreamFetchError {
                     reason: ErrorReport(reported.failure()).to_string(),
                 });
@@ -1741,7 +1716,7 @@ async fn serve_new_file_worker(
     .await
     .map_err(|error| {
         revalidation.failed();
-        error.into_failure("request upstream response")
+        error.into_failure()
     })?;
     let req_uri = redirect.as_ref().unwrap_or(&upstream);
 
@@ -1778,7 +1753,7 @@ async fn serve_new_file_worker(
                 // target unconditionally, without following another redirect.
                 exchange = forward_get(&appstate.https_client, req_uri, FetchMode::Fresh(flavor))
                     .await
-                    .map_err(|error| error.into_failure("request upstream response"))?;
+                    .map_err(RequestFailure::into_failure)?;
             }
 
             plan_fresh_download(
@@ -2969,10 +2944,7 @@ mod tests {
             .now_or_never()
             .expect("the cancelled probe resolves at once")
             .expect_err("a cancelled probe fails the request");
-        assert!(matches!(
-            failure.into_failure("request upstream"),
-            DownloadFailure::Cancelled
-        ));
+        assert!(matches!(failure.into_failure(), DownloadFailure::Cancelled));
     }
 
     #[test]
@@ -3514,7 +3486,7 @@ mod tests {
         parts.scheme = Some(http::uri::Scheme::HTTPS);
         let error = Uri::from_parts(parts).expect_err("a scheme without an authority");
         let uri = Uri::from_static("http://deb.example.org/debian/pool/p.deb");
-        let failure = RequestFailure::invalid_uri(error, uri, 1).into_failure("request upstream");
+        let failure = RequestFailure::invalid_uri(error, uri).into_failure();
         assert!(
             matches!(failure, DownloadFailure::Internal(_)),
             "{failure:?}"
