@@ -701,38 +701,6 @@ async fn resolve_group(
     }
 }
 
-/// The `mirrors_v2` row gate for the resolvers whose referencing index
-/// belongs to *another* row (the archive root, the flat-repo root): cleanup
-/// never mints a row, so the group runs only when that row exists.
-/// `Ok(())` proceeds; `Err` is the group's resolution.
-async fn gate_on_row(
-    ctx: &ReconcileCtx<'_>,
-    seg: &str,
-    noun: &'static str,
-) -> Result<(), GroupResolution> {
-    let (mirror, appstate) = (ctx.mirror_ctx.mirror, ctx.mirror_ctx.appstate);
-    match appstate
-        .database
-        .mirror_exists(mirror.host(), mirror.port(), seg)
-        .await
-    {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(GroupResolution::Ran(GroupOutcome::NotApplicable(
-            SkipReason::NoReferenceSet,
-        ))),
-        Err(err) => {
-            metrics::DB_OPERATION_FAILED.increment();
-            error!(
-                "Failed to check the mirror row of {noun} `{seg}`; continuing with the mirror's remaining index sources:  {}",
-                SqlxErrorReport(&err)
-            );
-            Err(GroupResolution::Ran(GroupOutcome::NotApplicable(
-                SkipReason::DbError,
-            )))
-        }
-    }
-}
-
 /// The fetch plan for one active origin's `dists/.../Packages*` index.
 /// `fetch_mirror` is the row the index is fetched through (the mirror itself,
 /// or its archive root); `owner_mirror` is where the candidate debs live.
@@ -806,10 +774,8 @@ async fn resolve_origin_packages_archive_root(
 ) -> GroupResolution {
     let (mirror, appstate) = (ctx.mirror_ctx.mirror, ctx.mirror_ctx.appstate);
 
-    if let Err(resolution) = gate_on_row(ctx, root, "archive root").await {
-        return resolution;
-    }
-
+    // The origins query joins mirrors_v2. An absent archive root and
+    // a registered root without active origins both have no reference set.
     let origins = match appstate
         .database
         .get_origins_by_mirror(mirror.host(), mirror.port(), root)
@@ -878,8 +844,27 @@ async fn resolve_flat_root_segment(
 ) -> GroupResolution {
     let mirror = ctx.mirror_ctx.mirror;
 
-    if let Err(resolution) = gate_on_row(ctx, seg, "flat-repo root").await {
-        return resolution;
+    // Only fetch a flat index through a registered mirror. Unlike the
+    // archive-root lookup above, this path has no origins query.
+    match ctx
+        .mirror_ctx
+        .appstate
+        .database
+        .mirror_exists(mirror.host(), mirror.port(), seg)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::NoReferenceSet));
+        }
+        Err(err) => {
+            metrics::DB_OPERATION_FAILED.increment();
+            error!(
+                "Failed to check the mirror row of flat-repo root `{seg}`; continuing with the mirror's remaining index sources:  {}",
+                SqlxErrorReport(&err)
+            );
+            return GroupResolution::Ran(GroupOutcome::NotApplicable(SkipReason::DbError));
+        }
     }
 
     let plan = flat_root_fetch_plan(mirror, seg, prefix);

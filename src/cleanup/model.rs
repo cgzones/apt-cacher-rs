@@ -267,8 +267,8 @@ pub(super) enum GroupOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SkipReason {
     /// There is no reference set to be had: the gating `mirrors_v2` row
-    /// (e.g. the archive-root row for a hybrid group) does not exist, or it
-    /// has no active origins.
+    /// (e.g. the flat-repo root's) does not exist, or the row has no active
+    /// origins.
     NoReferenceSet,
     /// A DB lookup needed to resolve the group failed, so the reference set
     /// is unknown rather than empty.
