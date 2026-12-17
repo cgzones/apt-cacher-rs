@@ -235,7 +235,8 @@ fn client_splice_failure(errno: nix::errno::Errno) -> DeliveryFailure {
 pub(super) fn shutdown_client_write(client: &TcpStream) {
     use std::os::fd::AsRawFd as _;
 
-    if nix::sys::socket::shutdown(client.as_raw_fd(), nix::sys::socket::Shutdown::Write).is_err() {}
+    let _shutdown =
+        nix::sys::socket::shutdown(client.as_raw_fd(), nix::sys::socket::Shutdown::Write);
 }
 
 fn internal_io(err: std::io::Error) -> DownloadFailure {

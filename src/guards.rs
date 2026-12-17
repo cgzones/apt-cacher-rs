@@ -557,7 +557,7 @@ impl DownloadBarrierData {
 
     fn internal_ping(&mut self) {
         // A send error only means there are no receivers.
-        if let Err(_err @ tokio::sync::watch::error::SendError(())) = self.tx.send(()) {}
+        let _sent = self.tx.send(());
         self.bytes_since_ping = 0;
         self.pinged_once.set();
     }
