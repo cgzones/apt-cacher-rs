@@ -9,9 +9,13 @@ with Nextest, `cargo check` and `cargo clippy`. Keep `--all-targets` for each.
 The default build omits splice. Building splice without Hyper catches
 accidental dependencies on Hyper.
 
-[CI](../.github/workflows/rust.yml) checks the full set of supported feature
-combinations. When measuring coverage, include a run with `--features splice`
-so the report covers the splice backend too.
+[CI](../.github/workflows/rust.yml) runs Nextest with those four configurations
+on pull requests and pushes to `main`. Weekly and manual runs test every
+supported feature combination. All runs build, lint and generate documentation
+for every combination.
+
+When measuring coverage, include a run with `--features splice` so the report
+covers the splice backend too.
 
 Before changing how the proxy handles hostile input or external changes
 to the cache, check the [threat model](threat-model.md). It also explains

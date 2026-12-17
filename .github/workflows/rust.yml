@@ -4,9 +4,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -23,6 +26,9 @@ jobs:
     env:
       RUSTFLAGS: "-D warnings"
       SQLX_OFFLINE: true
+      # The IPv6 integration tests skip where the host has no IPv6
+      # loopback. Make that a failure in CI.
+      APT_CACHER_RS_REQUIRE_IPV6: "1"
       # `default` resolves identically to the explicit `hyper,sendfile,tls_rustls`
       # combination, so excluding it drops two duplicate runs from the powerset.
       HACK: >-
@@ -50,11 +56,18 @@ jobs:
       - name: Lint via Clippy
         run: cargo hack $HACK clippy --all-targets --locked -- -D warnings -D clippy::pedantic
 
+      # Exercise all four HTTP paths and both TLS backends on each change.
+      # Keep these commands in sync with tests/integration/README.md.
       - name: Test
-        env:
-          # The IPv6 integration tests skip where the host has no IPv6
-          # loopback; here that would be a silent pass, so make it a failure.
-          APT_CACHER_RS_REQUIRE_IPV6: "1"
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: |
+          cargo nextest run --locked --all-targets
+          cargo nextest run --locked --all-targets --no-default-features --features hyper,tls_hyper
+          cargo nextest run --locked --all-targets --features splice
+          cargo nextest run --locked --all-targets --no-default-features --features splice,tls_hyper
+
+      - name: Test all supported feature combinations
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo hack $HACK nextest run --all-targets --locked
 
       # Over the powerset, not one config: an intra-doc link to a cfg-gated
