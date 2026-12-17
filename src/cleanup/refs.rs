@@ -9,7 +9,7 @@ use crate::cache_layout::CacheLayout;
 use crate::cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker};
 use crate::database::OriginEntry;
 use crate::error::ErrorReport;
-use crate::fs_open::count_cache_failure;
+use crate::fs_open::{count_cache_failure, is_non_regular_errno};
 use crate::index_parser::{ByHashRef, HashAlgo, hex_decode_exact, parse_release_byhash_digests};
 use crate::integrity::read_release_to_string;
 use crate::log_once::Logged;
@@ -89,11 +89,15 @@ static RELEASE_WALK: WalkContext = WalkContext {
 /// `expected_dists` lists the distributions that must be covered (the
 /// mirror's active-origin dists): a dist whose Release is *absent* is
 /// otherwise invisible here. Pass an empty slice for the flat tree.
+///
+/// `failed` is set when a cache I/O failure, already logged, was the cause
+/// (`UnitStats::failed`).
 pub(super) async fn build_byhash_reference_set(
     cache_root: &Path,
     release_dir: &CachePath,
     layout: CacheLayout,
     expected_dists: &[&str],
+    failed: &mut bool,
 ) -> Option<ByHashReferenceSet> {
     let mut walker = Walker::below(cache_root, release_dir, &RELEASE_WALK, ());
 
@@ -107,7 +111,10 @@ pub(super) async fn build_byhash_reference_set(
     // layout's empty distribution key. Also checked against `expected_dists`.
     let mut coverage: HashMap<String, (bool, bool)> = HashMap::new();
 
-    while let Some(entry) = walker.next().await {
+    let usable = loop {
+        let Some(entry) = walker.next().await else {
+            break true;
+        };
         let Some(name) = entry.name().to_str() else {
             continue;
         };
@@ -118,7 +125,7 @@ pub(super) async fn build_byhash_reference_set(
             if entry.kind() == EntryKind::Dir {
                 entry.report_unexpected("falling back to age-based retention for its by-hash tree");
             }
-            return None;
+            break false;
         }
         let path = entry.path();
         let content = match read_release_to_string(&path).await {
@@ -130,12 +137,13 @@ pub(super) async fn build_byhash_reference_set(
                 // is a concurrent removal.
                 if err.raw_os_error().is_some() && err.kind() != std::io::ErrorKind::NotFound {
                     count_cache_failure(&err);
+                    *failed |= !is_non_regular_errno(&err);
                 }
                 warn!(
                     "Failed to read Release file {path} for by-hash reconciliation; falling back to age-based retention:  {}",
                     ErrorReport(&err)
                 );
-                return None;
+                break false;
             }
         };
         let parsed = match parse_release_byhash_digests(&content, |digest| match digest {
@@ -151,7 +159,7 @@ pub(super) async fn build_byhash_reference_set(
                 warn!(
                     "Failed to parse Release file {path} for by-hash reconciliation; falling back to age-based retention: {reason}"
                 );
-                return None;
+                break false;
             }
         };
         let dist = if layout.is_flat() {
@@ -162,9 +170,11 @@ pub(super) async fn build_byhash_reference_set(
         let algorithms = coverage.entry(dist.to_owned()).or_default();
         algorithms.0 |= parsed.sha256;
         algorithms.1 |= parsed.sha512;
-    }
+    };
 
-    if walker.io_failures() != 0 {
+    // Also when an unusable Release ended the walk early.
+    *failed |= walker.io_failures() != 0;
+    if !usable || walker.io_failures() != 0 {
         return None;
     }
     match walker.finish() {
@@ -263,6 +273,7 @@ mod tests {
             &CachePath::from(root),
             CacheLayout::DistsByHash,
             expected,
+            &mut false,
         )
         .await
     }
@@ -492,7 +503,8 @@ mod tests {
                 dir.path(),
                 &dir.path().join("absent").into(),
                 CacheLayout::DistsByHash,
-                &[]
+                &[],
+                &mut false
             )
             .await
             .is_none()
@@ -506,6 +518,32 @@ mod tests {
         let io_failure = metrics::CACHE_IO_FAILURE.get();
         assert!(dists_references(dir.path(), &[]).await.is_none());
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), io_failure);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_release_fails_the_unit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if nix::unistd::Uid::effective().is_root() {
+            // root ignores mode bits, so the read would succeed.
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sid_InRelease");
+        std::fs::write(&path, release_with_sha256(&[[0xaa; 32]])).expect("write");
+        for (mode, fails) in [(0o000, true), (0o600, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            let mut failed = false;
+            let set = build_byhash_reference_set(
+                dir.path(),
+                &dir.path().into(),
+                CacheLayout::DistsByHash,
+                &[],
+                &mut failed,
+            )
+            .await;
+            assert_eq!((set.is_none(), failed), (fails, fails), "mode {mode:o}");
+        }
     }
 
     #[tokio::test]

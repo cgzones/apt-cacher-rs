@@ -270,16 +270,25 @@ async fn run_byhash_unit(unit: &ByHashUnit, ctx: &MirrorCtx<'_>) -> Result<UnitS
     } else {
         active_origin_distributions(ctx.self_origins)
     };
+    let mut reference_failed = false;
     // `None` means age mode for the whole tree.
     let reference = match expected_dists {
         Some(expected_dists) => {
             let release_dir = CachePaths::new(cache_root).entry_dir(release_layout, mirror.site());
-            build_byhash_reference_set(cache_root, &release_dir, layout, &expected_dists).await
+            build_byhash_reference_set(
+                cache_root,
+                &release_dir,
+                layout,
+                &expected_dists,
+                &mut reference_failed,
+            )
+            .await
         }
         None => None,
     };
 
-    let stats = sweep_byhash_dir(cache_root, unit, reference.as_ref(), ctx.now, mirror).await?;
+    let mut stats = sweep_byhash_dir(cache_root, unit, reference.as_ref(), ctx.now, mirror).await?;
+    stats.failed |= reference_failed;
 
     info!(
         "Removed {} files acquired by-hash for mirror {mirror} ({}; {} unreferenced, {} retained)",
@@ -1059,6 +1068,7 @@ mod tests {
                 &releases.path().into(),
                 CacheLayout::DistsByHash,
                 &["stable", "sid"],
+                &mut false,
             )
             .await;
             assert!(references.is_none(), "malformed references force age mode");

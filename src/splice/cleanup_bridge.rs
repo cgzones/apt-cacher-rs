@@ -108,7 +108,9 @@ pub(crate) async fn cleanup_index_fetch(
             if let Some(answer) =
                 read_cached_index(file, &cache_path, max_bytes, SystemTime::now()).await
             {
-                note_cached_index_touch(conn_details, uri.path(), &cache_path);
+                if matches!(answer, IndexAnswer::Complete(_)) {
+                    note_cached_index_touch(conn_details, uri.path(), &cache_path);
+                }
                 return Ok(answer);
             }
         }
