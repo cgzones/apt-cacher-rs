@@ -2229,6 +2229,20 @@ mod test {
         }
     }
 
+    #[test]
+    fn malformed_client_acl_subnets_are_rejected() {
+        // ipnet accepted these before 2.12.3 (krisprice/ipnet#32, #77); other
+        // parsers read a leading-zero octet as octal.
+        for entry in ["010.0.0.0/8", "::ffff:010.0.0.1/128", "1:2:3:4:5:6:7::8/64"] {
+            for key in ["allowed_proxy_clients", "allowed_webif_clients"] {
+                assert!(
+                    Config::from_toml(&format!("{key} = ['{entry}']")).is_err(),
+                    "{key} accepted {entry}"
+                );
+            }
+        }
+    }
+
     fn bind(s: &str) -> BindOverride {
         let parsed = s.parse::<BindOverride>();
         assert!(parsed.is_ok(), "`{s}` should parse: {parsed:?}");

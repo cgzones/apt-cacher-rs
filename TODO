@@ -1,9 +1,5 @@
 # TODO
 
-* ipnet parser updates:
-  - https://github.com/krisprice/ipnet/issues/32
-  - https://github.com/rust-lang/rust/pull/83652/files
-
 * on the next database schema change add `ON DELETE CASCADE` constraints to improve cleanup
 
 * proxy without caching on quota hit?
