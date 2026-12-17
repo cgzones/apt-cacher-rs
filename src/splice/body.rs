@@ -2511,6 +2511,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn short_body_closes_the_upstream_before_salvaging_the_partial() {
+        use super::super::{
+            CacheTarget, HeadValidators, RateTimestamps, transfer_body,
+            upstream::{PoolCheckout, ResponseBody, pool_checkout},
+        };
+        use crate::{
+            config::ClientHost, http_last_modified::LastModified, http_range::HttpDate,
+            precise_instant::PreciseInstant,
+        };
+        use tokio::io::AsyncWriteExt as _;
+
+        install_runtime_details();
+        let (runtime, resume) = paused_blocking_runtime();
+        runtime.block_on(async {
+            let scratch = ScratchFile::new();
+            let dbarrier = cache_barrier(&scratch.path).await;
+            let target = CacheTarget {
+                writer: CacheWriter::new(scratch.file, 0, None, &dbarrier, &scratch.path),
+                dbarrier,
+                dest_path: scratch.path.with_extension("deb").into(),
+                validators: HeadValidators {
+                    etag: None,
+                    last_modified: LastModified::from_date(HttpDate::UNIX_EPOCH),
+                },
+            };
+            let host = ClientHost::new("short-body.invalid").unwrap();
+            let (mut origin, socket) = connected_tcp_pair().await;
+            let upstream = ResponseBody::new(UpstreamConn::Tcp(socket), host.clone(), 80, true);
+            origin.write_all(b"short").await.unwrap();
+            origin.shutdown().await.unwrap();
+
+            let now = PreciseInstant::now();
+            let mut rates = RateTimestamps::new(now, now);
+            let (result, ()) = tokio::join!(
+                transfer_body(
+                    upstream,
+                    BodyClient::CacheOnly(ClientEnd::Absent),
+                    target,
+                    10,
+                    SpliceRangeFilter::default(),
+                    None,
+                    &mut rates,
+                ),
+                async {
+                    // The disk worker cannot drain the pipe until the peer sees EOF.
+                    let read = tokio::time::timeout(Duration::from_secs(5), origin.read(&mut [0]))
+                        .await
+                        .expect("close the unfinished response before waiting for disk I/O");
+                    assert_eq!(read.unwrap(), 0);
+                    assert!(matches!(
+                        pool_checkout(&host, 80, false),
+                        PoolCheckout::Empty
+                    ));
+                    assert_eq!(std::fs::read(&scratch.path).unwrap(), b"");
+                    resume.send(()).unwrap();
+                }
+            );
+            let failure = result.err().expect("the response ended five bytes early");
+            assert!(matches!(failure.failure(), DownloadFailure::Upstream(_)));
+            assert_eq!(std::fs::read(&scratch.path).unwrap(), b"short");
+        });
+    }
+
     /// Both transports must consume exactly one body and cache all of it,
     /// even if the socket fails at the first in-range byte.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -2581,7 +2645,7 @@ mod tests {
         client.writable().await.unwrap();
 
         let mut config = crate::config::Config::default();
-        config.min_download_rate = Some(nonzero!(10));
+        config.min_download_rate = Some(nonzero!(6));
         config.rate_check_timeframe = nonzero!(1);
         let mut xfer = BodyTransfer::new(
             BodyClient::Attached(&client, local_client()),
@@ -2594,19 +2658,30 @@ mod tests {
         );
         // The range excludes both "xx" and "-outside" from the resumed body.
         let batch = xfer.cache.buffer_mut();
-        batch.sink.buf.extend_from_slice(b"xxsentsuffix-outside");
-        batch.queue(20);
-        assert_eq!(xfer.note_chunk(20), 0..20);
+        batch.sink.buf.extend_from_slice(b"xxsent");
+        batch.queue(6);
+        assert_eq!(xfer.note_chunk(6), 0..6);
         xfer.check_upstream_rate()
-            .expect("20 upstream bytes exceed the 10 B/s floor");
+            .expect("6 upstream bytes meet the floor, 4 client bytes do not");
 
         // A short write from the buffer trips the client checker. The
         // handoff has to flush the batch before the file reader takes over.
         write_client_or_demote(&mut xfer, 2..6).await.unwrap();
         assert_eq!(xfer.client_file_pos, 13);
         assert_eq!(xfer.client_remaining, 6);
-        assert_eq!(xfer.cache.position(), 27);
+        assert_eq!(xfer.cache.position(), 13);
         assert!(xfer.counter.is_none(), "client accounting was handed off");
+
+        // The next read is for the cache alone. Only the file reader
+        // should deliver the part of it still owed to the client.
+        let batch = xfer.cache.buffer_mut();
+        batch.sink.recycle();
+        batch.sink.buf.extend_from_slice(b"suffix-outside");
+        batch.queue(14);
+        assert_eq!(xfer.note_chunk(14), 6..20);
+        write_client_or_demote(&mut xfer, 0..6).await.unwrap();
+        xfer.flush().await.unwrap();
+        assert_eq!(xfer.cache.position(), 27);
         let outcome = xfer.finish();
         assert_eq!(outcome.client_bytes, 4);
         let ClientEnd::Demoted(handle) = outcome.client else {
@@ -2619,6 +2694,45 @@ mod tests {
         peer.read_exact(&mut delivered).await.unwrap();
         assert_eq!(&delivered, b"sent");
         assert_demotion_suffix(handle, peer).await;
+    }
+
+    /// Only the first pipe buffer fits in the cache pipe. Whether delivery
+    /// aborts or moves to file serving, the unique tail must land exactly once.
+    fn stage_short_tee(xfer: &mut BodyTransfer<'_, SplicePipes>) {
+        nix::fcntl::fcntl(
+            &xfer.cache.batch().sink.tx,
+            nix::fcntl::FcntlArg::F_SETPIPE_SZ(1),
+        )
+        .unwrap();
+        accumulate(xfer.cache.pipes_mut(), b"sent");
+        accumulate(xfer.cache.pipes_mut(), b"suffix");
+        assert_eq!(xfer.note_chunk(10), 0..10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn client_abort_after_a_short_tee_keeps_the_unique_tail() {
+        install_runtime_details();
+        let scratch = ScratchFile::new();
+        let mut barrier = cache_barrier(&scratch.path).await;
+        let mut writer = CacheWriter::new(scratch.file, 0, None, &barrier, &scratch.path);
+        let (_peer, client) = connected_tcp_pair().await;
+        shutdown_client_write(&client);
+        let mut xfer = BodyTransfer::new(
+            BodyClient::Attached(&client, local_client()),
+            writer.install_pipes().unwrap(),
+            &mut barrier,
+            SpliceRangeFilter { skip: 0, send: 10 },
+            10,
+            None,
+            global_config(),
+        );
+        stage_short_tee(&mut xfer);
+        tee_and_splice(&mut xfer, 10).await.unwrap();
+        xfer.flush().await.unwrap();
+        let outcome = xfer.finish();
+        assert!(matches!(outcome.client, ClientEnd::Aborted(_)));
+        assert_eq!(outcome.client_bytes, 0);
+        assert_eq!(std::fs::read(&scratch.path).unwrap(), b"sentsuffix");
     }
 
     /// With the whole body received, a slow upstream window fails nothing:
@@ -2645,17 +2759,7 @@ mod tests {
             None,
             &config,
         );
-        // A one-page cache pipe can only tee the first of these two pipe
-        // buffers. The client trips the rate checker after "sent", leaving
-        // a unique tail that must still land exactly once.
-        nix::fcntl::fcntl(
-            &xfer.cache.batch().sink.tx,
-            nix::fcntl::FcntlArg::F_SETPIPE_SZ(1),
-        )
-        .unwrap();
-        accumulate(xfer.cache.pipes_mut(), b"sent");
-        accumulate(xfer.cache.pipes_mut(), b"suffix");
-        assert_eq!(xfer.note_chunk(10), 0..10);
+        stage_short_tee(&mut xfer);
         assert!(xfer.check_upstream_rate().is_err(), "the window is armed");
         tee_and_splice(&mut xfer, 10)
             .await
