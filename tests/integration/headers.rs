@@ -473,6 +473,7 @@ fn not_modified_304_has_the_proxy_response_headers() {
         );
     }
     assert_http_date(header_of(&resp, "date"), "304 Date");
+    assert!(resp.bytes().expect("body").is_empty());
 }
 
 // ---------------------------------------------------------------------------

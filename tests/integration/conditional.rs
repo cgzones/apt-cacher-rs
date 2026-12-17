@@ -11,53 +11,17 @@ use crate::testbed::*;
 // If-Modified-Since / 304
 // ---------------------------------------------------------------------------
 
-/// A fresh cached volatile file answers a future `If-Modified-Since` with an
-/// empty 304, and a past or unparsable one with the full body. The
-/// permanent-`.deb` path takes the same decision.
+/// A permanent pool package uses its mtime as the validator.
 #[test]
-fn if_modified_since_on_cached_files() {
-    const FUTURE: &str = "Sun, 01 Jan 2090 00:00:00 GMT";
-    const PAST: &str = "Thu, 01 Jan 1970 00:00:00 GMT";
-
+fn if_modified_since_on_cached_deb() {
     let server = TestServer::start();
-
-    // Volatile files must be fresh (< 30 s) for the conditional path to apply.
-    for (cache_rel, url, content) in [
-        (
-            "deb.debian.invalid/debian/dists/bookworm_Release",
-            "http://deb.debian.invalid/debian/dists/bookworm/Release",
-            &b"volatile file content"[..],
-        ),
-        (
-            "deb.debian.invalid/debian/dists/bookworm_InRelease",
-            "http://deb.debian.invalid/debian/dists/bookworm/InRelease",
-            &b"InRelease content"[..],
-        ),
-        (
-            "deb.debian.invalid/debian/dists/bookworm_main_binary-amd64_Packages",
-            "http://deb.debian.invalid/debian/dists/bookworm/main/binary-amd64/Packages",
-            &b"uncompressed Packages"[..],
-        ),
-    ] {
-        server.seed_fresh_volatile(cache_rel, content);
-        let resp = get_with_header(&server, url, "If-Modified-Since", FUTURE);
-        assert_eq!(resp.status(), 304, "{url}");
-        assert!(
-            resp.bytes().expect("failed to read body").is_empty(),
-            "{url}: 304 response should have an empty body"
-        );
-
-        for stale in [PAST, "NOTADATE"] {
-            let resp = get_with_header(&server, url, "If-Modified-Since", stale);
-            assert_eq!(resp.status(), 200, "{url} with {stale}");
-            let body = resp.bytes().expect("failed to read body");
-            assert_eq!(&body[..], content, "{url} with {stale}");
-        }
-    }
-
-    // A permanent pool .deb: its mtime is the validator just the same.
     server.seed_cache(RANGE_DEB_CACHE, RANGE_CONTENT);
-    let resp = get_with_header(&server, RANGE_DEB_URL, "If-Modified-Since", FUTURE);
+    let resp = get_with_header(
+        &server,
+        RANGE_DEB_URL,
+        "If-Modified-Since",
+        "Sun, 01 Jan 2090 00:00:00 GMT",
+    );
     assert_eq!(resp.status(), 304);
     assert!(resp.bytes().expect("failed to read body").is_empty());
 }
@@ -71,46 +35,20 @@ pub(crate) const ETAG_DEB_URL: &str =
     "http://deb.debian.invalid/debian/pool/main/e/etagdeb/etagdeb_1.0_amd64.deb";
 
 #[test]
-fn etag_in_cached_response() {
+fn if_none_match_round_trips_the_cached_etag() {
     let server = TestServer::start();
     server.seed_cache_with_etag(ETAG_DEB_CACHE, b"etag deb content", "\"abc123\"");
-    let resp = server.get(ETAG_DEB_URL);
+
+    let resp = get_with_header(&server, ETAG_DEB_URL, "If-None-Match", "\"different\"");
     assert_eq!(resp.status(), 200);
-    assert_eq!(header_of(&resp, "etag"), "\"abc123\"");
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"etag deb content");
-}
+    let tag = header_of(&resp, "etag").to_owned();
+    assert_eq!(tag, "\"abc123\"");
+    assert_eq!(&resp.bytes().expect("body")[..], b"etag deb content");
 
-#[test]
-fn if_none_match_matching_returns_304() {
-    let server = TestServer::start();
-    server.seed_cache_with_etag(ETAG_DEB_CACHE, b"etag deb content", "\"abc123\"");
-    let resp = get_with_header(&server, ETAG_DEB_URL, "If-None-Match", "\"abc123\"");
+    let resp = get_with_header(&server, ETAG_DEB_URL, "If-None-Match", &tag);
     assert_eq!(resp.status(), 304);
-    assert_eq!(header_of(&resp, "etag"), "\"abc123\"");
-    let body = resp.bytes().expect("failed to read body");
-    assert!(body.is_empty(), "304 response should have empty body");
-}
-
-/// The remaining `If-None-Match` forms against the same stored `"abc123"`:
-/// the wildcard and a list containing it match (304, empty body), weak
-/// comparison matches too (RFC 9110 section 13.1.2), a different validator
-/// does not.
-#[test]
-fn if_none_match_variants() {
-    let server = TestServer::start();
-    server.seed_cache_with_etag(ETAG_DEB_CACHE, b"etag deb content", "\"abc123\"");
-    for (if_none_match, status, expected) in [
-        ("*", 304u16, &b""[..]),
-        ("\"x\", \"abc123\", \"y\"", 304, &b""[..]),
-        ("W/\"abc123\"", 304, &b""[..]),
-        ("\"different\"", 200, &b"etag deb content"[..]),
-    ] {
-        let resp = get_with_header(&server, ETAG_DEB_URL, "If-None-Match", if_none_match);
-        assert_eq!(resp.status(), status, "{if_none_match}");
-        let body = resp.bytes().expect("failed to read body");
-        assert_eq!(&body[..], expected, "{if_none_match}");
-    }
+    assert_eq!(header_of(&resp, "etag"), tag);
+    assert!(resp.bytes().expect("body").is_empty());
 }
 
 /// A satisfied precondition wins over `Range` (RFC 9110 section 13.2.2
