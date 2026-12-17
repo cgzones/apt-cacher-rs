@@ -304,11 +304,13 @@ fn prepare_cache_dir(cache_path: &Path) -> Result<CacheDirLock, SetupError> {
 
         let xattr_probe_path = cache_path.join(".xattr_probe");
 
+        // Never truncated: a hard link planted at the name would empty the
+        // cached file it shares an inode with. The probe writes no data.
         let xattr_probe_file = open_regular(
             nofollow_nonblock_options()
                 .write(true)
                 .create(true)
-                .truncate(true),
+                .truncate(false),
             "create extended attribute probe file",
             &xattr_probe_path,
         )?;
@@ -768,6 +770,19 @@ mod tests {
         let _lock = prepare_cache_dir(tmp.path()).expect("setup");
         assert!(scratch.is_dir());
         assert!(!scratch.join("leftover").exists(), "leftovers are purged");
+    }
+
+    /// An outside change (`docs/threat-model.md`): the probe must not empty
+    /// the cached file a planted hard link shares an inode with.
+    #[test]
+    fn the_xattr_probe_leaves_a_linked_file_intact() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cached = tmp.path().join("cached.deb");
+        std::fs::write(&cached, b"payload").expect("write");
+        std::fs::hard_link(&cached, tmp.path().join(".xattr_probe")).expect("hard link");
+
+        let _lock = prepare_cache_dir(tmp.path()).expect("setup");
+        assert_eq!(std::fs::read(&cached).expect("read"), b"payload");
     }
 
     #[test]
