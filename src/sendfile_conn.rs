@@ -29,7 +29,6 @@ use bytes::{BytesMut, buf::Buf as _};
 use http::{
     StatusCode,
     header::{CONNECTION, HOST, VIA},
-    uri::PathAndQuery,
 };
 use nix::sys::sendfile::sendfile;
 #[cfg(feature = "hyper")]
@@ -959,7 +958,7 @@ async fn try_sendfile_request(
         }
     };
 
-    let (requested_host, requested_port) = match preflight_target(
+    let (requested_host, requested_port, path_and_query) = match preflight_target(
         &uri,
         || {
             req.headers
@@ -970,7 +969,11 @@ async fn try_sendfile_request(
         &client,
         &acls,
     ) {
-        Ok(RequestTarget::Proxy { host, port }) => (host, port),
+        Ok(RequestTarget::Proxy {
+            host,
+            port,
+            path_and_query,
+        }) => (host, port, path_and_query),
         Ok(RequestTarget::WebUi) => {
             let conn_action = compute_conn_action(&req, *conn_version, &client);
             let conn = ClientConn::new(stream, *conn_version, conn_action);
@@ -993,7 +996,6 @@ async fn try_sendfile_request(
     // `record_uncacheable`, and runs once per request: a handoff carries its
     // outcome to hyper.
     let uri_path = uri.path();
-    let path_and_query = uri.path_and_query().map_or(uri_path, PathAndQuery::as_str);
     let conn_details =
         match dispatch_request(path_and_query, requested_host, requested_port, &client) {
             DispatchOutcome::Cache(conn_details) => conn_details,

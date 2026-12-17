@@ -378,10 +378,12 @@ pub(crate) enum RequestTarget<'a> {
     /// Absolute-form request to a mirror from a client permitted by
     /// `allowed_proxy_clients`.  `host` is the raw authority host, still to
     /// be validated by `permitted_host_cache::authorize_cache_access`;
-    /// `port` is `None` for the default port.
+    /// `port` is `None` for the default port. `path_and_query` retains the
+    /// original query and has an absolute path.
     Proxy {
         host: &'a str,
         port: Option<NonZero<u16>>,
+        path_and_query: &'a str,
     },
 }
 
@@ -412,12 +414,12 @@ pub(crate) fn preflight_target<'a, 'h>(
     // authority-form target (`GET host:port`) parses into a URI with an
     // authority but no path, which neither the dispatcher nor the upstream
     // relay can forward.
-    if uri.path_and_query().is_none() || !uri.path().starts_with('/') {
+    let Some(path_and_query) = uri.path_and_query().filter(|pq| pq.path().starts_with('/')) else {
         warn_once_or_info!(
             "Unsupported request target `{uri}` from client {client}; returning 400"
         );
         return Err(RejectReason::InvalidTarget);
-    }
+    };
 
     let Some(authority) = uri.authority() else {
         let host = host_header();
@@ -470,6 +472,7 @@ pub(crate) fn preflight_target<'a, 'h>(
     Ok(RequestTarget::Proxy {
         host: authority.host(),
         port,
+        path_and_query: path_and_query.as_str(),
     })
 }
 
@@ -1052,20 +1055,28 @@ mod tests {
     }
 
     #[test]
+    fn preflight_target_preserves_the_proxy_path_and_query() {
+        let uri = "http://deb.example.com/debian//Packages?key=a%2Fb"
+            .parse()
+            .unwrap();
+        assert!(matches!(
+            preflight_target(&uri, || None, &local_client(), &OPEN_ACLS),
+            Ok(RequestTarget::Proxy {
+                path_and_query: "/debian//Packages?key=a%2Fb",
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn preflight_target_absolute_form_yields_host_and_port() {
         fn expect_proxy<'a>(
             target: &Result<RequestTarget<'a>, RejectReason>,
         ) -> (&'a str, Option<NonZero<u16>>) {
-            assert!(
-                matches!(target, Ok(RequestTarget::Proxy { .. })),
-                "expected Proxy target, got {target:?}"
-            );
-            let proxy = if let Ok(RequestTarget::Proxy { host, port }) = target {
-                Some((*host, *port))
-            } else {
-                None
+            let Ok(RequestTarget::Proxy { host, port, .. }) = target else {
+                unreachable!("expected Proxy target, got {target:?}");
             };
-            proxy.expect("asserted above")
+            (*host, *port)
         }
 
         let client = local_client();

@@ -31,7 +31,7 @@ use http::{
         IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, ToStrError,
         USER_AGENT, VIA,
     },
-    uri::{Authority, PathAndQuery},
+    uri::Authority,
 };
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt as _, Empty};
@@ -2400,13 +2400,17 @@ async fn dispatch_client_request(
         return reject_response(reason);
     }
 
-    let (requested_host, requested_port) = match preflight_target(
+    let (requested_host, requested_port, path_and_query) = match preflight_target(
         req.uri(),
         || req.headers().get(HOST).map(HeaderValue::as_bytes),
         &client,
         &acls,
     ) {
-        Ok(RequestTarget::Proxy { host, port }) => (host, port),
+        Ok(RequestTarget::Proxy {
+            host,
+            port,
+            path_and_query,
+        }) => (host, port, path_and_query),
         Ok(RequestTarget::WebUi) => {
             return serve_web_interface(req.uri(), &appstate)
                 .await
@@ -2422,13 +2426,9 @@ async fn dispatch_client_request(
         Err((status, msg)) => return quick_response_closing(status, msg),
     };
 
+    let outcome = dispatch_request(path_and_query, requested_host, requested_port, &client);
     let req = strip_request_body(client, req);
-
-    let path_and_query = req
-        .uri()
-        .path_and_query()
-        .map_or_else(|| req.uri().path(), PathAndQuery::as_str);
-    match dispatch_request(path_and_query, requested_host, requested_port, &client) {
+    match outcome {
         DispatchOutcome::Cache(conn_details) => {
             process_cache_request(conn_details, req, appstate).await
         }
