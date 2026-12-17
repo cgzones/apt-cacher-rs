@@ -590,7 +590,7 @@ fn http10_request_gets_valid_response() {
 fn byhash_short_hash_not_matched() {
     // A 40-char (SHA1-length) tail must NOT match the by-hash classifier
     // (which requires 64 or 128 hex chars). The request should fall through
-    // to the simple proxy uncached.
+    // through as an uncached passthrough.
     let body = b"passthrough body for short-hash";
     let upstream = MockUpstream::status(200, body);
 
@@ -687,8 +687,8 @@ fn rejected_request_error_bodies() {
 
 /// `.diff/Index` is not a recognized cacheable shape (only the timestamped
 /// `.diff/T-...` patch files are cached, or refused with 410 when
-/// `reject_pdiff_requests` is set), so these requests pass through the
-/// simple proxy and the upstream's 404 is relayed.
+/// `reject_pdiff_requests` is set), so these requests are passed
+/// through and the upstream's 404 is relayed.
 #[test]
 fn diff_index_files_relay_the_upstream_404() {
     let upstream = MockUpstream::fixed(ResponseSpec::new(404, Vec::new()));
@@ -869,7 +869,7 @@ fn proxy_preserves_path_boundaries() {
     assert_eq!(upstream.recorded_paths(), [path]);
 }
 
-/// Use a different suite for each request so all three headers exercise
+/// Use a different distribution for each request so all three headers exercise
 /// a download, even if the previous response is already cached.
 #[test]
 fn invalid_ranges_and_excess_etags_serve_the_full_download() {
@@ -899,7 +899,7 @@ fn invalid_ranges_and_excess_etags_serve_the_full_download() {
 /// request behind them is answered exactly once. The sendfile backend used
 /// to advance its buffer past the first `LF LF` only, so each pair of the
 /// leading empty lines replayed the (keep-alive) request -- for a cache miss
-/// or a pass-through, one more upstream fetch each.
+/// or a passthrough, one more upstream fetch each.
 #[test]
 fn leading_empty_lines_do_not_replay_a_request() {
     let server = TestServer::start();
@@ -923,7 +923,7 @@ fn leading_empty_lines_do_not_replay_a_request() {
     }
 }
 
-/// The same for requests that go upstream (a pass-through, which a
+/// The same for requests that go upstream (a passthrough, which a
 /// hyper-less-splice build relays itself and a sendfile build hands to
 /// hyper together with the buffered successor): one upstream fetch per
 /// request, however many empty lines precede it.
@@ -970,7 +970,7 @@ fn request_carrying_own_via_is_rejected_with_508() {
 /// leaves the connection to the request's own `Connection` semantics.
 ///
 /// Gated like `connect.rs`'s `hyper_tunnel_keeps_its_connection_slot`: the
-/// pass-through GET of [`connection_served_by_hyper`] first hands a sendfile
+/// passthrough GET of [`connection_served_by_hyper`] first hands a sendfile
 /// connection to hyper.
 #[cfg(not(feature = "splice"))]
 #[test]

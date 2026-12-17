@@ -1,6 +1,6 @@
-//! Cache-less pass-through relay: [`splice_simple_proxy`] connects upstream,
+//! The relay of a passthrough: [`splice_passthrough`] connects upstream,
 //! forwards the request and relays the complete response (headers rewritten
-//! by [`rewrite_simple_proxy_headers`], body via `BodyFraming::relay_to_client`)
+//! by [`rewrite_relay_headers`], body via `BodyFraming::relay_to_client`)
 //! with no caching, active-download tracking or resume handling.
 
 use std::io::ErrorKind;
@@ -9,7 +9,7 @@ use http::StatusCode;
 use tracing::{debug, info, trace};
 
 use super::UpstreamEndpoint;
-use crate::config::ClientHost;
+use crate::config::WireHost;
 use crate::database_task::{DatabaseCommand, send_db_command};
 use crate::deb_mirror::{Origin, OriginSighting};
 use crate::error::ErrorReport;
@@ -32,7 +32,7 @@ use super::{SpliceProxyError, VOLATILE_BODY_MAX};
 use crate::transfer_error::UpstreamError;
 use crate::upstream_head::{BodyFraming, RelayedHeaders};
 
-/// Rewrite upstream response headers for the simple-proxy pass-through.
+/// Rewrite upstream response headers for a relay.
 ///
 /// Drops every line [`RelayedHeaders`] drops (hop-by-hop, `Connection:`
 /// nominations, framing) and emits exactly one `Connection:` header of our
@@ -45,7 +45,7 @@ use crate::upstream_head::{BodyFraming, RelayedHeaders};
 /// a conflicting `Content-Length`) and read the body's tail as a forged next
 /// response. Returns the connection action the head announced, which the
 /// caller must apply.
-pub(super) fn rewrite_simple_proxy_headers(
+pub(super) fn rewrite_relay_headers(
     raw_headers: &[u8],
     conn_version: ConnectionVersion,
     requested_action: ConnectionAction,
@@ -104,12 +104,12 @@ pub(super) fn rewrite_simple_proxy_headers(
 /// relayed body was close-delimited and the connection has to close.
 ///
 /// `endpoint` is the upstream the client named and is dialled; a 2xx answer's
-/// `Origin` row is recorded under `canonical_host`, the alias' main host the
+/// `Origin` row is recorded under `main_host`, the alias' main host the
 /// dispatcher resolved.
-pub(crate) async fn splice_simple_proxy(
+pub(crate) async fn splice_passthrough(
     conn: ClientConn<'_>,
     endpoint: UpstreamEndpoint<'_>,
-    canonical_host: ClientHost,
+    main_host: WireHost,
     upstream_path: &str,
     client: ClientInfo,
     request_received_at: PreciseInstant,
@@ -120,11 +120,11 @@ pub(crate) async fn splice_simple_proxy(
     // `upstream_path`.
     let original_uri_path = split_query(upstream_path).0;
 
-    // Counts this passthrough as an active client download until return.
+    // Counts this passthrough as an active delivery until return.
     // The hyper passthrough is counted via `AccountedBody`; this one serves
     // synchronously inside this frame and would otherwise be invisible to
     // the counter.
-    let _client_count = client_counter::ClientDownload::new();
+    let _client_count = client_counter::ClientDelivery::new();
 
     let UpstreamExchange {
         conn: upstream,
@@ -139,20 +139,20 @@ pub(crate) async fn splice_simple_proxy(
         UpstreamRequest::plain(&host_authority, upstream_path),
         None,
     )
-        .await
-        .map_err(|err| {
-            // The report names the attempted target itself.
-            // A passthrough's path names no mirror: no per-mirror attribution.
-            SpliceProxyError::Upstream(err.conclude(None, |err| {
-                warn_once_or_info_logged!(
-                    "simple proxy: failed to fetch the pass-through for client {client}; returning 502:  {}",
-                    ErrorReport(err)
-                )
-            }))
-        })?;
+    .await
+    .map_err(|err| {
+        // The report names the attempted target itself.
+        // A passthrough's path names no mirror: no per-mirror attribution.
+        SpliceProxyError::Upstream(err.conclude(None, |err| {
+            warn_once_or_info_logged!(
+                "relay: failed to fetch for client {client}; returning 502:  {}",
+                ErrorReport(err)
+            )
+        }))
+    })?;
 
     debug!(
-        "simple proxy: upstream returned {} for {upstream_path} from {host_authority}",
+        "relay: upstream returned {} for {upstream_path} from {host_authority}",
         resp.status_code
     );
 
@@ -164,7 +164,7 @@ pub(crate) async fn splice_simple_proxy(
     if let Err(reason) = resp.check_relayable(body_prefix.len() as u64) {
         reason.record_metrics(None);
         warn_once_or_info!(
-            "simple proxy: unrelayable upstream response {} for {upstream_path} from {host_authority} ({}); returning 502",
+            "relay: unrelayable upstream response {} for {upstream_path} from {host_authority} ({}); returning 502",
             resp.status_code,
             reason.body()
         );
@@ -172,10 +172,10 @@ pub(crate) async fn splice_simple_proxy(
             .write_invalid(StatusCode::BAD_GATEWAY, reason.body(), None)
             .await
             .map(|()| conn.action)
-            .map_err(SpliceProxyError::client("simple-proxy reject 502"));
+            .map_err(SpliceProxyError::client("relay reject 502"));
     }
 
-    let (rewritten_headers, conn_action) = match rewrite_simple_proxy_headers(
+    let (rewritten_headers, conn_action) = match rewrite_relay_headers(
         &hdr_buf[..hdr_end],
         conn.version,
         conn.action,
@@ -184,9 +184,9 @@ pub(crate) async fn splice_simple_proxy(
     ) {
         Ok(s) => s,
         Err(err) => {
-            let reported = UpstreamError::io("passthrough headers", err).conclude(None, |err| {
+            let reported = UpstreamError::io("relay headers", err).conclude(None, |err| {
                 warn_once_or_info_logged!(
-                    "simple proxy: failed to rewrite headers for {upstream_path} from {host_authority}; returning 502:  {}",
+                    "relay: failed to rewrite headers for {upstream_path} from {host_authority}; returning 502:  {}",
                     ErrorReport(err)
                 )
             });
@@ -197,14 +197,14 @@ pub(crate) async fn splice_simple_proxy(
     trace!("Outgoing rewritten headers:\n{rewritten_headers:?}");
 
     metrics::record_client_status(resp.status_code);
-    metrics::REQUESTS_PASSTHROUGH.increment();
+    metrics::REQUESTS_RELAY.increment();
 
     // Record an Origin row on a 2xx response (only that proves the index
     // exists), for a path the cache itself would accept, so cleanup can find
     // the owning mirror.
     if resp.status_code.is_success()
         && let Some(origin) =
-            Origin::from_path(original_uri_path, canonical_host, endpoint.port, &client)
+            Origin::from_path(original_uri_path, main_host, endpoint.port, &client)
     {
         let cmd = DatabaseCommand::Origin(origin, OriginSighting::Upstream);
         send_db_command(cmd).await;
@@ -213,7 +213,7 @@ pub(crate) async fn splice_simple_proxy(
     let t_client_first = PreciseInstant::now();
     write_all_to_stream(conn.stream, &rewritten_headers, WritePhase::Header)
         .await
-        .map_err(SpliceProxyError::client("simple-proxy headers"))?;
+        .map_err(SpliceProxyError::client("relay headers"))?;
 
     // Relayed by the same `resp.framing` the rewritten head announced.
     let forwarded: u64 = resp
@@ -227,20 +227,20 @@ pub(crate) async fn splice_simple_proxy(
         )
         .await
         .map_err(|failure| SpliceProxyError::AfterHeader {
-            phase: "simple-proxy body",
+            phase: "relay body",
             failure,
         })?;
 
     let t_done = PreciseInstant::now();
     let in_time = request_received_at.elapsed();
     info!(
-        "simple proxy: passed through {upstream_path} from host {host_authority} for client {client} in {} ({}, {})",
+        "relay: relayed {upstream_path} from host {host_authority} for client {client} in {} ({}, {})",
         HumanFmt::Time(in_time),
         rate_log::upstream_segment(forwarded, t_done.duration_since(resp.request_sent_at)),
         rate_log::client_segment(forwarded, t_done.duration_since(t_client_first)),
     );
 
-    metrics::SERVED_PASSTHROUGH.increment();
+    metrics::SERVED_RELAY.increment();
     metrics::SERVED_TOTAL.increment();
 
     Ok(conn_action)
@@ -253,7 +253,7 @@ mod tests {
     /// However many `Connection` lines the upstream sent, the head carries
     /// exactly one (ours), and no field they nominate (RFC 9110 §7.6.1).
     #[test]
-    fn rewrite_simple_proxy_headers_replaces_connection_and_drops_nominated() {
+    fn rewrite_relay_headers_replaces_connection_and_drops_nominated() {
         let raw = b"HTTP/1.1 200 OK\r\n\
                     Connection: keep-alive\r\n\
                     Connection: close, X-Custom-Hop\r\n\
@@ -261,7 +261,7 @@ mod tests {
                     Content-Type: text/plain\r\n\
                     Content-Length: 5\r\n\
                     \r\n";
-        let (out, _) = rewrite_simple_proxy_headers(
+        let (out, _) = rewrite_relay_headers(
             raw,
             ConnectionVersion::Http11,
             ConnectionAction::KeepAlive,
@@ -293,7 +293,7 @@ mod tests {
     /// there are or whichever `Connection:` nominates: the head announces the
     /// framing the relay applies, once, and nothing for a bodyless status.
     #[test]
-    fn rewrite_simple_proxy_headers_announces_only_the_relay_framing() {
+    fn rewrite_relay_headers_announces_only_the_relay_framing() {
         let raw = b"HTTP/1.1 200 OK\r\n\
                     Connection: Content-Length, Transfer-Encoding\r\n\
                     Transfer-Encoding: gzip\r\n\
@@ -359,14 +359,9 @@ mod tests {
                 vec![],
             ),
         ] {
-            let (out, _) = rewrite_simple_proxy_headers(
-                raw,
-                version,
-                ConnectionAction::KeepAlive,
-                status,
-                framing,
-            )
-            .expect("rewrite should succeed");
+            let (out, _) =
+                rewrite_relay_headers(raw, version, ConnectionAction::KeepAlive, status, framing)
+                    .expect("rewrite should succeed");
             let out = String::from_utf8(out).unwrap();
             assert_eq!(
                 framing_lines(&out),
@@ -410,7 +405,7 @@ mod tests {
                 (ConnectionAction::KeepAlive, expected),
                 (ConnectionAction::Close, "close"),
             ] {
-                let (out, action) = rewrite_simple_proxy_headers(
+                let (out, action) = rewrite_relay_headers(
                     b"HTTP/1.1 200 OK\r\n\r\n",
                     version,
                     requested,
@@ -435,7 +430,7 @@ mod tests {
     #[test]
     fn relay_preserves_opaque_header_bytes() {
         let raw = b"HTTP/1.1 200 OK\r\nX-Opaque: \xff\x80\r\nContent-Length: 0\r\n\r\n";
-        let (out, _) = rewrite_simple_proxy_headers(
+        let (out, _) = rewrite_relay_headers(
             raw,
             ConnectionVersion::Http11,
             ConnectionAction::KeepAlive,

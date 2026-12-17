@@ -363,10 +363,10 @@ impl<'a> CachePaths<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
 
     fn cache_host(s: &str) -> CacheHost {
-        ClientHost::new(s).expect("valid host").into_cache_host()
+        WireHost::new(s).expect("valid host").into_cache_host()
     }
 
     #[expect(non_snake_case, reason = "reads as the constant it stands in for")]
@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn scratch_paths_live_directly_under_the_root() {
         assert!(
-            ClientHost::new(SUBDIR_SCRATCH).is_err(),
+            WireHost::new(SUBDIR_SCRATCH).is_err(),
             "scratch must be disjoint from valid hosts and alias targets"
         );
         assert_eq!(

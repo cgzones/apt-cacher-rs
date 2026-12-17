@@ -24,7 +24,7 @@ pub(crate) enum Mechanism {
     #[cfg(feature = "hyper")]
     Stream,
     /// hyper, streamed from an in-flight download through an in-process
-    /// channel: late joiners and the client that started the download.
+    /// channel: joiners and the client that started the download.
     #[cfg(feature = "hyper")]
     Channel,
     /// sendfile(2) from the cache file.
@@ -87,14 +87,14 @@ impl Mechanism {
 pub(crate) enum Role {
     /// "Served cached file ... for client ..."
     Cached,
-    /// "Served downloading file ... for client ..." - the client whose
+    /// "Served in-flight file ... for client ..." - the client whose
     /// request started the download (hyper streams it from the download
     /// like a joiner, but it joined nothing).
     #[cfg(feature = "hyper")]
     Originator,
-    /// "Served downloading file ... for joining client ..." - keep the
+    /// "Served in-flight file ... for joining client ..." - keep the
     /// "joining client" wording, it is a documented log marker.
-    LateJoiner,
+    Joiner,
 }
 
 impl Role {
@@ -102,8 +102,8 @@ impl Role {
         match self {
             Self::Cached => ("cached", "client"),
             #[cfg(feature = "hyper")]
-            Self::Originator => ("downloading", "client"),
-            Self::LateJoiner => ("downloading", "joining client"),
+            Self::Originator => ("in-flight", "client"),
+            Self::Joiner => ("in-flight", "joining client"),
         }
     }
 }
@@ -248,13 +248,13 @@ mod tests {
         }
     }
 
-    /// The completion-line wording is fixed: a late-joiner serve says
+    /// The completion-line wording is fixed: a joiner serve says
     /// "joining client", never "client", and the mechanism token is the
     /// `via <token>` an operator greps for.
     #[test]
     fn completion_line_wording_stays_the_documented_one() {
         assert_eq!(Role::Cached.words(), ("cached", "client"));
-        assert_eq!(Role::LateJoiner.words(), ("downloading", "joining client"));
+        assert_eq!(Role::Joiner.words(), ("in-flight", "joining client"));
 
         #[cfg(feature = "hyper")]
         {

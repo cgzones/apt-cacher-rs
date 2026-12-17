@@ -19,7 +19,7 @@ use tracing::error;
 use crate::{
     cache_paths::CachePaths,
     client_trouble::ClientTrouble,
-    config::{ClientHost, Config},
+    config::{Config, WireHost},
     database::{ClientStatEntry, MirrorStatEntry, OriginEntry, TopPackageEntry},
     deb_mirror::is_deb_package,
     error::ErrorReport,
@@ -244,7 +244,7 @@ mod mirror_cells {
     use std::time::Duration;
 
     use crate::{
-        config::ClientHost,
+        config::WireHost,
         mirror_health::MirrorHealth,
         mirror_indexes::{self, IndexAge, IndexState, MirrorIndexes},
         mirror_perf::MirrorPerf,
@@ -300,7 +300,7 @@ mod mirror_cells {
     /// failed HTTPS probe -- of the mirror or of an alias -- warns.
     pub(super) struct SchemeChip<'a> {
         pub(super) verdict: SchemeVerdict,
-        pub(super) aliases: &'a [(&'a ClientHost, SchemeVerdict)],
+        pub(super) aliases: &'a [(&'a WireHost, SchemeVerdict)],
     }
     impl Display for SchemeChip<'_> {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -428,11 +428,11 @@ mod mirror_cells {
     }
 
     /// A mirror's index age (`mirror_indexes`): its newest known index's
-    /// age at the latest confirmation across suites, notice once that index
+    /// age at the latest confirmation across distributions, notice once that index
     /// was re-served past two weeks old (the mirror stopped syncing), marked
-    /// unconfirmed when only its idle suite's age grew that far, warn once a
-    /// suite was served past its `Valid-Until:`. The title lists every
-    /// suite.
+    /// unconfirmed when only its idle distribution's age grew that far, warn once a
+    /// distribution was served past its `Valid-Until:`. The title lists every
+    /// distribution.
     pub(super) struct IndexAgeCell<'a> {
         pub(super) indexes: Option<&'a MirrorIndexes>,
         /// `verify_checksums`, whose ingest reads the indexes.
@@ -460,8 +460,8 @@ mod mirror_cells {
             };
             write!(f, "<span{class} title=\"")?;
             let mut sep = "";
-            for (suite, index) in indexes.suites() {
-                write!(f, "{sep}{}: ", HtmlEscape(suite))?;
+            for (distribution, index) in indexes.distributions() {
+                write!(f, "{sep}{}: ", HtmlEscape(distribution))?;
                 match index.header.date {
                     Some(date) => write!(f, "dated {}", UtcText(date))?,
                     None => f.write_str("undated")?,
@@ -578,7 +578,7 @@ const MIRROR_HEALTH_HEADERS: [&str; 4] = [
     "<span title=\"Downloads aborted because a body read timed out (http_timeout) or the mirror fell below min_download_rate over rate_check_timeframe.\">Timeouts / Slow</span> <span class=\"scope\">since start</span>",
 ];
 
-const MIRROR_INDEX_HEADER: &str = "<span title=\"Age of this mirror's newest known Release/InRelease at its latest confirmation across all suites. A frozen release pocket beside a syncing -updates is fine; a suite no longer requested cannot freeze the age, and an idle mirror keeps its last reading. Over two weeks is a notice once the mirror served that newest index this old: it has likely stopped syncing; report it to the mirror's operator or switch to another mirror (a vendor repository that rarely publishes reads this way too). Over two weeks only because the suite carrying the newest index was not requested since reads unconfirmed: that suite may well have moved on. A suite served past its Valid-Until warns: apt refuses that index. Hover a cell for each suite's age when it was served. Needs verify_checksums, whose ingest reads the index.\">Newest Index</span> <span class=\"scope\">since start</span>";
+const MIRROR_INDEX_HEADER: &str = "<span title=\"Age of this mirror's newest known Release/InRelease at its latest confirmation across all distributions. A frozen release pocket beside a syncing -updates is fine; a distribution no longer requested cannot freeze the age, and an idle mirror keeps its last reading. Over two weeks is a notice once the mirror served that newest index this old: it has likely stopped syncing; report it to the mirror's operator or switch to another mirror (a vendor repository that rarely publishes reads this way too). Over two weeks only because the distribution carrying the newest index was not requested since reads unconfirmed: that distribution may well have moved on. A distribution served past its Valid-Until warns: apt refuses that index. Hover a cell for each distribution's age when it was served. Needs verify_checksums, whose ingest reads the index.\">Newest Index</span> <span class=\"scope\">since start</span>";
 
 const MIRROR_PERF_HEADERS: [&str; 2] = [
     "<span title=\"From the start of the upstream attempt that answered (its TCP and TLS connect included when no pooled connection was reused) to its parsed response head, for cached fetches answered with a body or a 304: the latest, and the longest since start. Warns when the longest passed half of http_timeout: the mirror came close to timing out; compare mirrors and switch to a closer or less loaded one.\">Time to First Byte</span> <span class=\"scope\">since start</span>",
@@ -612,7 +612,7 @@ const MIRROR_HEADER: &str = "<span title=\"The dot is the mirror's upstream heal
 fn scheme_verdicts<'a>(
     mirror: &MirrorStatEntry,
     config: &'a Config,
-) -> (SchemeVerdict, Vec<(&'a ClientHost, SchemeVerdict)>) {
+) -> (SchemeVerdict, Vec<(&'a WireHost, SchemeVerdict)>) {
     let port = mirror.port().map(std::num::NonZero::get);
     let verdict = scheme_cache::verdict_for(
         SchemeKeyRef {
@@ -751,8 +751,8 @@ pub(super) async fn build_mirror_table(
         unmatched.remove(key.as_str());
         let (verdict, aliases) = scheme_verdicts(mirror, config);
         let mirror_perf = perf.get(key.as_str()).copied();
-        let suites = indexes.get(key.as_str());
-        let index_lag = suites
+        let distribution_indexes = indexes.get(key.as_str());
+        let index_lag = distribution_indexes
             .filter(|_| config.verify_checksums)
             .and_then(mirror_indexes::assess)
             .and_then(|age| age.freshest_lag);
@@ -825,7 +825,7 @@ pub(super) async fn build_mirror_table(
                 warn_below: rate_warn_below,
             } => mirror_perf.and_then(|p| p.rate).map(|latest| latest.value),
             IndexAgeCell {
-                indexes: suites,
+                indexes: distribution_indexes,
                 enabled: config.verify_checksums,
             } => index_lag,
         );
@@ -890,7 +890,7 @@ const ORIGIN_INDEX_HEADER: &str = "<span title=\"The Date of the newest Release/
 /// Renders borrowed rows (like [`build_mirror_table`]) rather than owning
 /// them: the rows come from the memoized aggregate block, which several
 /// concurrent renders share. `indexes` is the `mirror_indexes` snapshot,
-/// joined on the mirror and the distribution (the suite).
+/// joined on the mirror and the distribution.
 pub(super) fn render_origin_table(
     origins: &[OriginEntry],
     indexes: &HashMap<Box<str>, MirrorIndexes>,
@@ -922,7 +922,7 @@ pub(super) fn render_origin_table(
         swrite!(key, "{}", origin.mirror_uri());
         let index_date = indexes
             .get(key.as_str())
-            .and_then(|indexes| indexes.suite(&origin.distribution))
+            .and_then(|indexes| indexes.distribution(&origin.distribution))
             .and_then(|index| index.header.date);
         tr!(
             marked Freshness::of(origin.last_seen, now_epoch).row_class(),

@@ -627,7 +627,7 @@ fn connect_per_client_limit_error_body() {
     );
 }
 
-/// Open a connection whose later requests hyper serves: a pass-through GET
+/// Open a connection whose later requests hyper serves: a passthrough GET
 /// of `upstream`'s `/debian/README` (body `readme`) that a sendfile build
 /// hands to hyper for the rest of the connection. It goes out as HTTP/1.0
 /// keep-alive because a bodiless HTTP/1.1 keep-alive request is handed over
@@ -656,7 +656,7 @@ pub(crate) fn connection_served_by_hyper(
         assert!(n > 0, "connection closed before the GET response completed");
         response.extend_from_slice(&buf[..n]);
     }
-    assert_eq!(status_of(&response), 200, "pass-through GET status");
+    assert_eq!(status_of(&response), 200, "passthrough GET status");
     if cfg!(feature = "sendfile") {
         // the GET must hand the whole connection to hyper
         server.expect_log("Falling back to hyper", Duration::from_secs(5));
@@ -722,7 +722,7 @@ fn hyper_tunnel_keeps_its_connection_slot() {
 /// probe further targets on.
 ///
 /// Gated like [`hyper_tunnel_keeps_its_connection_slot`], and for the same
-/// reason: the pass-through GET first hands a sendfile connection to hyper.
+/// reason: the passthrough GET first hands a sendfile connection to hyper.
 #[cfg(not(feature = "splice"))]
 #[test]
 fn hyper_connect_refusal_closes_the_connection() {

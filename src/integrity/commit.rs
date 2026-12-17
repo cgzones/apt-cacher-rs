@@ -185,7 +185,7 @@ pub(crate) struct RenamePlan {
     /// hex digest; for `Pool` it is the basename used directly as the
     /// registry-lookup key; for other kinds it is kept only for log context.
     ///
-    /// `mirror` is the canonical mirror. Its authority (host and port) and
+    /// `mirror` is the alias-resolved mirror. Its authority (host and port) and
     /// repo-prefix path are the registry key, so two distinct mirrors served
     /// from the same host (e.g. `host/m1/pool/...` vs `host/m2/pool/...`, or
     /// one repository per port) cannot poison each other's expected digests
@@ -883,8 +883,8 @@ mod tests {
     #[test]
     fn rename_into_cache_creates_the_directory_only_when_missing() {
         // Two missing levels: `entry_dir` can be several segments below the
-        // mirror anchor (`dists/<suite>/<component>/by-hash/SHA256`).
-        for dest in ["dest.deb", "dists/suite/by-hash/dest.deb"] {
+        // mirror anchor (`dists/<distribution>/<component>/by-hash/SHA256`).
+        for dest in ["dest.deb", "dists/distribution/by-hash/dest.deb"] {
             let dir = tempfile::tempdir().expect("create tempdir");
             let src = dir.path().join("src.partial");
             std::fs::write(&src, b"payload").expect("write source");

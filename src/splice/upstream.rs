@@ -22,7 +22,7 @@ use tokio::{
 };
 use tracing::debug;
 
-use crate::config::ClientHost;
+use crate::config::WireHost;
 use crate::deb_mirror::Mirror;
 use crate::error::{ErrorReport, is_peer_disconnect, is_tls_certificate_rejection};
 use crate::humanfmt::HumanFmt;
@@ -167,9 +167,9 @@ struct PooledConn {
 
 /// Pool key includes TLS flag so HTTP and HTTPS connections to the same
 /// (host, port) — possible on mirrors reachable via both protocols on a
-/// non-default port — never get mixed up. `ClientHost` is refcounted, so
+/// non-default port — never get mixed up. `WireHost` is refcounted, so
 /// building a key for a lookup does not allocate.
-type PoolKey = (ClientHost, u16, bool);
+type PoolKey = (WireHost, u16, bool);
 
 static UPSTREAM_POOL: OnceLock<parking_lot::Mutex<hashbrown::HashMap<PoolKey, Vec<PooledConn>>>> =
     OnceLock::new();
@@ -181,7 +181,7 @@ fn upstream_pool() -> &'static parking_lot::Mutex<hashbrown::HashMap<PoolKey, Ve
 /// Validated transport destination, independent of cache paths and identity.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UpstreamEndpoint<'a> {
-    pub(crate) host: &'a ClientHost,
+    pub(crate) host: &'a WireHost,
     pub(crate) port: Option<NonZero<u16>>,
 }
 
@@ -241,7 +241,7 @@ pub(super) enum PoolCheckout {
 
 /// Pop one entry for the key, most recently returned first. The caller
 /// checks its age and liveness, and drops it outside the pool lock.
-fn pool_pop(host: &ClientHost, port: u16, is_tls: bool) -> Option<PooledConn> {
+fn pool_pop(host: &WireHost, port: u16, is_tls: bool) -> Option<PooledConn> {
     let mut map = upstream_pool().lock();
     let key = (host.clone(), port, is_tls);
     let conns = map.get_mut(&key)?;
@@ -259,7 +259,7 @@ fn pool_pop(host: &ClientHost, port: u16, is_tls: bool) -> Option<PooledConn> {
 /// outside the lock: a server that closes after a request cap kills the
 /// busiest entry first, and giving up on it would open a fresh connection
 /// while a live one sat below it.
-pub(super) fn pool_checkout(host: &ClientHost, port: u16, is_tls: bool) -> PoolCheckout {
+pub(super) fn pool_checkout(host: &WireHost, port: u16, is_tls: bool) -> PoolCheckout {
     let mut saw_dead = false;
     while let Some(PooledConn {
         mut conn,
@@ -334,7 +334,7 @@ pub(crate) async fn pool_reaper() {
 
 /// Return a connection to the pool for reuse. Idle entries expire at
 /// checkout and in [`pool_reaper`]; an evicted socket drops outside the lock.
-fn pool_return(host: &ClientHost, port: u16, conn: UpstreamConn) {
+fn pool_return(host: &WireHost, port: u16, conn: UpstreamConn) {
     let is_tls = conn.is_tls();
     let mut map = upstream_pool().lock();
     let conns = map.entry((host.clone(), port, is_tls)).or_default();
@@ -357,13 +357,13 @@ fn pool_return(host: &ClientHost, port: u16, conn: UpstreamConn) {
 /// The header's keep-alive permission is separate from body completion.
 pub(super) struct ResponseBody {
     conn: UpstreamConn,
-    host: ClientHost,
+    host: WireHost,
     port: u16,
     keep_alive: bool,
 }
 
 impl ResponseBody {
-    pub(super) fn new(conn: UpstreamConn, host: ClientHost, port: u16, keep_alive: bool) -> Self {
+    pub(super) fn new(conn: UpstreamConn, host: WireHost, port: u16, keep_alive: bool) -> Self {
         Self {
             conn,
             host,
@@ -434,7 +434,7 @@ enum Liveness {
 
 impl Liveness {
     /// Log the verdict and reduce it to "reuse this connection?".
-    fn report(self, host: &ClientHost, port: u16) -> bool {
+    fn report(self, host: &WireHost, port: u16) -> bool {
         match self {
             Self::Alive => true,
             Self::ClosedByPeer => {
@@ -487,7 +487,7 @@ impl UpstreamConn {
     ///    uninterpreted ([`Liveness::Uninterpreted`]) and the connection
     ///    untrusted. The no-op waker leaves the readiness state intact for
     ///    the real read that may follow.
-    fn check_alive(&mut self, host: &ClientHost, port: u16) -> bool {
+    fn check_alive(&mut self, host: &WireHost, port: u16) -> bool {
         if let Self::Tls(tls) = self
             && let Some(verdict) = tls_session_liveness(tls)
         {
@@ -688,7 +688,7 @@ pub(super) async fn connect_upstream(
 /// Times out after the configured HTTP timeout; a timeout counts in
 /// `HTTP_TIMEOUT_UPSTREAM_CONNECT` per attempt, a request whose connect fails
 /// for good once more in `UPSTREAM_CONNECT_FAILED` when its failure concludes.
-async fn tcp_connect(host: &ClientHost, port: u16) -> std::io::Result<TcpStream> {
+async fn tcp_connect(host: &WireHost, port: u16) -> std::io::Result<TcpStream> {
     upstream_dial::connect(host.as_str(), port, global_config().http_timeout)
         .await
         .map_err(|err| {
@@ -724,7 +724,7 @@ fn handshake_timed_out(http_timeout: Duration) -> ConnectError {
 }
 
 #[cfg(feature = "tls_rustls")]
-async fn tls_connect(tcp: TcpStream, host: &ClientHost) -> Result<TlsStream, ConnectError> {
+async fn tls_connect(tcp: TcpStream, host: &WireHost) -> Result<TlsStream, ConnectError> {
     let connector = tokio_rustls::TlsConnector::from(Arc::clone(
         TLS_CLIENT_CONFIG.get().expect("initialized in main()"),
     ));
@@ -764,7 +764,7 @@ async fn tls_connect(tcp: TcpStream, host: &ClientHost) -> Result<TlsStream, Con
 }
 
 #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
-async fn tls_connect(tcp: TcpStream, host: &ClientHost) -> Result<TlsStream, ConnectError> {
+async fn tls_connect(tcp: TcpStream, host: &WireHost) -> Result<TlsStream, ConnectError> {
     let connector = NATIVE_TLS_CONNECTOR.get().expect("initialized in main()");
 
     debug!("splice proxy: starting TLS handshake with {host}");
@@ -791,7 +791,7 @@ async fn tls_connect(tcp: TcpStream, host: &ClientHost) -> Result<TlsStream, Con
 mod tests {
     use std::net::SocketAddr;
 
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
     use crate::deb_mirror::MirrorKind;
     use crate::test_support::connected_tcp_pair;
 
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn named_port_drops_only_the_connections_own_default() {
-        let host = ClientHost::new("mirror.example").unwrap();
+        let host = WireHost::new("mirror.example").unwrap();
         for (port, is_tls, named) in [
             (80, false, None),
             (443, true, None),
@@ -840,8 +840,8 @@ mod tests {
         (conn.local_addr().unwrap(), conn.peer_addr().unwrap())
     }
 
-    fn test_host(name: &str) -> ClientHost {
-        ClientHost::new(name).unwrap()
+    fn test_host(name: &str) -> WireHost {
+        WireHost::new(name).unwrap()
     }
 
     /// The proxy's end of the connection is closed: its peer reads EOF.
@@ -1043,7 +1043,7 @@ mod tests {
                 let uri: http::Uri = uri_text.parse().expect("URI");
                 let port = uri_authority::port(uri.authority().expect("authority")).expect("port");
                 let mirror = Mirror::new(
-                    ClientHost::new("redirect-port-policy.invalid").expect("host"),
+                    WireHost::new("redirect-port-policy.invalid").expect("host"),
                     uri_authority::normalize_http_port(port, uri.scheme()),
                     "".into(),
                     MirrorKind::Structured,
@@ -1066,9 +1066,9 @@ mod tests {
     }
 
     #[test]
-    fn alias_endpoint_preserves_canonical_cache_identity() {
+    fn alias_endpoint_preserves_main_host_cache_identity() {
         let mut details = crate::test_support::connection_details("package.deb");
-        details.upstream_host = ClientHost::new("[2001:db8::1]").unwrap();
+        details.upstream_host = WireHost::new("[2001:db8::1]").unwrap();
         let endpoint = details.upstream_endpoint();
         assert_eq!(endpoint.host.as_str(), "2001:db8::1");
         assert_eq!(endpoint.format_authority(), "[2001:db8::1]");

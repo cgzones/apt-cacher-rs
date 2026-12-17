@@ -371,7 +371,7 @@ mod tests {
         AgeSweep, MetadataUnit, Retention, UnitStats, sweep_aged_metadata, sweep_candidates,
     };
     use crate::cache_layout::CacheLayout;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
     use crate::metrics;
     use crate::test_support::{events_during, structured_mirror};
@@ -643,7 +643,7 @@ mod tests {
         std::fs::write(dir.path().join("hello_1.0_amd64.deb"), b"d").expect("write deb");
 
         let mirror = Mirror::new(
-            ClientHost::new("deb.example.org").expect("valid host"),
+            WireHost::new("deb.example.org").expect("valid host"),
             None,
             "apt".into(),
             MirrorKind::Flat,

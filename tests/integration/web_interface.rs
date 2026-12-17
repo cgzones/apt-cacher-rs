@@ -116,7 +116,7 @@ fn unknown_web_paths_return_404() {
         assert_eq!(resp.status(), 404, "{path}");
         assert_eq!(
             resp.text().expect("failed to read body"),
-            "Local interface resource not available",
+            "Web interface resource not available",
             "{path}"
         );
     }
@@ -1003,8 +1003,10 @@ fn counter_rows_carry_their_figure_for_the_scripts() {
     // The rows a web-interface request moves say so, for the script to
     // discount its own refreshes.
     let (_, polled) = page
-        .split_once("data-series=\"Requests \u{203a} Web UI Requests \u{2192} Served\" data-v=\"")
-        .expect("the web UI row carries its figure");
+        .split_once(
+            "data-series=\"Requests \u{203a} Web Interface Requests \u{2192} Served\" data-v=\"",
+        )
+        .expect("the web interface row carries its figure");
     let (_, after) = polled.split_once('"').expect("quoted");
     assert!(after.starts_with(" data-polled><dt"), "{after}");
     assert!(page.contains("<p class=\"scope-note\" data-started=\""));
@@ -1260,13 +1262,13 @@ fn latency_of(text: &str) -> Duration {
 /// package of 1 MiB or more sets the throughput.
 #[test]
 fn mirror_latency_and_throughput_come_from_answered_fetches() {
-    const SLOW_PASSTHROUGH: Duration = Duration::from_secs(3);
+    const SLOW_RELAY: Duration = Duration::from_secs(3);
     let small = resume_test_body(10 * 1024);
     let large = resume_test_body(1536 * 1024);
     let (small_body, large_body) = (small.clone(), large.clone());
     let upstream = MockUpstream::routing(move |req| {
         if req.path().contains('?') {
-            std::thread::sleep(SLOW_PASSTHROUGH);
+            std::thread::sleep(SLOW_RELAY);
             ResponseSpec::new(200, b"relayed")
         } else if req.is_get_of("/large_1.0_all.deb") {
             ResponseSpec::deb(&large_body)
@@ -1301,10 +1303,7 @@ fn mirror_latency_and_throughput_come_from_answered_fetches() {
     let (ttfb, _) = perf_cells(&server);
     let (_, peak) = ttfb.split_once("peak ").expect("peak");
     let peak = latency_of(peak.strip_suffix("</span>").expect("peak chip"));
-    assert!(
-        peak < SLOW_PASSTHROUGH,
-        "a passthrough was measured: {ttfb}"
-    );
+    assert!(peak < SLOW_RELAY, "a passthrough was measured: {ttfb}");
 
     let large_url = upstream.url("/debian/pool/main/l/large/large_1.0_all.deb");
     let resp = proxy_client_with_timeout(&server, Duration::from_secs(60))

@@ -246,14 +246,14 @@ pub(super) async fn byhash_dir_present(path: &CachePath) -> Result<bool, Logged>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
     use crate::limits::{MAX_RELEASE_SIZE, RETENTION_TIME};
     use crate::{index_parser::hex_encode, metrics, swrite};
 
     fn origin(distribution: &str, age: Duration) -> OriginEntry {
         let now = Clock::now_since_epoch().as_secs();
         OriginEntry::new_for_test(
-            ClientHost::new("deb.example.org").expect("valid host"),
+            WireHost::new("deb.example.org").expect("valid host"),
             "debian".to_owned(),
             distribution.to_owned(),
             i64::try_from(now.saturating_sub(age.as_secs())).expect("in range"),

@@ -11,7 +11,7 @@ use bytes::BytesMut;
 use tracing::debug;
 
 use crate::cache_layout::ConnectionDetails;
-use crate::config::ClientHost;
+use crate::config::WireHost;
 use crate::error::ErrorReport;
 use crate::mirror_perf::HeadTiming;
 use crate::partial_file;
@@ -385,7 +385,7 @@ pub(super) async fn request_index(
 /// keep talking to, its `Host` authority and the redirected path.
 pub(super) struct RedirectTarget {
     /// Used only for upstream dispatch/formatting; never persisted.
-    host: ClientHost,
+    host: WireHost,
     port: Option<NonZero<u16>>,
     pub(super) authority: String,
     pub(super) path: String,
@@ -671,7 +671,7 @@ mod tests {
 
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let host = ClientHost::new("127.0.0.1").unwrap();
+        let host = WireHost::new("127.0.0.1").unwrap();
         let endpoint = UpstreamEndpoint {
             host: &host,
             port: NonZero::new(socket.local_addr().unwrap().port()),
@@ -705,7 +705,7 @@ mod tests {
     /// response `head` arrived on.
     async fn pooled_after_dispose(name: &str, head: &[u8]) -> bool {
         install_runtime_details();
-        let host = ClientHost::new(name).unwrap();
+        let host = WireHost::new(name).unwrap();
         // The peer stays open: a pooled connection must check out live.
         let (conn, mut peer) = connected_tcp_pair().await;
         peer.write_all(head).await.unwrap();
@@ -768,7 +768,7 @@ mod tests {
         let mut details = test_support::connection_details("Packages");
         details.client = ClientInfo::new_cleanup();
         details.resource_kind = crate::cache_layout::ResourceKind::FlatMetadata;
-        details.upstream_host = ClientHost::new("127.0.0.1").unwrap();
+        details.upstream_host = WireHost::new("127.0.0.1").unwrap();
         details.mirror = Mirror::new(
             details.upstream_host.clone(),
             NonZero::new(port),

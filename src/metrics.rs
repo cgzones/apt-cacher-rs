@@ -232,21 +232,21 @@ impl StateU64 {
 }
 
 /// Total client requests handled, including web-interface requests.
-/// Subtract `WEBUI_REQUESTS` to get proxy-only requests. Counted when the
+/// Subtract `WEBIF_REQUESTS` to get proxy-only requests. Counted when the
 /// request starts. A request hyper itself refuses while parsing (a hyper-only
 /// build, or a connection the sendfile backend handed to hyper for good)
 /// never reaches the proxy and counts nowhere, nor in `CLIENT_STATUS_*`.
 pub(crate) static REQUESTS_TOTAL: Counter = Counter::new();
 /// Requests for which a response body was fully delivered to the client
 /// (subset of `REQUESTS_TOTAL`; sum of per-delivery-path `SERVED_*` plus
-/// `SERVED_WEBUI`).
+/// `SERVED_WEBIF`).
 pub(crate) static SERVED_TOTAL: Counter = Counter::new();
 /// Web interface requests entering `serve_web_interface`. Subset of
-/// `REQUESTS_TOTAL` (every `WebUI` request bumps both counters).
-pub(crate) static WEBUI_REQUESTS: Counter = Counter::new();
-/// Web interface responses fully delivered (subset of `WEBUI_REQUESTS`
+/// `REQUESTS_TOTAL` (every web interface request bumps both counters).
+pub(crate) static WEBIF_REQUESTS: Counter = Counter::new();
+/// Web interface responses fully delivered (subset of `WEBIF_REQUESTS`
 /// and `SERVED_TOTAL`).
-pub(crate) static SERVED_WEBUI: Counter = Counter::new();
+pub(crate) static SERVED_WEBIF: Counter = Counter::new();
 /// TCP connections accepted by the listener (counted at `accept()`,
 /// before the ACL and connection-cap checks). Connections subsequently
 /// rejected by the client ACLs, `max_connections` or
@@ -302,9 +302,9 @@ pub(crate) static CLIENT_STATUS_500: Signal = Signal::new();
 /// (`"Upstream Error"`, `RejectReason`), or a relayed upstream 502.
 pub(crate) static CLIENT_STATUS_502: Signal = Signal::new();
 /// `503`: a deliberate refusal (disk quota or `min_disk_free`, the
-/// download/passthrough caps, the verify throttle), or a relayed upstream 503.
+/// download/relay caps, the verify throttle), or a relayed upstream 503.
 pub(crate) static CLIENT_STATUS_503: Signal = Signal::new();
-/// `504`: a late joiner of a download cancelled for a slow mirror
+/// `504`: a joiner of a download cancelled for a slow mirror
 /// (`min_download_rate`, `RATE_LIMIT_UPSTREAM`), or a relayed upstream 504.
 pub(crate) static CLIENT_STATUS_504: Signal = Signal::new();
 
@@ -314,7 +314,7 @@ pub(crate) static CLIENT_STATUS_504: Signal = Signal::new();
 pub(crate) static VOLATILE_HIT: Counter = Counter::new();
 /// Volatile-resource request that found no fresh file (stale on disk or
 /// absent), so it needed upstream: it either fetched itself or joined the
-/// in-flight fetch (a late joiner, also in `LATE_JOINERS_TOTAL`) -- the
+/// in-flight fetch (a joiner, also in `JOINERS_TOTAL`) -- the
 /// volatile counterpart of `CACHE_MISSES`, which counts permanent files
 /// only. `VOLATILE_HIT + VOLATILE_REFETCHED` is every volatile lookup.
 /// The stale-but-present share that upstream answered 304, or with a fresh
@@ -505,7 +505,7 @@ pub(crate) static CONNECTED_CLIENTS_PEAK: Peak = Peak::new();
 /// the registry's entry count: a download past `begin_rename` (verifying,
 /// renaming) holds no slot and does not count.
 pub(crate) static ACTIVE_UPSTREAM_DOWNLOADS_PEAK: Peak = Peak::new();
-pub(crate) static ACTIVE_CLIENT_DOWNLOADS_PEAK: Peak = Peak::new();
+pub(crate) static ACTIVE_CLIENT_DELIVERIES_PEAK: Peak = Peak::new();
 
 /// Bytes delivered via Linux `sendfile(2)` zero-copy, whichever backend
 /// counted the request: besides the sendfile backend's own serves, a splice
@@ -529,7 +529,7 @@ pub(crate) static BYTES_SERVED_SPLICE: Accumulator = Accumulator::new();
 /// request's splice accounting.
 pub(crate) static BYTES_SERVED_COPY: Accumulator = Accumulator::new();
 /// Bytes streamed from an in-flight download via the hyper `ChannelBody`
-/// path (`serve_unfinished_file`): late joiners and the hyper client whose
+/// path (`serve_unfinished_file`): joiners and the hyper client whose
 /// request started the download. Counted per polled frame (when hyper
 /// requests the frame, not when the kernel acks the write) and published
 /// when the body ends — slightly overcounts on aborted clients vs. the
@@ -540,9 +540,9 @@ pub(crate) static BYTES_SERVED_CHANNEL: Accumulator = Accumulator::new();
 /// hyper counts per polled frame (no post-write hook in its body model) and
 /// publishes when the body ends (`AccountedBody`'s `Drop`) — slightly
 /// overcounting an aborted client against the post-write splice counts.
-pub(crate) static BYTES_SERVED_PASSTHROUGH: Accumulator = Accumulator::new();
-pub(crate) static REQUESTS_PASSTHROUGH: Counter = Counter::new();
-pub(crate) static SERVED_PASSTHROUGH: Counter = Counter::new();
+pub(crate) static BYTES_SERVED_RELAY: Accumulator = Accumulator::new();
+pub(crate) static REQUESTS_RELAY: Counter = Counter::new();
+pub(crate) static SERVED_RELAY: Counter = Counter::new();
 
 /// Requests whose upstream connect failed for good: the TCP connect or TLS
 /// handshake still failed after the retries and the Auto-mode HTTPS-to-HTTP
@@ -577,17 +577,17 @@ pub(crate) static PIPE_RESIZE_REFUSED: Signal = Signal::new();
 /// Total body bytes pulled from upstream (sum across all backends).
 pub(crate) static BYTES_DOWNLOADED_UPSTREAM: Accumulator = Accumulator::new();
 
-/// Requests that attached to an in-flight download instead of fetching anew.
+/// Requests that joined an in-flight download instead of fetching anew.
 /// High values relative to `CACHE_MISSES + VOLATILE_REFETCHED` mean
-/// coalescing carries real traffic. Every client late joiner is also counted
+/// coalescing carries real traffic. Every client joiner is also counted
 /// in its flavor's miss bucket: `CACHE_MISSES` for a permanent resource,
 /// `VOLATILE_REFETCHED` for a volatile one. Cleanup's index fetches join too
 /// and count here, but in no miss bucket (`count_lookup` skips them).
-pub(crate) static LATE_JOINERS_TOTAL: Counter = Counter::new();
-/// Most late joiners any single download has had: the entry's joiner count
+pub(crate) static JOINERS_TOTAL: Counter = Counter::new();
+/// Most joiners any single download has had: the entry's joiner count
 /// only grows while the download lives (a joiner that leaves early is not
 /// subtracted), so this is joiners per download, not joiners at once.
-pub(crate) static LATE_JOINER_PEAK_PER_DOWNLOAD: Peak = Peak::new();
+pub(crate) static JOINER_PEAK_PER_DOWNLOAD: Peak = Peak::new();
 
 /// Splice upstream pool: connection reused / opened fresh.
 pub(crate) static POOL_REUSED: Counter = Counter::new();
@@ -651,15 +651,15 @@ pub(crate) static BYHASH_MISSES: Counter = Counter::new();
 /// mechanism itself shipped, which is not always the same request set: a
 /// splice request's demoted tail and resumed prefix are `sendfile(2)` bytes
 /// (see `BYTES_SERVED_SENDFILE`). `SERVED_TOTAL` is the sum of the
-/// `SERVED_X` plus `SERVED_WEBUI`.
+/// `SERVED_X` plus `SERVED_WEBIF`.
 pub(crate) static REQUESTS_SENDFILE: Counter = Counter::new();
 pub(crate) static SERVED_SENDFILE: Counter = Counter::new();
 pub(crate) static REQUESTS_SPLICE: Counter = Counter::new();
 pub(crate) static SERVED_SPLICE: Counter = Counter::new();
 pub(crate) static REQUESTS_COPY: Counter = Counter::new();
 pub(crate) static SERVED_COPY: Counter = Counter::new();
-/// `ChannelBody`: streamed from an in-flight download, to a late joiner or
-/// to the hyper client that started it (`LATE_JOINERS_TOTAL` counts the
+/// `ChannelBody`: streamed from an in-flight download, to a joiner or
+/// to the hyper client that started it (`JOINERS_TOTAL` counts the
 /// joiners alone).
 pub(crate) static REQUESTS_CHANNEL: Counter = Counter::new();
 pub(crate) static SERVED_CHANNEL: Counter = Counter::new();
@@ -798,25 +798,25 @@ pub(crate) static UPSTREAM_DOWNLOAD_CAP_TRANSITIONS: Signal = Signal::new();
 pub(crate) static UPSTREAM_DOWNLOAD_REJECTED_CAP: Signal = Signal::new();
 /// New originations admitted against `max_upstream_downloads` (one per
 /// `UpstreamSlot` minted); with `UPSTREAM_DOWNLOAD_REJECTED_CAP` the share of
-/// originations the cap refused. Late joiners open no slot and count in
+/// originations the cap refused. Joiners open no slot and count in
 /// neither.
 pub(crate) static UPSTREAM_DOWNLOADS_ADMITTED: Counter = Counter::new();
 /// Time the upstream slots spent at `max_upstream_downloads`.
 pub(crate) static UPSTREAM_DOWNLOAD_CAP_CLOCK: CapClock = CapClock::new();
 
-/// Uncached passthrough requests refused (503) because
+/// Relays refused (503) because
 /// `max_passthrough_relays` relays were already active, bumped by
-/// `passthrough_limiter::admit` for every backend.
-pub(crate) static PASSTHROUGH_REJECTED_CAP: Signal = Signal::new();
-/// Highest number of concurrent passthrough relays since startup, sampled on
+/// `relay_limiter::admit` for every backend.
+pub(crate) static RELAY_REJECTED_CAP: Signal = Signal::new();
+/// Highest number of concurrent relays since startup, sampled on
 /// every successful admission, whether or not `max_passthrough_relays` caps
 /// them (a refused relay never counted as active).
-pub(crate) static PASSTHROUGH_ACTIVE_PEAK: Peak = Peak::new();
-/// Passthrough relays admitted (`passthrough_limiter::admit`), capped or
-/// not; with `PASSTHROUGH_REJECTED_CAP` the share the cap refused.
-pub(crate) static PASSTHROUGH_ADMITTED: Counter = Counter::new();
-/// Time the passthrough relays spent at `max_passthrough_relays`.
-pub(crate) static PASSTHROUGH_CAP_CLOCK: CapClock = CapClock::new();
+pub(crate) static RELAY_ACTIVE_PEAK: Peak = Peak::new();
+/// Relays admitted (`relay_limiter::admit`), capped or
+/// not; with `RELAY_REJECTED_CAP` the share the cap refused.
+pub(crate) static RELAY_ADMITTED: Counter = Counter::new();
+/// Time the relays spent at `max_passthrough_relays`.
+pub(crate) static RELAY_CAP_CLOCK: CapClock = CapClock::new();
 
 /// Upstream connect attempts past a request's first, in both backends:
 /// every backoff retry (`upstream_retry::Backoff::next_retry`) and every
@@ -895,7 +895,7 @@ pub(crate) static DOWNLOADS_ABORTED_CANCELLED: Signal = Signal::new();
 /// Registered downloads the originator ended without caching anything
 /// (`InitBarrier::decline`): the upstream status is relayed uncached, the
 /// planner refused the answer, the disk quota or the verify throttle
-/// refused it, the passthrough cap refused the relay, a buffered volatile
+/// refused it, the relay cap refused the relay, a buffered volatile
 /// body came back empty, or (splice only) the client's own `Range` proved
 /// unsatisfiable against the upstream head and was answered 416. Not an
 /// abort: no transfer broke mid-way. A refusal by `max_upstream_downloads` never registers a download
@@ -935,10 +935,10 @@ pub(crate) static AUTHZ_REJECTED_CLIENT: Counter = Counter::new();
 pub(crate) static AUTHZ_REJECTED_TUNNEL_MIRROR: Counter = Counter::new();
 /// Authorization rejection: web-interface access denied by the webif-client
 /// allowlist (`allowed_webif_clients`, falling back to `allowed_proxy_clients`).
-pub(crate) static AUTHZ_REJECTED_WEBUI: Counter = Counter::new();
+pub(crate) static AUTHZ_REJECTED_WEBIF: Counter = Counter::new();
 /// Authorization rejection: web-interface request refused with 421 because
 /// its `Host` names none of the proxy's own names (DNS-rebinding guard).
-pub(crate) static AUTHZ_REJECTED_WEBUI_HOST: Signal = Signal::new();
+pub(crate) static AUTHZ_REJECTED_WEBIF_HOST: Signal = Signal::new();
 
 /// Transfers cancelled because the upstream min-rate threshold was not met.
 pub(crate) static RATE_LIMIT_UPSTREAM: Signal = Signal::new();

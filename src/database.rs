@@ -17,7 +17,7 @@ use crate::{
     cache_layout::{MAX_DEBNAME_LEN, origin_index_name_len},
     cache_paths::MirrorSite,
     client_info::CLEANUP_CLIENT_ADDR,
-    config::{Alias, ClientHost, DatabasePath, DomainName},
+    config::{Alias, DatabasePath, DomainName, WireHost},
     deb_mirror::{Mirror, MirrorKind, OriginFields},
     error::ErrorReport,
     flat_blocklist,
@@ -83,7 +83,7 @@ pub(crate) struct Database {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MirrorEntry {
-    pub(crate) host: ClientHost,
+    pub(crate) host: WireHost,
     /// Raw port from database. `0` means no explicit port; use `port()` to get `Option<NonZero<u16>>`.
     port: u16,
     pub(crate) path: String,
@@ -109,8 +109,8 @@ impl MirrorEntry {
         self.host.format_authority(self.port())
     }
 
-    /// The on-disk identity of this mirror. Rows store the canonical
-    /// (alias-resolved) host -- `decide_request` resolves aliases before any
+    /// The on-disk identity of this mirror. Rows store the
+    /// alias-resolved host -- `decide_request` resolves aliases before any
     /// row is minted and `merge_alias_rows` folds legacy alias rows at
     /// startup -- so this is the same projection as
     /// `ConnectionDetails::site`.
@@ -127,7 +127,7 @@ impl MirrorEntry {
 #[cfg(test)]
 impl MirrorEntry {
     pub(crate) fn new_for_test(
-        host: ClientHost,
+        host: WireHost,
         port: Option<NonZero<u16>>,
         path: String,
         kind: MirrorKind,
@@ -157,7 +157,7 @@ impl From<MirrorEntry> for Mirror {
 /// Displays as `host[:port]/path`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MirrorUri<'a> {
-    host: &'a ClientHost,
+    host: &'a WireHost,
     port: Option<NonZero<u16>>,
     path: &'a str,
 }
@@ -174,7 +174,7 @@ impl std::fmt::Display for MirrorUri<'_> {
 
 #[derive(Debug)]
 pub(crate) struct MirrorStatEntry {
-    pub(crate) host: ClientHost,
+    pub(crate) host: WireHost,
     /// Raw port from database. `0` means no explicit port; use `port()` to get `Option<NonZero<u16>>`.
     port: u16,
     path: String,
@@ -223,7 +223,7 @@ impl MirrorStatEntry {
 
 #[derive(Debug)]
 pub(crate) struct OriginEntry {
-    pub(crate) host: ClientHost,
+    pub(crate) host: WireHost,
     /// Raw port from database. `0` means no explicit port; use `port()` to get `Option<NonZero<u16>>`.
     port: u16,
     pub(crate) mirror_path: String,
@@ -269,7 +269,7 @@ impl OriginEntry {
 #[cfg(test)]
 impl OriginEntry {
     pub(crate) fn new_for_test(
-        host: ClientHost,
+        host: WireHost,
         mirror_path: String,
         distribution: String,
         last_seen: i64,
@@ -614,7 +614,7 @@ impl Database {
         query_as!(
             MirrorEntry,
             r#"
-              SELECT host AS "host: ClientHost", port AS "port: u16", path, kind AS "kind!: i64"
+              SELECT host AS "host: WireHost", port AS "port: u16", path, kind AS "kind!: i64"
               FROM mirrors_v2;
         "#,
         )
@@ -632,7 +632,7 @@ impl Database {
         query_as!(
             MirrorEntry,
             r#"
-              SELECT host AS "host: ClientHost", port AS "port: u16", path, kind AS "kind!: i64"
+              SELECT host AS "host: WireHost", port AS "port: u16", path, kind AS "kind!: i64"
               FROM mirrors_v2
               WHERE last_seen >= unixepoch() - ?;
         "#,
@@ -646,7 +646,7 @@ impl Database {
         query_as!(MirrorStatEntry,
             r#"
             SELECT
-                mirrors_v2.host AS "host: ClientHost",
+                mirrors_v2.host AS "host: WireHost",
                 mirrors_v2.port AS "port: u16",
                 mirrors_v2.path,
                 mirrors_v2.kind AS "kind!: i64",
@@ -673,7 +673,7 @@ impl Database {
             OriginEntry,
             r#"
               SELECT
-                mirrors_v2.host AS "host: ClientHost",
+                mirrors_v2.host AS "host: WireHost",
                 mirrors_v2.port AS "port: u16",
                 mirrors_v2.path AS mirror_path,
                 origins.distribution,
@@ -690,7 +690,7 @@ impl Database {
 
     pub(crate) async fn get_origins_by_mirror(
         &self,
-        host: &ClientHost,
+        host: &WireHost,
         port: Option<NonZero<u16>>,
         path: &str,
     ) -> Result<Vec<OriginEntry>, Error> {
@@ -700,7 +700,7 @@ impl Database {
             OriginEntry,
             r#"
               SELECT
-                mirrors_v2.host AS "host: ClientHost",
+                mirrors_v2.host AS "host: WireHost",
                 mirrors_v2.port AS "port: u16",
                 mirrors_v2.path AS mirror_path,
                 origins.distribution,
@@ -724,7 +724,7 @@ impl Database {
     /// entries.
     pub(crate) async fn mirror_exists(
         &self,
-        host: &ClientHost,
+        host: &WireHost,
         port: Option<NonZero<u16>>,
         path: &str,
     ) -> Result<bool, Error> {
@@ -1012,7 +1012,7 @@ impl Database {
                 Some((
                     row_id,
                     Mirror::new(
-                        ClientHost::from(host),
+                        WireHost::from(host),
                         NonZero::new(r.port),
                         r.path.into(),
                         kind,
@@ -1082,7 +1082,7 @@ impl Database {
         // structured request can latch an existing flat row to structured,
         // and the blocklist must see that transition too.
         if MirrorKind::from_db_int(row.kind) == Some(MirrorKind::Structured) {
-            // `mirror` is canonical (alias-resolved at dispatch), so its host is
+            // `mirror` is alias-resolved (at dispatch), so its host is
             // the on-disk host directory the blocklist keys on.
             flat_blocklist::record_mirror(
                 mirror.host().as_cache_host(),
@@ -1420,7 +1420,7 @@ impl Database {
     /// the alias' main host: origins, downloads and deliveries are re-pointed
     /// (duplicate origins retain the earliest `first_seen` and latest `last_seen`),
     /// and an alias row with
-    /// no main counterpart is simply renamed.  Rows are canonical from
+    /// no main counterpart is simply renamed.  Rows are alias-resolved from
     /// `decide_request` on; this runs at startup for rows an earlier version
     /// wrote, and after an alias is added to the configuration.  Without it
     /// two rows would each reconcile the one shared tree against only their
@@ -1431,7 +1431,7 @@ impl Database {
         let mut tx = self.conn.begin().await?;
 
         for group in aliases {
-            let main_host = group.main.to_client_host();
+            let main_host = group.main.to_wire_host();
             for alias in &group.aliases {
                 // A main listed as its own alias would find each of its rows
                 // as both the alias row and its main, and the merge below
@@ -1538,7 +1538,7 @@ impl Database {
     pub(crate) async fn get_mirrors_without_origins(&self) -> Result<Vec<OrphanMirror>, Error> {
         struct Row {
             id: i64,
-            host: ClientHost,
+            host: WireHost,
             port: u16,
             path: String,
             kind: i64,
@@ -1547,7 +1547,7 @@ impl Database {
         let rows = query_as!(
             Row,
             r#"
-              SELECT id, host AS "host: ClientHost", port AS "port: u16", path, kind AS "kind!: i64"
+              SELECT id, host AS "host: WireHost", port AS "port: u16", path, kind AS "kind!: i64"
               FROM mirrors_v2
               WHERE NOT EXISTS (SELECT 1 FROM origins WHERE origins.mirror_id = mirrors_v2.id);
             "#,
@@ -1845,7 +1845,7 @@ mod retention_tests {
         let (_dir, db) = Database::temp().await;
         let mirror = insert_mirror(&db, "debian").await;
         let mut existing: Vec<_> = (0..500)
-            .map(|i| origin(mirror, &format!("suite-{i}")))
+            .map(|i| origin(mirror, &format!("distribution-{i}")))
             .collect();
         db.batch_upsert_origins(&existing).await.unwrap();
         query("UPDATE origins SET first_seen = 1, last_seen = 1")
@@ -1881,7 +1881,7 @@ mod retention_tests {
     fn origin_activity_tolerates_an_out_of_range_last_seen() {
         let entry = |last_seen| {
             OriginEntry::new_for_test(
-                ClientHost::new("deb.example.org").expect("valid host"),
+                WireHost::new("deb.example.org").expect("valid host"),
                 "debian".to_owned(),
                 "sid".to_owned(),
                 last_seen,
@@ -1941,10 +1941,10 @@ mod retention_tests {
             .expect("upsert origins");
 
         let aliases = [Alias {
-            main: ClientHost::new("deb.example.org")
+            main: WireHost::new("deb.example.org")
                 .expect("host")
                 .into_cache_host(),
-            aliases: vec![ClientHost::new("deb.example.org").expect("host")],
+            aliases: vec![WireHost::new("deb.example.org").expect("host")],
             remap: false,
         }];
         db.merge_alias_rows(&aliases)
@@ -1970,10 +1970,10 @@ mod retention_tests {
         .expect("upsert origins");
 
         let aliases = [Alias {
-            main: ClientHost::new("deb.example.org")
+            main: WireHost::new("deb.example.org")
                 .expect("host")
                 .into_cache_host(),
-            aliases: vec![ClientHost::new("ftp.example.org").expect("host")],
+            aliases: vec![WireHost::new("ftp.example.org").expect("host")],
             remap: false,
         }];
         let merged = db.merge_alias_rows(&aliases).await.expect("merge");
@@ -2024,10 +2024,10 @@ mod retention_tests {
         let first_id = db.insert_mirror_host("first.example", "debian").await;
         db.insert_mirror_host("second.example", "debian").await;
         let aliases = [Alias {
-            main: ClientHost::new("main.example").unwrap().into_cache_host(),
+            main: WireHost::new("main.example").unwrap().into_cache_host(),
             aliases: vec![
-                ClientHost::new("first.example").unwrap(),
-                ClientHost::new("second.example").unwrap(),
+                WireHost::new("first.example").unwrap(),
+                WireHost::new("second.example").unwrap(),
             ],
             remap: false,
         }];
@@ -2064,14 +2064,14 @@ mod retention_tests {
                     .expect("timestamps");
             }
             let mut members = vec![
-                ClientHost::new(hosts[1]).expect("host"),
-                ClientHost::new(hosts[2]).expect("host"),
+                WireHost::new(hosts[1]).expect("host"),
+                WireHost::new(hosts[2]).expect("host"),
             ];
             if reverse {
                 members.reverse();
             }
             let aliases = [Alias {
-                main: ClientHost::new(hosts[0]).expect("host").into_cache_host(),
+                main: WireHost::new(hosts[0]).expect("host").into_cache_host(),
                 aliases: members,
                 remap: false,
             }];

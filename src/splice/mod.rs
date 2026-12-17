@@ -22,7 +22,7 @@
 //! - [`volatile`]: the buffered download path for volatile responses without
 //!   `Content-Length`.
 //! - `cleanup_bridge` (hyper-less builds): cleanup's index fetch entry.
-//! - [`simple_proxy`]: the cache-less pass-through relay.
+//! - [`passthrough`]: the relay of a passthrough.
 
 mod acquire;
 mod body;
@@ -31,13 +31,13 @@ mod cleanup_bridge;
 mod commit;
 mod detached;
 mod http;
-mod simple_proxy;
+mod passthrough;
 mod upstream;
 mod volatile;
 
 #[cfg(not(feature = "hyper"))]
 pub(crate) use cleanup_bridge::cleanup_index_fetch;
-pub(crate) use simple_proxy::splice_simple_proxy;
+pub(crate) use passthrough::splice_passthrough;
 #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
 pub(crate) use upstream::NATIVE_TLS_CONNECTOR;
 #[cfg(feature = "tls_rustls")]
@@ -64,9 +64,9 @@ use crate::index_parser::HashAlgo;
 use crate::integrity::{self, note_cached_index_touch, note_release_revalidated};
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
 use crate::partial_file;
-use crate::passthrough_limiter;
 use crate::precise_instant::PreciseInstant;
 use crate::rate_checker::RateChecker;
+use crate::relay_limiter;
 use crate::response_head::{ResponseHead, WireBody};
 use crate::sendfile_conn::{
     SendfileResult, async_sendfile, serve_file_via_sendfile, write_all_to_stream_rated_counted,
@@ -102,7 +102,7 @@ use body::{BodyClient, CacheWriter, ClientEnd, SpliceRangeFilter, shutdown_clien
 use commit::{CompletionBytes, Served};
 use detached::DetachedDownload;
 use http::{UpstreamRequest, UpstreamResponse};
-use simple_proxy::rewrite_simple_proxy_headers;
+use passthrough::rewrite_relay_headers;
 use upstream::{ConnLabel, ResponseBody};
 use volatile::handle_volatile_buffered_download;
 
@@ -140,8 +140,8 @@ impl ClientConn<'_> {
 }
 
 /// Cap on a relayed (uncached) body whose length the upstream did not
-/// announce -- chunked or close-delimited -- for both the passthrough relay
-/// of a non-cacheable response and the simple proxy. A length-delimited body
+/// announce -- chunked or close-delimited -- for both the relay of a
+/// non-cacheable response and the passthrough path. A length-delimited body
 /// is bounded by its `Content-Length` instead.
 const VOLATILE_BODY_MAX: usize = 1024 * 1024;
 
@@ -452,7 +452,7 @@ async fn prepare_cache_target(
         validators.etag.as_deref(),
     ) else {
         // The download fetches nothing. Its claim on the partial goes before
-        // the entry, as in `splice_proxy`'s passthrough arm.
+        // the entry, as in `splice_proxy`'s relay arm.
         drop((temppath, reservation));
         let _settled = ibarrier.decline(Declined::RangeNotSatisfiable);
         ResponseHead::range_not_satisfiable(total_content_length.get())
@@ -641,7 +641,7 @@ fn read_volatile_validators(
 
 /// Settle the upstream response into a [`DownloadPlan`]. Follows one 3xx
 /// redirect if the target host is allowed (no loops), and does so first, so
-/// the resume/304/passthrough handling all operates on the (possibly
+/// the resume/304/relay handling all operates on the (possibly
 /// redirected) response. A resume anomaly discards the partial (re-fetching
 /// without `Range` when the response is unusable) and re-plans the fresh
 /// head. No reconnect helper runs past this point, so the exchange is final
@@ -736,7 +736,7 @@ async fn plan_upstream_response(
 /// the body was relayed close-delimited (a close-delimited upstream body, or
 /// a chunked one de-chunked for an HTTP/1.0 client) and the connection has
 /// to close.
-async fn relay_passthrough(
+async fn relay_answer(
     upstream: ResponseBody,
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
@@ -769,7 +769,7 @@ async fn relay_passthrough(
 
     // Nothing has been written to the client yet, so a malformed-header
     // error can safely bail to a 502 via the outer arm.
-    let (passthrough_headers, conn_action) = match rewrite_simple_proxy_headers(
+    let (relay_headers, conn_action) = match rewrite_relay_headers(
         &header_buf[..header_end],
         client.version,
         client.action,
@@ -779,11 +779,11 @@ async fn relay_passthrough(
         Ok(s) => s,
         Err(err) => {
             let reported =
-                UpstreamError::io("passthrough response headers", err).conclude(
+                UpstreamError::io("relay response headers", err).conclude(
                     Some(&conn_details.mirror),
                     |err| {
                     warn_once_or_info_logged!(
-                        "splice proxy: failed to rewrite passthrough headers for {} from mirror {}; returning 502:  {}",
+                        "splice proxy: failed to rewrite relay headers for {} from mirror {}; returning 502:  {}",
                         conn_details.debname,
                         conn_details.mirror,
                         ErrorReport(err)
@@ -795,12 +795,12 @@ async fn relay_passthrough(
     };
     // Counted only now: a failed rewrite above answers 502 through the outer
     // arm, which records that status itself.
-    metrics::REQUESTS_PASSTHROUGH.increment();
+    metrics::REQUESTS_RELAY.increment();
     metrics::record_client_status(upstream_resp.status_code);
-    let _client_count = client_counter::ClientDownload::new();
-    write_all_to_stream(client.stream, &passthrough_headers, WritePhase::Header)
+    let _client_count = client_counter::ClientDelivery::new();
+    write_all_to_stream(client.stream, &relay_headers, WritePhase::Header)
         .await
-        .map_err(SpliceProxyError::client("passthrough headers"))?;
+        .map_err(SpliceProxyError::client("relay headers"))?;
 
     upstream_resp
         .framing
@@ -813,11 +813,11 @@ async fn relay_passthrough(
         )
         .await
         .map_err(|failure| SpliceProxyError::AfterHeader {
-            phase: "passthrough body",
+            phase: "relay body",
             failure,
         })?;
 
-    metrics::SERVED_PASSTHROUGH.increment();
+    metrics::SERVED_RELAY.increment();
     metrics::SERVED_TOTAL.increment();
     Ok(conn_action)
 }
@@ -982,7 +982,7 @@ async fn write_body_prefix<'a>(
     if !client_slice.is_empty() {
         // The loop's `BodyTransfer` binds its own once it starts; a body that
         // fits the prefix never reaches it.
-        let _client_count = client_counter::ClientDownload::new();
+        let _client_count = client_counter::ClientDelivery::new();
         if let Err(err) = write_client_bytes(client_stream, client_slice, rates).await {
             let failure = DeliveryFailure::from(err);
             return Ok((
@@ -1070,16 +1070,16 @@ pub(crate) async fn splice_proxy(
     appstate: &AppState,
     client_range: RangeRequestHeaders<'_>,
 ) -> Result<SpliceProxyOutcome, SpliceProxyError> {
-    // A `LateJoiner` admission means another download for this key won the race
-    // between sendfile's earlier `attach()` and our `register()` here: the
-    // caller retries as a sendfile late joiner. No late-joiner double count,
-    // since `attach()` and `register()` are mutually exclusive paths.
+    // A `Joiner` admission means another download for this key won the race
+    // between sendfile's earlier `join()` and our `register()` here: the
+    // caller retries as a sendfile joiner. No joiner double count,
+    // since `join()` and `register()` are mutually exclusive paths.
     let origination = match appstate.active_downloads.register(conn_details.key()) {
         Admission::Originator(origination) => {
             conn_details.count_fetch_role(FetchRole::Originator);
             origination
         }
-        Admission::LateJoiner { status } => {
+        Admission::Joiner { status } => {
             conn_details.count_fetch_role(FetchRole::Joiner);
             return Ok(SpliceProxyOutcome::Concurrent { status });
         }
@@ -1090,7 +1090,7 @@ pub(crate) async fn splice_proxy(
     };
 
     // The dial target: the host the client named (an alias is a real
-    // mirror), never the canonical mirror the caches key on.
+    // mirror), never the alias-resolved mirror the caches key on.
     let host_authority = conn_details.upstream_authority();
     // A cacheable request carrying a query is an uncached passthrough
     // (`PassthroughReason::QueryString`), so the path is the cache identity
@@ -1222,7 +1222,7 @@ pub(crate) async fn splice_proxy(
             )
             .await;
         }
-        DownloadPlan::Passthrough => {
+        DownloadPlan::Relay => {
             // Released before the entry is retired: a request arriving during
             // the relay would find the partial still claimed and download to
             // a scratch file.
@@ -1231,22 +1231,18 @@ pub(crate) async fn splice_proxy(
             // is relayed, so the relay holds a slot of its own until it ends.
             // Admitted before `decline`, so joiners learn the 503 a refusal
             // answers rather than the upstream status.
-            let Some(_relay_slot) = passthrough_limiter::admit(
+            let Some(_relay_slot) = relay_limiter::admit(
                 global_config().max_passthrough_relays,
                 upstream_path,
                 &conn_details.client,
             ) else {
                 client
-                    .decline(
-                        &mut ibarrier,
-                        Declined::RelayRefused,
-                        "passthrough relay 503",
-                    )
+                    .decline(&mut ibarrier, Declined::RelayRefused, "relay 503")
                     .await?;
                 return Ok(SpliceProxyOutcome::Served);
             };
-            let _settled = ibarrier.decline(Declined::Passthrough(upstream_resp.status_code));
-            let conn_action = relay_passthrough(
+            let _settled = ibarrier.decline(Declined::Relay(upstream_resp.status_code));
+            let conn_action = relay_answer(
                 upstream,
                 client,
                 conn_details,
@@ -1262,7 +1258,7 @@ pub(crate) async fn splice_proxy(
             });
         }
         DownloadPlan::Reject(reason) => {
-            // As for a passthrough: the claim goes before the entry.
+            // As for a relay: the claim goes before the entry.
             drop(resume);
             let _settled = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
@@ -1366,11 +1362,11 @@ pub(crate) async fn splice_proxy(
     // The parallel-download hack, gated here: quota, the resume-size check,
     // the 416 and the framing rejections have all had their say, the total
     // size is known and the registry entry exists, so a nudged request can
-    // be late-joined by its own retry. Hand the client a `Retry-After` and
+    // be joined by its own retry. Hand the client a `Retry-After` and
     // let a detached, client-less task finish the download; the retry
-    // attaches to it through `attach()` on the same keep-alive connection.
+    // joins it through `join()` on the same keep-alive connection.
     // Range and resumed requests are nudged too, as on the hyper backend:
-    // the retry's Range is honoured by the late-joiner path.
+    // the retry's Range is honoured by the joiner path.
     let bytes = CompletionBytes {
         total: total_content_length,
         upstream: body_content_length.get(),
@@ -1530,7 +1526,7 @@ pub(crate) async fn splice_proxy(
 /// success path, not an error: another download for the same key won the
 /// originate race, and the carried `status` lets the caller serve the client
 /// from the in-flight partial via the sendfile backend without falling back
-/// to hyper. Late-joiner accounting was already performed inside
+/// to hyper. Joiner accounting was already performed inside
 /// [`crate::active_downloads::ActiveDownloads::register`].
 pub(crate) enum SpliceProxyOutcome {
     Served,

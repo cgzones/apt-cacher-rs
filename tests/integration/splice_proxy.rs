@@ -429,7 +429,7 @@ fn splice_stale_volatile_304_serves_cached_content() {
 }
 
 /// Regression: the splice path must follow an upstream redirect BEFORE its
-/// 304/resume/passthrough handling. A stale volatile index whose mirror answers
+/// 304/resume/relay handling. A stale volatile index whose mirror answers
 /// the conditional GET with a 301 to a second endpoint — which then returns 304
 /// to the (redirect-carried) conditional request — must be served FROM CACHE as
 /// a 200, not relayed as a bare 304 to a client that made an unconditional GET.
@@ -1624,7 +1624,7 @@ fn splice_reset_before_response_headers_still_caches() {
 /// client is answered 502 -- and counted once, as that 502, not also as the
 /// upstream's status nor as a relay that never happened.
 #[test]
-fn unrelayable_passthrough_head_counts_one_client_status() {
+fn unrelayable_head_counts_one_client_status() {
     // DEL is an invalid control byte; non-ASCII obs-text is valid and relayed.
     let upstream =
         MockUpstream::raw(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nX-Note: \x7f\r\n\r\n");
@@ -1675,10 +1675,10 @@ fn splice_logs_a_relayed_upstream_failure() {
 }
 
 /// A cache-path request whose upstream status is relayed uncached ships its
-/// body through `relay_passthrough`, which counts as an active client
+/// body through `relay_answer`, which counts as an active client
 /// download like every other body sent to a client.
 #[test]
-fn splice_relayed_status_counts_as_a_client_download() {
+fn splice_relayed_status_counts_as_a_client_delivery() {
     let upstream = MockUpstream::fixed(ResponseSpec::new(404, &b"no such package"[..]));
     let server = TestServer::for_mock("");
 
@@ -1689,7 +1689,7 @@ fn splice_relayed_status_counts_as_a_client_download() {
         "no such package",
     );
     let page = dashboard(&server);
-    let cell = metric_cell(&page, "Active Client Downloads");
+    let cell = metric_cell(&page, "Active Deliveries");
     assert!(
         cell.ends_with("<span class=\"peak\">peak 1</span>"),
         "{cell}"

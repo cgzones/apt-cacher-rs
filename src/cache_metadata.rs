@@ -8,7 +8,7 @@
 //!
 //! - **In-flight downloads** carry their etag/last-modified on
 //!   [`crate::active_downloads::ActiveDownloadStatus::Download`] and on `Finished { meta:
-//!   Some(_) }`; late-joiners read those directly. `Finished { meta:
+//!   Some(_) }`; joiners read those directly. `Finished { meta:
 //!   None }` falls through to [`CacheMetadataStore::resolve`].
 //! - **Post-flight (rename complete, active-downloads entry removed)** is
 //!   what this cache covers. `RenameBarrier::commit` calls
@@ -611,7 +611,7 @@ mod tests {
 
     use super::*;
     use crate::cache_layout::CacheEntryKey;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
     use crate::deb_mirror::MirrorKind;
     use crate::xattr_helpers::tests::supports_user_xattrs;
 
@@ -630,7 +630,7 @@ mod tests {
     fn fixture_key() -> CacheEntryKey {
         CacheEntryKey {
             mirror: Mirror::new(
-                ClientHost::new("example.test").unwrap(),
+                WireHost::new("example.test").unwrap(),
                 std::num::NonZero::new(80),
                 "/debian".into(),
                 MirrorKind::Structured,
@@ -887,7 +887,7 @@ mod tests {
         };
         let elsewhere = CacheEntryKey {
             mirror: Mirror::new(
-                ClientHost::new("other.test").unwrap(),
+                WireHost::new("other.test").unwrap(),
                 None,
                 "/debian".into(),
                 MirrorKind::Structured,

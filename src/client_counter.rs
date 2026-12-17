@@ -11,7 +11,7 @@ use crate::{
 };
 
 static CONNECTED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
-static CLIENT_DOWNLOADS: ActiveCount = ActiveCount::new(&metrics::ACTIVE_CLIENT_DOWNLOADS_PEAK);
+static CLIENT_DELIVERIES: ActiveCount = ActiveCount::new(&metrics::ACTIVE_CLIENT_DELIVERIES_PEAK);
 
 static CONNECTIONS_PER_IP: std::sync::LazyLock<PerIpCounter> = std::sync::LazyLock::new(|| {
     PerIpCounter::new(
@@ -137,8 +137,8 @@ impl Drop for ClientCounter {
 }
 
 #[must_use]
-pub(crate) fn active_client_downloads() -> usize {
-    CLIENT_DOWNLOADS.get()
+pub(crate) fn active_client_deliveries() -> usize {
+    CLIENT_DELIVERIES.get()
 }
 
 /// A live count of something in progress across all clients, and the peak
@@ -187,15 +187,15 @@ impl Drop for ActiveGuard {
 }
 
 #[derive(Debug)]
-pub(crate) struct ClientDownload {
+pub(crate) struct ClientDelivery {
     _active: ActiveGuard,
 }
 
-impl ClientDownload {
+impl ClientDelivery {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            _active: CLIENT_DOWNLOADS.enter(),
+            _active: CLIENT_DELIVERIES.enter(),
         }
     }
 }

@@ -7,12 +7,12 @@
 # About eight seconds or more
 filter = """
   binary_id(=apt-cacher-rs::integration) & (
-      test(=splice_simple_proxy::splice_slow_client_receives_full_file)
-    + test(=splice_simple_proxy::splice_client_below_the_demotion_floor_frees_its_upstream_slot)
-    + test(=splice_simple_proxy::aborted_demoted_client_receives_eof_before_cache_fill_finishes)
+      test(=splice_passthrough::splice_slow_client_receives_full_file)
+    + test(=splice_passthrough::splice_client_below_the_demotion_floor_frees_its_upstream_slot)
+    + test(=splice_passthrough::aborted_demoted_client_receives_eof_before_cache_fill_finishes)
     + test(=concurrency::max_upstream_downloads_rejects_second_origination)
-    + test(=splice_simple_proxy::splice_slow_client_still_caches_correctly)
-    + test(=splice_simple_proxy::splice_commits_before_demoted_client_finishes_and_preserves_pipeline)
+    + test(=splice_passthrough::splice_slow_client_still_caches_correctly)
+    + test(=splice_passthrough::splice_commits_before_demoted_client_finishes_and_preserves_pipeline)
   )
 """
 priority = 100
@@ -30,7 +30,7 @@ filter = """
     + test(=resume::rate_aborted_download_keeps_every_consumed_byte_in_the_partial)
     + test(=cleanup_signals::cleanup_refetches_old_named_packages_with_current_byhash_traffic)
     + test(=splice_tls::splice_tls_stalled_upstream_lands_the_aging_batch)
-    + test(=splice_simple_proxy::splice_slow_client_concurrent_not_blocked)
+    + test(=splice_passthrough::splice_slow_client_concurrent_not_blocked)
     + test(=concurrency::upstream_timeout_is_preserved_for_joining_delivery)
     + test(=resume::refused_resume_of_a_byhash_index_still_records_its_origin)
     + test(=cleanup_signals::cleanup_index_fetch_rate_abort_is_counted)

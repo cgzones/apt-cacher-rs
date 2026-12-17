@@ -571,7 +571,7 @@ impl RejectReason {
     }
 
     /// Bump the counters this rejection is accounted under.  Called once by
-    /// the backend when it emits the 502. `mirror` is the canonical mirror a
+    /// the backend when it emits the 502. `mirror` is the alias-resolved mirror a
     /// cached route fetched from, so a protocol violation also counts in its
     /// per-mirror health (`mirror_health`); `None` for a passthrough, whose
     /// path names no mirror.
@@ -706,7 +706,7 @@ pub(crate) enum DownloadPlan<C> {
     NotModified(C),
     /// Not a cacheable body (any status other than 200/206, or a 304 with no
     /// cached copy to serve): relay status, headers and body to the client.
-    Passthrough,
+    Relay,
     /// Answer 502 with [`RejectReason::body`] and record
     /// [`RejectReason::record_metrics`].
     Reject(RejectReason),
@@ -725,12 +725,12 @@ impl<C> DownloadPlan<C> {
     /// Whether the upstream answered the request with usable content: a
     /// fresh body to cache, or a 304 confirming the cached copy.  The point a
     /// request earns its `Origin` row (`ConnectionDetails::record_origin`);
-    /// a passthrough or a reject is not an answer.
+    /// a relay or a reject is not an answer.
     #[must_use]
     pub(crate) const fn is_answered(&self) -> bool {
         match self {
             Self::NotModified(_) | Self::Download { .. } => true,
-            Self::Passthrough | Self::Reject(_) => false,
+            Self::Relay | Self::Reject(_) => false,
         }
     }
 }
@@ -850,7 +850,7 @@ pub(crate) fn plan_fresh_download<C>(
     }
 
     if head.status != StatusCode::OK {
-        return DownloadPlan::Passthrough;
+        return DownloadPlan::Relay;
     }
 
     let Some(content_length) = head.content_length else {
@@ -1116,26 +1116,26 @@ mod tests {
         // relayed like any other non-200.
         assert_eq!(
             fresh(&h, CachedFlavor::Volatile, None, NO_CAP),
-            DownloadPlan::Passthrough
+            DownloadPlan::Relay
         );
         assert_eq!(
             fresh(&h, CachedFlavor::Permanent, None, NO_CAP),
-            DownloadPlan::Passthrough
+            DownloadPlan::Relay
         );
     }
 
     #[test]
-    fn fresh_non_200_is_passthrough_regardless_of_headers() {
+    fn fresh_non_200_is_relayed_regardless_of_headers() {
         for status in [301, 302, 307, 308, 400, 403, 404, 416, 500, 502, 503] {
             let h = head(status, Some(42), Some("bytes 0-41/42"));
             assert_eq!(
                 fresh(&h, CachedFlavor::Permanent, None, NO_CAP),
-                DownloadPlan::Passthrough,
+                DownloadPlan::Relay,
                 "status {status}"
             );
             assert_eq!(
                 fresh(&h, CachedFlavor::Volatile, Some(Cached), NO_CAP),
-                DownloadPlan::Passthrough,
+                DownloadPlan::Relay,
                 "status {status}"
             );
         }
@@ -1326,14 +1326,14 @@ mod tests {
     }
 
     #[test]
-    fn resume_other_status_is_passthrough_keeping_the_partial() {
+    fn resume_other_status_is_relayed_keeping_the_partial() {
         // 304 belongs here too: a permanent resume sends no conditional
         // headers, so there is no cached copy to serve and the head is
         // relayed like any other non-2xx.
         for status in [301, 304, 404, 500, 503] {
             assert_eq!(
                 resumed(&head(status, Some(5), None), 40, Some(100), NO_CAP),
-                Ok(DownloadPlan::Passthrough),
+                Ok(DownloadPlan::Relay),
                 "status {status}"
             );
         }

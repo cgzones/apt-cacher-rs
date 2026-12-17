@@ -10,15 +10,15 @@ use time::{OffsetDateTime, format_description::FormatItem, macros::format_descri
 
 use crate::{http_range::HttpDate, humanfmt::HumanFmt, metrics};
 
-const WEBUI_DATE_FORMAT: &[FormatItem<'_>] =
+const WEBIF_DATE_FORMAT: &[FormatItem<'_>] =
     format_description!("[day] [month repr:short] [year] [hour]:[minute]:[second]");
 
 /// ISO-8601 with a literal `Z` suffix — only valid for UTC datetimes.
 /// All callers must go through [`Utc`] which enforces that invariant.
-const WEBUI_ISO_FORMAT: &[FormatItem<'_>] =
+const WEBIF_ISO_FORMAT: &[FormatItem<'_>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
 
-/// `OffsetDateTime` constrained to UTC at construction: `WEBUI_ISO_FORMAT`
+/// `OffsetDateTime` constrained to UTC at construction: `WEBIF_ISO_FORMAT`
 /// hard-codes a literal `Z` suffix, so a non-UTC value would silently emit a
 /// wrong timestamp.
 #[derive(Copy, Clone)]
@@ -50,10 +50,10 @@ impl Utc {
         // of a negative year), so a stack buffer holds them.
         let mut buf = [0_u8; 64];
         let mut out = buf.as_mut_slice();
-        let Ok(iso_len) = self.0.format_into(&mut out, WEBUI_ISO_FORMAT) else {
+        let Ok(iso_len) = self.0.format_into(&mut out, WEBIF_ISO_FORMAT) else {
             return f.write_str("<time>invalid time</time>");
         };
-        let Ok(display_len) = self.0.format_into(&mut out, WEBUI_DATE_FORMAT) else {
+        let Ok(display_len) = self.0.format_into(&mut out, WEBIF_DATE_FORMAT) else {
             return f.write_str("<time>invalid time</time>");
         };
         // Both formatters emit ASCII only, so the buffer is valid UTF-8.

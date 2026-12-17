@@ -1,6 +1,6 @@
 //! The experimental parallel-download hack: a large cache miss is answered
 //! with a `Retry-After` nudge while the download keeps running, and the
-//! client's retry late-joins it.
+//! client's retry joins it.
 //!
 //! Ungated on purpose. The gate, the response head and the log wording live
 //! in `src/parallel_hack.rs` and are shared by both backends, so the same
@@ -37,10 +37,10 @@ const NUDGE_CACHE_REL: &str = "debian/nudge_1.0_amd64.deb";
 /// The whole point of the hack on one connection: the first request is
 /// answered with the configured 429 (keep-alive, `Retry-After`, a non-empty
 /// body -- apt fails an empty error body permanently), and the pipelined
-/// retry late-joins the still-running download and receives the full body
+/// retry joins the still-running download and receives the full body
 /// without a second upstream fetch.
 #[test]
-fn nudge_then_retry_late_joins_on_same_connection() {
+fn nudge_then_retry_joins_on_same_connection() {
     let body = nudge_body();
     let upstream = MockUpstream::metered(&body, 500, Duration::from_millis(20));
     let server = TestServer::start_with_config(&nudging_config("1Ki"));
@@ -80,7 +80,7 @@ fn nudge_then_retry_late_joins_on_same_connection() {
     assert_eq!(
         upstream.connection_count(),
         1,
-        "the retry must late-join the nudged download, not refetch"
+        "the retry must join the nudged download, not refetch"
     );
 
     server.wait_for_cached(&upstream.cache_rel(NUDGE_CACHE_REL), body.len());

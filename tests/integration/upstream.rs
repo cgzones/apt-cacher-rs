@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::mock_upstream::*;
 use crate::testbed::*;
 
-/// The canonical cache mirror survives a redirect, but the error must also
+/// The cache mirror survives a redirect, but the error must also
 /// identify the target whose connection or response head actually failed.
 #[test]
 fn failed_redirect_reports_attempted_target() {
@@ -39,7 +39,7 @@ fn failed_redirect_reports_attempted_target() {
 }
 
 /// A request whose upstream never connects counts one Connect Failure, not
-/// one per retried attempt, on the download path and on the pass-through
+/// one per retried attempt, on the download path and on the passthrough
 /// relay alike; a connected upstream that hangs up before its head counts one
 /// Head Failure instead.
 #[test]
@@ -89,7 +89,7 @@ fn upstream_pre_response_failures_count_once_per_request() {
     );
     assert_eq!(metric_cell(&page, "Head Failures"), "0");
     // The Mirrors table names the mirror that failed. The download counts;
-    // the pass-through names no mirror and does not. Never having answered,
+    // the passthrough names no mirror and does not. Never having answered,
     // the mirror has no persisted row, so its row is appended.
     let refused_mirror = format!("127.0.0.1:{}/debian", refused.port);
     let row = mirror_row(&page, &refused_mirror);
@@ -248,7 +248,7 @@ fn unknown_length_body_cap_is_not_a_protocol_violation() {
 /// reject: hyper fails the download instead of committing a 0-byte file, so
 /// the client never gets a complete 200 and the next request goes upstream
 /// again. Splice buffers such a body and answers a 502 instead
-/// (`splice_simple_proxy.rs`), so this pins the hyper download path only.
+/// (`splice_passthrough.rs`), so this pins the hyper download path only.
 #[cfg(not(feature = "splice"))]
 #[test]
 fn hyper_does_not_cache_an_empty_unknown_length_volatile_body() {
@@ -650,10 +650,10 @@ fn if_range_mismatch_returns_full_200() {
 }
 
 /// When the upstream closes the connection before sending a response, the
-/// simple proxy must return 502 Bad Gateway with body "Upstream Error".
+/// passthrough must return 502 Bad Gateway with body "Upstream Error".
 /// Behavior unified across hyper and splice/sendfile backends.
 #[test]
-fn simple_proxy_upstream_error_returns_502() {
+fn passthrough_upstream_error_returns_502() {
     // The mock accepts every connection and closes it without writing a byte.
     // The proxy sees an upstream EOF before response headers and must report
     // 502 to the client.
@@ -1010,7 +1010,7 @@ fn passthrough_counts_upstream_bytes() {
 /// is answered 503 with the canonical body and counted; once the first has
 /// finished, the slot is free again.
 #[test]
-fn passthrough_relays_are_capped() {
+fn relays_are_capped() {
     let body = vec![b'p'; 64 * 1024];
     let gate = Gate::default();
     let reply_gate = gate.clone();
@@ -1038,10 +1038,7 @@ fn passthrough_relays_are_capped() {
 
         let refused = server.get(upstream.url("/weird/second.bin"));
         assert_eq!(refused.status(), 503);
-        assert_eq!(
-            refused.text().expect("body"),
-            "Too many concurrent passthrough requests"
-        );
+        assert_eq!(refused.text().expect("body"), "Too many concurrent relays");
 
         gate.open();
         let (status, got) = first.join().expect("first relay thread");
@@ -1055,7 +1052,7 @@ fn passthrough_relays_are_capped() {
         Duration::from_secs(5),
     );
     assert_eq!(
-        metric_cell(&dashboard(&server), "Passthroughs Rejected (cap)"),
+        metric_cell(&dashboard(&server), "Relays Rejected (cap)"),
         "<span class=\"warn\">1</span>"
     );
     // Released with the finished relay: the next one is admitted.
@@ -1141,10 +1138,7 @@ fn cache_fetch_relays_are_capped() {
         let refused =
             server.get(upstream.url("/debian/pool/main/r/relaytwo/relaytwo_1.0_amd64.deb"));
         assert_eq!(refused.status(), 503);
-        assert_eq!(
-            refused.text().expect("body"),
-            "Too many concurrent passthrough requests"
-        );
+        assert_eq!(refused.text().expect("body"), "Too many concurrent relays");
 
         gate.open();
         let (status, got) = first.join().expect("first relay thread");
@@ -1153,7 +1147,7 @@ fn cache_fetch_relays_are_capped() {
     });
 
     assert_eq!(
-        metric_cell(&dashboard(&server), "Passthroughs Rejected (cap)"),
+        metric_cell(&dashboard(&server), "Relays Rejected (cap)"),
         "<span class=\"warn\">1</span>"
     );
 }
@@ -1869,7 +1863,7 @@ fn relay_raw_reply(path: &str, reply: &[u8]) -> RawResponse {
 
 /// An upstream head whose framing headers could be read two ways is refused
 /// with 502 "Upstream Error" by every backend, on every route that fetches
-/// it: the simple proxy, the cache path's relay of a non-200 and a cache
+/// it: the passthrough path, the cache path's relay of a non-200 and a cache
 /// download. Hyper's client accepts `Transfer-Encoding: gzip` +
 /// `Transfer-Encoding: chunked` + `Content-Length`, and its relay used to
 /// copy all three lines into a response its own server then refused to

@@ -17,8 +17,8 @@
 //!   NAT gateway's population.
 //! - [`Trouble::Unauthorized`]: a connection or request refused because of
 //!   who sent it -- the client ACLs and the web interface's host gate
-//!   (`CONNECTION_REJECTED_ACL`, `AUTHZ_REJECTED_CLIENT`, `_WEBUI`,
-//!   `_WEBUI_HOST`) -- a stray or hostile host, or an ACL set too tight.
+//!   (`CONNECTION_REJECTED_ACL`, `AUTHZ_REJECTED_CLIENT`, `_WEBIF`,
+//!   `_WEBIF_HOST`) -- a stray or hostile host, or an ACL set too tight.
 //! - [`Trouble::MirrorRefused`]: an admitted client asked for a mirror this
 //!   proxy does not serve (`AUTHZ_REJECTED_MIRROR`,
 //!   `AUTHZ_REJECTED_TUNNEL_MIRROR`) -- usually a repository in its sources

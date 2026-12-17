@@ -193,7 +193,7 @@ impl<'de> Deserialize<'de> for ConfigDomainName {
 }
 
 /// Inner strings are `Arc<str>`: `DomainName` rides inside
-/// `ClientHost`/`CacheHost`/`Mirror`, which are cloned into map keys and DB
+/// `WireHost`/`CacheHost`/`Mirror`, which are cloned into map keys and DB
 /// commands on hot paths.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum DomainNameInner {
@@ -433,29 +433,29 @@ impl<'r> sqlx::Decode<'r, sqlx::Sqlite> for DomainName {
 // Two distinct flavours of host exist, both wrapping a validated
 // [`DomainName`] and equal in content when no alias maps the client name:
 //
-// * [`ClientHost`] - a wire-side host name: what the client put on the wire
-//   (used for the upstream TCP/TLS connect and the outgoing `Host:` header),
-//   and the host of a canonical `Mirror` that keys the active-downloads
-//   registry, the `mirrors_v2` rows and the origins.
+// * [`WireHost`] - a host name in wire form: what is dialled and sent in
+//   `Host:`, and the host of an alias-resolved `Mirror` that keys the
+//   active-downloads registry, the `mirrors_v2` rows and the origins.
 // * [`CacheHost`] - the alias-resolved on-disk identity, for the per-host
 //   cache directory, the flat-collision blocklist, and the cleanup/scan
 //   filesystem traversal.
 //
 // Alias resolution happens exactly once, in `request_dispatch::decide_request`;
-// every consumer downstream sees the canonical `Mirror`.
+// every consumer downstream sees the alias-resolved `Mirror`.
 
-/// Host name as supplied by the client on the wire (post-validation).
+/// Host name in wire form (post-validation): what is dialled and sent in
+/// `Host:`; also the host of an alias-resolved `Mirror`.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, sqlx::Type)]
 #[sqlx(transparent)]
-pub(crate) struct ClientHost(DomainName);
+pub(crate) struct WireHost(DomainName);
 
 /// Alias-resolved on-disk identity: [`Alias::main`] when an alias mapping
-/// fires for the originating client host, otherwise that client host.
+/// fires for the host the client named, otherwise that host itself.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, RefCastCustom)]
 #[repr(transparent)]
 pub(crate) struct CacheHost(DomainName);
 
-impl ClientHost {
+impl WireHost {
     pub(crate) fn new(host: impl AsRef<str>) -> Result<Self, HostError> {
         DomainName::new(host).map(Self)
     }
@@ -471,10 +471,10 @@ impl ClientHost {
         CacheHost(self.0)
     }
 
-    /// Borrow this client host as its on-disk cache identity, without
+    /// Borrow this wire host as its on-disk cache identity, without
     /// allocating.  Only call this where the no-alias branch of
     /// `resolve_alias` has been observed; otherwise the borrow would
-    /// mislabel a non-canonical name as canonical.
+    /// mislabel an alias as a main host.
     #[must_use]
     pub(crate) fn as_cache_host(&self) -> &CacheHost {
         CacheHost::from_domain_ref(&self.0)
@@ -485,15 +485,15 @@ impl CacheHost {
     #[ref_cast_custom]
     fn from_domain_ref(domain: &DomainName) -> &Self;
 
-    /// The same name as a wire-side [`ClientHost`]: the identity a
-    /// canonical `Mirror` carries after alias resolution.
+    /// The same name as a wire-side [`WireHost`]: the identity a
+    /// `Mirror` carries after alias resolution.
     #[must_use]
-    pub(crate) fn to_client_host(&self) -> ClientHost {
-        ClientHost(self.0.clone())
+    pub(crate) fn to_wire_host(&self) -> WireHost {
+        WireHost(self.0.clone())
     }
 }
 
-impl std::ops::Deref for ClientHost {
+impl std::ops::Deref for WireHost {
     type Target = DomainName;
 
     fn deref(&self) -> &Self::Target {
@@ -509,7 +509,7 @@ impl std::ops::Deref for CacheHost {
     }
 }
 
-impl std::fmt::Display for ClientHost {
+impl std::fmt::Display for WireHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
@@ -521,13 +521,13 @@ impl std::fmt::Display for CacheHost {
     }
 }
 
-impl From<DomainName> for ClientHost {
+impl From<DomainName> for WireHost {
     fn from(value: DomainName) -> Self {
         Self(value)
     }
 }
 
-impl<'de> Deserialize<'de> for ClientHost {
+impl<'de> Deserialize<'de> for WireHost {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -549,7 +549,7 @@ impl<'de> Deserialize<'de> for CacheHost {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Alias {
     pub(crate) main: CacheHost,
-    pub(crate) aliases: Vec<ClientHost>,
+    pub(crate) aliases: Vec<WireHost>,
     /// Whether the group came from `remaps`: a request naming one of its
     /// aliases is fetched from `main` instead of the host the client named.
     /// Never read from the configuration; set at config load, which folds
@@ -574,10 +574,7 @@ impl Alias {
 /// `aliases[].aliases` must be sorted (done at config load) for the binary
 /// search.
 #[must_use]
-pub(crate) fn resolve_alias_group<'a>(
-    aliases: &'a [Alias],
-    host: &ClientHost,
-) -> Option<&'a Alias> {
+pub(crate) fn resolve_alias_group<'a>(aliases: &'a [Alias], host: &WireHost) -> Option<&'a Alias> {
     aliases
         .iter()
         .find(|alias| alias.aliases.binary_search(host).is_ok())
@@ -587,7 +584,7 @@ pub(crate) fn resolve_alias_group<'a>(
 /// identity; `None` when `host` is no alias of any configured group.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn resolve_alias<'a>(aliases: &'a [Alias], host: &ClientHost) -> Option<&'a CacheHost> {
+pub(crate) fn resolve_alias<'a>(aliases: &'a [Alias], host: &WireHost) -> Option<&'a CacheHost> {
     resolve_alias_group(aliases, host).map(|alias| &alias.main)
 }
 
@@ -894,7 +891,7 @@ pub(crate) struct Config {
     /// the cache identity treats the two alike.
     pub(crate) aliases: Vec<Alias>,
 
-    /// Alias groups whose downloads go to the common name.  Only holds the
+    /// Alias groups whose downloads go to the main host.  Only holds the
     /// configured value until validation moves it into [`Self::aliases`].
     pub(crate) remaps: Vec<Alias>,
 
@@ -989,7 +986,7 @@ pub(crate) struct Config {
     #[serde(deserialize_with = "from_nonzero_usize")]
     pub(crate) max_upstream_downloads: Option<NonZero<usize>>,
 
-    /// Maximum number of concurrent uncached passthrough relays (requests
+    /// Maximum number of concurrent relays (requests
     /// the cache declines and forwards as-is), across all clients; further
     /// ones are answered 503. Passthroughs do not count against
     /// `max_upstream_downloads`, except that a cache fetch whose upstream
@@ -1057,7 +1054,7 @@ pub(crate) struct Config {
 
     /// Whether to answer a cache miss for a large permanent file with a
     /// short error response while the download keeps running, so apt moves
-    /// on and late-joins it on its retry.  Undocumented in the shipped
+    /// on and joins it on its retry.  Undocumented in the shipped
     /// configuration file on purpose; see `parallel_hack` for the
     /// mechanism.  Every option below is inert while this is false.
     pub(crate) experimental_parallel_hack_enabled: bool,
@@ -1656,7 +1653,7 @@ impl Config {
             );
         }
 
-        // A remap is an alias whose downloads go to the common name as
+        // A remap is an alias whose downloads go to the main host as
         // well, so the two share one list, one set of conflict rules and
         // one `Database::merge_alias_rows` migration.
         for mut remap in std::mem::take(&mut self.remaps) {
@@ -2410,9 +2407,9 @@ mod test {
             ("[2001:0DB8:0:0::1]", "2001:db8::1"),
         ] {
             let host = DomainName::new(input).expect("valid host");
-            let query = sqlx::query_as::<_, (String, DomainName, ClientHost)>("SELECT ?1, ?1, ?2")
+            let query = sqlx::query_as::<_, (String, DomainName, WireHost)>("SELECT ?1, ?1, ?2")
                 .bind(host.clone())
-                .bind(ClientHost(host.clone()));
+                .bind(WireHost(host.clone()));
             drop(host);
 
             let (stored, decoded, client) = query.fetch_one(&mut conn).await.expect("roundtrip");
@@ -2598,7 +2595,7 @@ mod test {
         );
         assert_eq!(cfg.https_tunnel_allowed_mirrors, [dn("2001:db8::3")]);
         assert!(
-            resolve_alias(&cfg.aliases, &clh("2001:db8::4"))
+            resolve_alias(&cfg.aliases, &wh("2001:db8::4"))
                 .is_some_and(|main| main.as_str() == "2001:db8::1")
         );
 
@@ -2653,8 +2650,8 @@ mod test {
         DomainName::new(s).expect("test input must be a valid domain")
     }
 
-    fn clh(s: &str) -> ClientHost {
-        ClientHost::new(s).expect("test input must be a valid domain")
+    fn wh(s: &str) -> WireHost {
+        WireHost::new(s).expect("test input must be a valid domain")
     }
 
     fn cah(s: &str) -> CacheHost {
@@ -2664,7 +2661,7 @@ mod test {
     /// Build an `Alias` group with the alias list pre-sorted, matching
     /// the invariant `Config::validate` enforces at load time.
     fn alias_group(main: &str, aliases: &[&str]) -> Alias {
-        let mut aliases: Vec<ClientHost> = aliases.iter().map(|s| clh(s)).collect();
+        let mut aliases: Vec<WireHost> = aliases.iter().map(|s| wh(s)).collect();
         aliases.sort_unstable();
         Alias {
             main: cah(main),
@@ -2716,7 +2713,7 @@ mod test {
             (vec![], "deb.debian.org", None),
             (vec![debian()], "ftp.us.debian.org", Some("deb.debian.org")),
             // A main is not implicitly an alias of itself: the cache
-            // identity falls back to the client host, which equals the main.
+            // identity falls back to the named host, which equals the main.
             (vec![debian()], "deb.debian.org", None),
             (vec![debian()], "apt.llvm.org", None),
             (
@@ -2732,7 +2729,7 @@ mod test {
             ),
         ] {
             assert_eq!(
-                resolve_alias(&groups, &clh(host)).map(|main| main.as_str()),
+                resolve_alias(&groups, &wh(host)).map(|main| main.as_str()),
                 expected,
                 "{host}"
             );
@@ -2740,8 +2737,8 @@ mod test {
     }
 
     #[test]
-    fn client_host_as_cache_host_zero_alloc_view() {
-        let client = clh("example.test");
+    fn wire_host_as_cache_host_zero_alloc_view() {
+        let client = wh("example.test");
         let cache_view = client.as_cache_host();
         assert_eq!(client.as_str(), cache_view.as_str());
         assert_eq!(
@@ -3072,7 +3069,7 @@ mod test {
     }
 
     #[test]
-    fn passthrough_relay_cap_defaults_to_100_and_zero_disables_it() {
+    fn relay_cap_defaults_to_100_and_zero_disables_it() {
         let default = Config::from_toml("").expect("empty config parses");
         assert_eq!(default.max_passthrough_relays, Some(nonzero!(100)));
         let disabled = Config::from_toml("max_passthrough_relays = 0").expect("0 parses");
@@ -3514,7 +3511,7 @@ mod test {
         let first = cfg.aliases.first().expect("two groups were configured");
         assert!(first.aliases.is_sorted(), "{:?}", first.aliases);
         let resolved =
-            resolve_alias(&cfg.aliases, &clh("ftp.us.debian.org")).expect("alias resolves");
+            resolve_alias(&cfg.aliases, &wh("ftp.us.debian.org")).expect("alias resolves");
         assert_eq!(resolved.as_str(), "deb.debian.org");
     }
 
@@ -3533,7 +3530,7 @@ mod test {
             ("apt.internal", "archive.ubuntu.com", true),
             ("ubuntu.internal", "archive.ubuntu.com", true),
         ] {
-            let group = resolve_alias_group(&cfg.aliases, &clh(host)).expect("alias resolves");
+            let group = resolve_alias_group(&cfg.aliases, &wh(host)).expect("alias resolves");
             assert_eq!(group.main.as_str(), main, "{host}");
             assert_eq!(group.remap, remap, "{host}");
         }

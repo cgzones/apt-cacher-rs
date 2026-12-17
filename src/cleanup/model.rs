@@ -200,11 +200,11 @@ pub(super) fn classify_mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
 
     fn units(kind: MirrorKind, permitted: bool) -> Vec<CleanupUnit> {
         let entry = MirrorEntry::new_for_test(
-            ClientHost::new("deb.debian.org").expect("valid host"),
+            WireHost::new("deb.debian.org").expect("valid host"),
             None,
             "debian".to_owned(),
             kind,

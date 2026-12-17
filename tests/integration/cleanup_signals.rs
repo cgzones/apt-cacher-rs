@@ -1095,7 +1095,7 @@ fn sigterm_logs_shutdown_summary() {
         );
     }
     assert!(
-        summary.contains("dropping 0 client connections, 0 client downloads, 0 upstream downloads"),
+        summary.contains("dropping 0 client connections, 0 deliveries, 0 upstream downloads"),
         "an idle daemon must report nothing in flight: {summary:?}"
     );
     // The summary must precede the final line, or it would be reporting on a
@@ -1344,7 +1344,7 @@ fn cleanup_strict_partial_origin_failure_accounts_mismatch_deletion() {
 /// A flat-pool subdir mirror (`apt/amd64`) whose `Packages` index lives at the
 /// parent flat-repo root (`apt/`) must reconcile via the root index WITHOUT
 /// first probing its own (nonexistent) `apt/amd64/Packages*` -- the "root-first"
-/// cleanup fast path (Option D). Also asserts no spurious "aborted passthrough"
+/// cleanup fast path (Option D). Also asserts no spurious "aborted relay"
 /// for the cleanup-synthetic probes (Option B).
 #[test]
 fn cleanup_flat_pool_subdir_reconciles_via_root_without_colocated_probe() {
@@ -1406,10 +1406,10 @@ fn cleanup_flat_pool_subdir_reconciles_via_root_without_colocated_probe() {
     );
     drop(paths);
 
-    // B: no spurious "aborted passthrough" for the cleanup-synthetic probes.
+    // B: no spurious "aborted relay" for the cleanup-synthetic probes.
     assert!(
-        !server.log_has("aborted passthrough"),
-        "cleanup-synthetic probes must not log 'aborted passthrough'"
+        !server.log_has("aborted relay"),
+        "cleanup-synthetic probes must not log 'aborted relay'"
     );
 
     // The seeded deb is referenced by the root index and verifies OK -> retained.

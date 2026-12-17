@@ -1,4 +1,4 @@
-//! The splice backend's passthrough (simple proxy), chunked / close-delimited bodies, slow readers and slow-client demotion.
+//! The splice backend's passthrough, chunked / close-delimited bodies, slow readers and slow-client demotion.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -610,7 +610,7 @@ fn splice_client_below_the_demotion_floor_frees_its_upstream_slot() {
 /// Unrecognized resource paths (e.g., /debian/README) are proxied via splice
 /// without caching.
 #[test]
-fn splice_simple_proxy_forwards_unrecognized_path() {
+fn splice_passthrough_forwards_unrecognized_path() {
     let body = b"This is the upstream README file content.";
     let upstream = MockUpstream::status(200, body);
 
@@ -632,11 +632,11 @@ fn splice_simple_proxy_forwards_unrecognized_path() {
     );
 }
 
-/// After a splice simple proxy response, the connection remains usable
+/// After a splice passthrough response, the connection remains usable
 /// for subsequent sendfile requests.
 #[test]
-fn splice_simple_proxy_preserves_keepalive() {
-    let body = b"simple proxy content";
+fn splice_passthrough_preserves_keepalive() {
+    let body = b"passthrough content";
     let upstream = MockUpstream::status(200, body);
     let upstream_port = upstream.port();
 
@@ -648,7 +648,7 @@ fn splice_simple_proxy_preserves_keepalive() {
     server.seed_cache(&deb_cache, deb_content);
 
     // Use raw TCP to send two sequential requests on the same connection:
-    // 1. Unrecognized path (splice simple proxy)
+    // 1. Unrecognized path (splice passthrough)
     // 2. Cached .deb (sendfile)
     let mut stream =
         TcpStream::connect(format!("127.0.0.1:{}", server.port)).expect("failed to connect");
@@ -672,7 +672,7 @@ fn splice_simple_proxy_preserves_keepalive() {
     );
     let resp1 = String::from_utf8_lossy(&first);
     assert!(
-        resp1.contains("simple proxy content"),
+        resp1.contains("passthrough content"),
         "first response body should be the upstream content: {resp1}"
     );
 
@@ -697,9 +697,9 @@ fn splice_simple_proxy_preserves_keepalive() {
     );
 }
 
-/// Non-.deb pool files (e.g., .dsc) go through the simple proxy path.
+/// Non-.deb pool files (e.g., .dsc) go through the passthrough path.
 #[test]
-fn splice_simple_proxy_non_deb_pool_file() {
+fn splice_passthrough_non_deb_pool_file() {
     let body = b"Format: 3.0 (quilt)\nSource: testpkg\nVersion: 1.0-1\n";
     let upstream = MockUpstream::status(200, body);
 
@@ -711,9 +711,9 @@ fn splice_simple_proxy_non_deb_pool_file() {
     assert_eq!(upstream.connection_count(), 1);
 }
 
-/// Upstream 404 is forwarded to the client through the splice simple proxy.
+/// Upstream 404 is forwarded to the client through the splice passthrough.
 #[test]
-fn splice_simple_proxy_upstream_404() {
+fn splice_passthrough_upstream_404() {
     let body = b"Not Found";
     let upstream = MockUpstream::status(404, body);
 
@@ -725,10 +725,10 @@ fn splice_simple_proxy_upstream_404() {
     assert_eq!(upstream.connection_count(), 1);
 }
 
-/// The splice simple proxy rewrites the response HTTP version and Connection
+/// The splice passthrough rewrites the response HTTP version and Connection
 /// header to match the client's request.
 #[test]
-fn splice_simple_proxy_rewrites_version_and_connection() {
+fn splice_passthrough_rewrites_version_and_connection() {
     let body = b"version rewrite test";
     let upstream = MockUpstream::status(200, body);
     let upstream_port = upstream.port();
@@ -804,9 +804,9 @@ fn splice_simple_proxy_rewrites_version_and_connection() {
     );
 }
 
-/// `splice_simple_proxy` correctly forwards a chunked upstream response.
+/// `splice_passthrough` correctly forwards a chunked upstream response.
 #[test]
-fn splice_simple_proxy_chunked_response() {
+fn splice_passthrough_chunked_response() {
     let body = b"Hello from chunked upstream!";
     let upstream = MockUpstream::linger(
         ResponseSpec::chunked(200, &[body])
@@ -871,9 +871,9 @@ fn splice_simple_proxy_chunked_response() {
     assert_eq!(upstream.connection_count(), 1);
 }
 
-/// `splice_simple_proxy` correctly forwards a multi-chunk upstream response.
+/// `splice_passthrough` correctly forwards a multi-chunk upstream response.
 #[test]
-fn splice_simple_proxy_chunked_multi_chunk() {
+fn splice_passthrough_chunked_multi_chunk() {
     let body = b"Multi-chunk body content here!";
     let mid = body.len() / 2;
     let upstream = MockUpstream::linger(
@@ -890,11 +890,11 @@ fn splice_simple_proxy_chunked_multi_chunk() {
     assert_eq!(upstream.connection_count(), 1);
 }
 
-/// After a chunked `splice_simple_proxy` response, the connection remains usable
+/// After a chunked `splice_passthrough` response, the connection remains usable
 /// for a subsequent request (verifies chunked termination detection works for
 /// connection reuse).
 #[test]
-fn splice_simple_proxy_chunked_preserves_keepalive() {
+fn splice_passthrough_chunked_preserves_keepalive() {
     let body = b"chunked keepalive test";
     let upstream = MockUpstream::linger(
         ResponseSpec::chunked(200, &[body])
@@ -905,7 +905,7 @@ fn splice_simple_proxy_chunked_preserves_keepalive() {
 
     let server = TestServer::for_mock("");
 
-    // Pre-seed a .deb for the second request (same pattern as splice_simple_proxy_preserves_keepalive)
+    // Pre-seed a .deb for the second request (same pattern as splice_passthrough_preserves_keepalive)
     let deb_cache = upstream.cache_rel("debian/ka_1.0_amd64.deb");
     let deb_content = b"keepalive deb after chunked";
     server.seed_cache(&deb_cache, deb_content);
@@ -916,7 +916,7 @@ fn splice_simple_proxy_chunked_preserves_keepalive() {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
 
-    // First request: chunked response via simple proxy
+    // First request: chunked response via the passthrough path
     let req1 = format!(
         "GET http://127.0.0.1:{upstream_port}/debian/README HTTP/1.1\r\n\
          Host: 127.0.0.1:{upstream_port}\r\n\
@@ -1199,7 +1199,7 @@ fn splice_volatile_empty_chunked_body_returns_502() {
 
 /// A client that stops reading entirely on the zero-copy path hits the
 /// `http_timeout` write stall.  That abandons the client and keeps the
-/// download alive for the cache and every late joiner -- it must not abort
+/// download alive for the cache and every joiner -- it must not abort
 /// the shared transfer.
 #[test]
 fn splice_stalled_client_timeout_does_not_abort_shared_download() {
@@ -1224,7 +1224,7 @@ fn splice_stalled_client_timeout_does_not_abort_shared_download() {
     stalled.write_all(request.as_bytes()).unwrap();
     drop(read_head(&mut stalled));
 
-    // Late joiner attaches while the stalled client is still the originator.
+    // A joiner arrives while the stalled client is still the originator.
     std::thread::sleep(Duration::from_millis(200));
     let joiner = proxy_client_with_timeout(&server, Duration::from_secs(60));
     let resp = joiner.get(&url).send().expect("joiner request failed");
@@ -1233,7 +1233,7 @@ fn splice_stalled_client_timeout_does_not_abort_shared_download() {
     assert_eq!(
         joiner_body.len(),
         body.len(),
-        "late joiner must receive the complete body despite the stalled originator"
+        "joiner must receive the complete body despite the stalled originator"
     );
     assert_eq!(joiner_body, body);
 
@@ -1399,15 +1399,12 @@ fn splice_upstream_head_cap_is_exact() {
     }
 }
 
-/// Both passthrough callers must preserve upstream attribution after headers.
+/// Both relay callers must preserve upstream attribution after headers.
 #[test]
 fn splice_passthrough_body_failures_are_upstream() {
     for (path, phase) in [
-        ("/debian/README", "simple-proxy body"),
-        (
-            "/debian/pool/main/t/test/test_1.0_amd64.deb",
-            "passthrough body",
-        ),
+        ("/debian/README", "relay body"),
+        ("/debian/pool/main/t/test/test_1.0_amd64.deb", "relay body"),
     ] {
         let chunked = |body: &[u8]| {
             ResponseSpec::new(404, body)
@@ -1489,8 +1486,8 @@ fn splice_passthrough_body_failures_are_upstream() {
 // Relay framing: the client is told the framing the relay actually applies
 // ---------------------------------------------------------------------------
 
-/// The two relay callers: the simple proxy (an unrecognized path) and the
-/// cache path's pass-through of a non-200 (a 404 for a `.deb`).
+/// The two relay callers: the passthrough path (an unrecognized path) and the
+/// cache path's relay of a non-200 (a 404 for a `.deb`).
 const RELAY_PATHS: [(&str, u16); 2] = [
     ("/debian/README.txt", 200),
     ("/debian/pool/main/s/smuggle/smuggle_1.0_amd64.deb", 404),

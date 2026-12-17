@@ -3,8 +3,8 @@
 //! [`ActiveDownloads`] answers "is a download for this (mirror, debname)
 //! currently in flight?" for every backend, and enforces
 //! `max_upstream_downloads`: a new origination at the cap returns
-//! `AtCapacity` from [`ActiveDownloads::register`] (late joiners are exempt:
-//! they open no new upstream connection). It drives the late-joiner,
+//! `AtCapacity` from [`ActiveDownloads::register`] (joiners are exempt:
+//! they open no new upstream connection). It drives the joiner,
 //! cap-saturation and cap-rejection metrics itself.
 //!
 //! The cap counts [`UpstreamSlot`]s, not entries. An entry outlives its slot
@@ -28,7 +28,7 @@ use crate::fs_open::{CacheAccessFailure, RegularCacheFile, SharedCacheFile};
 use crate::guards::CANCELLED_DOWNLOAD;
 use crate::humanfmt::HumanFmt;
 use crate::mem_usage::{ARC_HEADER, Footprint};
-use crate::passthrough_limiter;
+use crate::relay_limiter;
 use crate::transfer_error::{DeliveryFailure, DownloadFailure, InternalError};
 use crate::upstream_head::{ContentLength, RejectReason};
 use crate::{cache_paths::CachePath, global_config, metrics, verify_throttle, warn_once_or_info};
@@ -39,8 +39,8 @@ use crate::{cache_paths::CachePath, global_config, metrics, verify_throttle, war
 /// where a `Cancelled` abort would claim a failure of unknown cause.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Declined {
-    /// The upstream answered with a status that is relayed, not cached.
-    Passthrough(StatusCode),
+    /// The upstream answer, with this status, is relayed, not cached.
+    Relay(StatusCode),
     /// The download planner refused the upstream response.
     Rejected(RejectReason),
     /// The upstream answer was to be relayed, but `max_passthrough_relays`
@@ -65,12 +65,9 @@ impl Declined {
     #[must_use]
     pub(crate) fn response_parts(self) -> (StatusCode, &'static str) {
         match self {
-            Self::Passthrough(status) => (status, status.canonical_reason().unwrap_or("")),
+            Self::Relay(status) => (status, status.canonical_reason().unwrap_or("")),
             Self::Rejected(reason) => (StatusCode::BAD_GATEWAY, reason.body()),
-            Self::RelayRefused => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                passthrough_limiter::REFUSAL_BODY,
-            ),
+            Self::RelayRefused => (StatusCode::SERVICE_UNAVAILABLE, relay_limiter::REFUSAL_BODY),
             #[cfg(feature = "splice")]
             Self::EmptyVolatileBody => (StatusCode::BAD_GATEWAY, "zero-length body"),
             Self::QuotaExceeded => (StatusCode::SERVICE_UNAVAILABLE, "Disk quota reached"),
@@ -87,9 +84,7 @@ impl Declined {
     pub(crate) fn retry_after(self) -> Option<std::time::Duration> {
         match self {
             Self::VerifyThrottled { remaining } => Some(remaining),
-            Self::Passthrough(_) | Self::Rejected(_) | Self::RelayRefused | Self::QuotaExceeded => {
-                None
-            }
+            Self::Relay(_) | Self::Rejected(_) | Self::RelayRefused | Self::QuotaExceeded => None,
             #[cfg(feature = "splice")]
             Self::EmptyVolatileBody | Self::RangeNotSatisfiable => None,
         }
@@ -99,9 +94,9 @@ impl Declined {
 impl std::fmt::Display for Declined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Passthrough(status) => write!(f, "upstream answered {status}"),
+            Self::Relay(status) => write!(f, "upstream answered {status}"),
             Self::Rejected(reason) => write!(f, "upstream response rejected: {}", reason.detail()),
-            Self::RelayRefused => f.write_str("too many concurrent passthrough relays"),
+            Self::RelayRefused => f.write_str("too many concurrent relays"),
             #[cfg(feature = "splice")]
             Self::EmptyVolatileBody => f.write_str("empty volatile body"),
             Self::QuotaExceeded => f.write_str("disk quota reached"),
@@ -152,7 +147,7 @@ pub(crate) enum ActiveDownloadStatus {
     },
     /// All upstream bytes are in `file`, which `RenameBarrier::commit` is
     /// still hashing and renaming. Readers can drain it as a complete copy.
-    /// The watch sender is already dropped, so this is what late joiners
+    /// The watch sender is already dropped, so this is what joiners
     /// see after `RecvError`.
     Verifying {
         file: Arc<SharedCacheFile>,
@@ -172,7 +167,7 @@ pub(crate) enum ActiveDownloadStatus {
 /// Lifecycle interpretation for readers that already hold an open file.
 /// Admission for new joiners stays separate: a discarded file may be unlinked.
 #[derive(Debug)]
-pub(crate) enum AttachedReaderState {
+pub(crate) enum OpenReaderState {
     /// The writer is still streaming (`Download`) or has not started yet
     /// (`Init`); no consumer can act on the difference.
     Incomplete,
@@ -181,19 +176,19 @@ pub(crate) enum AttachedReaderState {
 }
 
 impl ActiveDownloadStatus {
-    pub(crate) fn attached_reader(&self) -> AttachedReaderState {
+    pub(crate) fn open_reader(&self) -> OpenReaderState {
         match self {
-            Self::Download { .. } | Self::Init(_) => AttachedReaderState::Incomplete,
+            Self::Download { .. } | Self::Init(_) => OpenReaderState::Incomplete,
             Self::Verifying { .. }
             | Self::Finished { .. }
-            | Self::Aborted(AbortReason::Discarded { .. }) => AttachedReaderState::Drainable,
+            | Self::Aborted(AbortReason::Discarded { .. }) => OpenReaderState::Drainable,
             Self::Aborted(AbortReason::Failed(failure)) => {
-                AttachedReaderState::Failed(Arc::clone(failure))
+                OpenReaderState::Failed(Arc::clone(failure))
             }
-            // Only `Init` declines, and no reader attaches before `Download`;
+            // Only `Init` declines, and no reader opens the file before `Download`;
             // a reader that somehow did has no bytes coming either.
             Self::Aborted(AbortReason::Declined(_)) => {
-                AttachedReaderState::Failed(Arc::clone(&CANCELLED_DOWNLOAD))
+                OpenReaderState::Failed(Arc::clone(&CANCELLED_DOWNLOAD))
             }
         }
     }
@@ -366,16 +361,16 @@ pub(crate) async fn await_progress(
     match receiver.changed().await {
         Ok(()) => Ok(Progress::More),
         Err(_err @ tokio::sync::watch::error::RecvError { .. }) => {
-            match status.read(ActiveDownloadStatus::attached_reader) {
-                AttachedReaderState::Drainable => Ok(Progress::Drained),
-                AttachedReaderState::Failed(failure) => Err(DeliveryFailure::Download(failure)),
-                AttachedReaderState::Incomplete => Err(InternalError::invalid(op, detail).into()),
+            match status.read(ActiveDownloadStatus::open_reader) {
+                OpenReaderState::Drainable => Ok(Progress::Drained),
+                OpenReaderState::Failed(failure) => Err(DeliveryFailure::Download(failure)),
+                OpenReaderState::Incomplete => Err(InternalError::invalid(op, detail).into()),
             }
         }
     }
 }
 
-/// A late joiner's view of an in-flight download once it has left `Init`:
+/// A joiner's view of an in-flight download once it has left `Init`:
 /// the download's own file and its validators. Produced by
 /// [`await_serveable`].
 pub(crate) enum Serveable {
@@ -397,7 +392,7 @@ pub(crate) enum Serveable {
     },
 }
 
-/// Why a late joiner could not be served. The site that detected the failure
+/// Why a joiner could not be served. The site that detected the failure
 /// already logged and counted it where applicable. [`Self::response_parts`]
 /// supplies the response for either transport.
 #[derive(Clone, Debug)]
@@ -461,8 +456,8 @@ impl JoinFailure {
     }
 }
 
-/// Wait for an in-flight download to leave `Init`, then take the file a late
-/// joiner serves from out of its status.
+/// Wait for an in-flight download to leave `Init`, then take the file a joiner
+/// serves from out of its status.
 ///
 /// Nothing is opened: the status holds the download's own file beside the
 /// validators that describe it, so a joiner cannot get another download's
@@ -485,7 +480,7 @@ pub(crate) async fn await_serveable(
 
     /// The second look after [`regular`]: the stat is a syscall, and an abort
     /// published during it must still turn this joiner away. One published
-    /// after this read finds an attached reader, which drains a discarded
+    /// after this read finds a reader with an open file, which drains a discarded
     /// file and fails on a failed download.
     fn aborted_meanwhile(status: &StatusCell) -> bool {
         status.read(|status| matches!(status, ActiveDownloadStatus::Aborted(_)))
@@ -624,17 +619,17 @@ fn discarded_join(checksum_mismatch: bool, conn_details: &ConnectionDetails) -> 
 #[derive(Debug)]
 struct ActiveDownloadEntry {
     status: Arc<StatusCell>,
-    /// Late joiners attached so far; only ever grows, so the peak it feeds
-    /// is joiners per download, not concurrent joiners.
-    late_joiners: usize,
+    /// Joiners so far; only ever grows, so the peak it feeds is joiners per
+    /// download, not concurrent joiners.
+    joiners: usize,
 }
 
 impl ActiveDownloadEntry {
     /// Returns the cumulative count; the caller records it only after
     /// dropping the registry guard.
     fn join(&mut self) -> (Arc<StatusCell>, usize) {
-        self.late_joiners += 1;
-        (Arc::clone(&self.status), self.late_joiners)
+        self.joiners += 1;
+        (Arc::clone(&self.status), self.joiners)
     }
 }
 
@@ -736,12 +731,12 @@ pub(crate) struct Origination {
     pub(crate) slot: UpstreamSlot,
 }
 
-/// Outcome of [`ActiveDownloads::register`]. Late-joiner accounting is
+/// Outcome of [`ActiveDownloads::register`]. Joiner accounting is
 /// already complete when this returns; the status handle stays alive even
 /// after the registry entry is retired.
 pub(crate) enum Admission {
     Originator(Origination),
-    LateJoiner {
+    Joiner {
         status: Arc<StatusCell>,
     },
     /// A new origination was refused because `max` downloads were already in
@@ -844,7 +839,7 @@ impl ActiveDownloads {
     /// configuration.
     ///
     /// The cap check happens under the same write lock as the insert and the
-    /// slot mint, so no check-then-insert race can overshoot it. Late joiners
+    /// slot mint, so no check-then-insert race can overshoot it. Joiners
     /// are exempt: an occupied entry opens no new upstream connection.
     fn lookup_or_insert(
         &self,
@@ -862,9 +857,9 @@ impl ActiveDownloads {
                 let (status, peak) = oentry.get_mut().join();
                 drop(guard);
 
-                metrics::LATE_JOINERS_TOTAL.increment();
-                metrics::LATE_JOINER_PEAK_PER_DOWNLOAD.update(peak as u64);
-                return Admission::LateJoiner { status };
+                metrics::JOINERS_TOTAL.increment();
+                metrics::JOINER_PEAK_PER_DOWNLOAD.update(peak as u64);
+                return Admission::Joiner { status };
             }
             EntryRef::Vacant(ventry) => ventry,
         };
@@ -882,7 +877,7 @@ impl ActiveDownloads {
                     Arc::clone(&key),
                     ActiveDownloadEntry {
                         status: Arc::clone(&status),
-                        late_joiners: 0,
+                        joiners: 0,
                     },
                 );
                 Admission::Originator(Origination {
@@ -902,8 +897,7 @@ impl ActiveDownloads {
         outcome
     }
 
-    /// Originate a new download, or attach as a late joiner if one is
-    /// already in flight.
+    /// Originate a new download, or join the one already in flight.
     #[must_use]
     pub(crate) fn register(&self, key: CacheEntryKeyRef<'_>) -> Admission {
         self.lookup_or_insert(key, global_config().max_upstream_downloads)
@@ -922,7 +916,7 @@ impl ActiveDownloads {
                 status,
                 slot: _,
             })
-            | Admission::LateJoiner { status } => Some(status),
+            | Admission::Joiner { status } => Some(status),
             Admission::AtCapacity { max: _ } => None,
         }
         .expect("no cap was passed, so origination cannot be refused")
@@ -933,7 +927,7 @@ impl ActiveDownloads {
     pub(crate) fn originate_uncapped(&self, key: CacheEntryKeyRef<'_>) -> Origination {
         match self.lookup_or_insert(key, None) {
             Admission::Originator(origination) => Some(origination),
-            Admission::LateJoiner { .. } | Admission::AtCapacity { .. } => None,
+            Admission::Joiner { .. } | Admission::AtCapacity { .. } => None,
         }
         .expect("test key must be newly registered")
     }
@@ -948,8 +942,7 @@ impl ActiveDownloads {
         );
     }
 
-    /// Attach as a late joiner to an in-flight download; `None` if none is
-    /// in flight for this key.
+    /// Join an in-flight download; `None` if none is in flight for this key.
     ///
     /// When `serve_unfinished_sendfile` cannot frame the response (upstream
     /// omitted Content-Length) the returned status travels to hyper inside
@@ -957,7 +950,7 @@ impl ActiveDownloads {
     /// `register()`.
     #[cfg(feature = "sendfile")]
     #[must_use]
-    pub(crate) fn attach(&self, key: CacheEntryKeyRef<'_>) -> Option<Arc<StatusCell>> {
+    pub(crate) fn join(&self, key: CacheEntryKeyRef<'_>) -> Option<Arc<StatusCell>> {
         // Fast path under the shared lock: this runs on every cacheable
         // sendfile request and almost always misses (nothing in flight for
         // the key), so don't pay the exclusive lock for a pure lookup.
@@ -972,8 +965,8 @@ impl ActiveDownloads {
         let (status, peak) = entry.join();
         drop(guard);
 
-        metrics::LATE_JOINERS_TOTAL.increment();
-        metrics::LATE_JOINER_PEAK_PER_DOWNLOAD.update(peak as u64);
+        metrics::JOINERS_TOTAL.increment();
+        metrics::JOINER_PEAK_PER_DOWNLOAD.update(peak as u64);
         Some(status)
     }
 }
@@ -1199,29 +1192,26 @@ mod tests {
     }
 
     #[test]
-    fn attached_reader_projection_distinguishes_complete_discard_and_failure() {
+    fn open_reader_projection_distinguishes_complete_discard_and_failure() {
         let (_tx, rx) = tokio::sync::watch::channel(());
         assert!(matches!(
-            ActiveDownloadStatus::Init(rx).attached_reader(),
-            AttachedReaderState::Incomplete
+            ActiveDownloadStatus::Init(rx).open_reader(),
+            OpenReaderState::Incomplete
         ));
         let complete = ActiveDownloadStatus::Aborted(AbortReason::Discarded {
             checksum_mismatch: true,
         });
-        assert!(matches!(
-            complete.attached_reader(),
-            AttachedReaderState::Drainable
-        ));
+        assert!(matches!(complete.open_reader(), OpenReaderState::Drainable));
         let failure = Arc::new(DownloadFailure::Cancelled);
         let incomplete = ActiveDownloadStatus::Aborted(AbortReason::Failed(Arc::clone(&failure)));
-        let AttachedReaderState::Failed(actual) = incomplete.attached_reader() else {
+        let OpenReaderState::Failed(actual) = incomplete.open_reader() else {
             unreachable!("incomplete failure must propagate");
         };
         assert!(Arc::ptr_eq(&actual, &failure));
     }
 
     #[test]
-    fn lookup_or_insert_late_joiner_peak_counts_per_entry() {
+    fn lookup_or_insert_joiner_peak_counts_per_entry() {
         let ad = ActiveDownloads::new();
         let mirror = test_mirror();
         let _orig = ad.lookup_or_insert(key(&mirror, "foo.deb"), None);
@@ -1229,14 +1219,14 @@ mod tests {
             let _join = ad.lookup_or_insert(key(&mirror, "foo.deb"), None);
         }
         let key = key(&mirror, "foo.deb");
-        let late_joiners = ad
+        let joiners = ad
             .inner
             .read()
             .entries
             .get(&key)
             .expect("entry exists")
-            .late_joiners;
-        assert_eq!(late_joiners, 3, "1 originator + 3 joiners -> peak 3");
+            .joiners;
+        assert_eq!(joiners, 3, "1 originator + 3 joiners -> peak 3");
     }
 
     #[test]
@@ -1269,14 +1259,14 @@ mod tests {
     }
 
     #[test]
-    fn lookup_or_insert_allows_late_join_at_cap() {
+    fn lookup_or_insert_allows_join_at_cap() {
         let ad = ActiveDownloads::new();
         let mirror = test_mirror();
         let max = NonZero::new(1).expect("nonzero");
         let first = ad.lookup_or_insert(key(&mirror, "a.deb"), Some(max));
         assert!(matches!(first, Admission::Originator(_)));
         let join = ad.lookup_or_insert(key(&mirror, "a.deb"), Some(max));
-        assert!(matches!(join, Admission::LateJoiner { .. }));
+        assert!(matches!(join, Admission::Joiner { .. }));
         assert_eq!(ad.upstream_slots(), 1, "a join mints no slot");
     }
 

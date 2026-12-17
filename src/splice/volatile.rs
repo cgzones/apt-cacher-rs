@@ -60,8 +60,8 @@ pub(super) async fn handle_volatile_buffered_download(
         .expect("constant fits"); // TODO: const conversion once stable
 
     // The buffered path bypasses the body loops that normally hold this, and
-    // would otherwise undercount `ACTIVE_CLIENT_DOWNLOADS`.
-    let _client_count = client_counter::ClientDownload::new();
+    // would otherwise leave this delivery uncounted.
+    let _client_count = client_counter::ClientDelivery::new();
 
     // Buffer the entire body into memory: chunked or close-delimited, since
     // the planner sends every length-delimited body to the splice loops.
@@ -137,7 +137,7 @@ pub(super) async fn handle_volatile_buffered_download(
 
     // When the cache write failed, the target went with the failure: its
     // barrier published the terminal aborted state (nothing is on disk for
-    // late joiners to serve) and gave the `max_upstream_downloads` slot back
+    // joiners to serve) and gave the `max_upstream_downloads` slot back
     // with the entry.
     let verdict = match cache_write {
         Ok(target) => target

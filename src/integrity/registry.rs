@@ -726,7 +726,7 @@ impl RegistryInner {
     }
 }
 
-/// Whether the host of `authority` (a canonical `Mirror`'s
+/// Whether the host of `authority` (an alias-resolved `Mirror`'s
 /// `format_authority()`, any port) is one of `configured_hosts`. Compared as
 /// parsed [`DomainName`]s, as `ConfigDomainName::permits` compares an exact
 /// entry.
@@ -1342,7 +1342,7 @@ mod tests {
     }
 
     /// Nor may it, on a scope that exists, use up the dates' room or count
-    /// as a lost date once evicted, which would stop an undated suite's
+    /// as a lost date once evicted, which would stop an undated distribution's
     /// restore.
     #[test]
     fn an_undated_release_records_no_date() {
@@ -1368,7 +1368,7 @@ mod tests {
     #[test]
     fn release_dates_are_bounded_across_scopes() {
         let reg = ChecksumRegistry::new(NonZero::new(4).unwrap(), Vec::new());
-        // One scope, any number of suites (`dists/<name>/`) under it; the
+        // One scope, any number of distributions (`dists/<name>/`) under it; the
         // name sorts last, so eviction drains it first among equals.
         reg.insert("z.test", "debian", "a_1_amd64.deb", [1; 32]);
         for n in 0..RELEASE_DATE_LIMIT + 10 {

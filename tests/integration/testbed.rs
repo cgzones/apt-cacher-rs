@@ -770,7 +770,7 @@ impl TestServer {
             &[
                 "Served and cached file",
                 "Served cached file",
-                "Served downloading file",
+                "Served in-flight file",
             ],
             Duration::from_secs(10),
         );

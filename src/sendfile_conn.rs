@@ -53,7 +53,7 @@ use crate::transfer_error::UpstreamError;
 use crate::{
     AppState, Never,
     active_downloads::{
-        ActiveDownloadStatus, AttachedReaderState, Declined, JoinFailure, Progress, Serveable,
+        ActiveDownloadStatus, Declined, JoinFailure, OpenReaderState, Progress, Serveable,
         StatusCell, await_progress, await_serveable,
     },
     build_info::APP_NAME,
@@ -212,7 +212,7 @@ pub(crate) async fn handle_sendfile_connection(
             }
             Err(err) => {
                 if err.kind() == ErrorKind::TimedOut {
-                    // Web UI connections from browsers tend to idle out;
+                    // Web interface connections from browsers tend to idle out;
                     // the client is gone, so don't bother writing a 400.
                     debug!(
                         "Client {client} timed out before request number {} was received:  {}",
@@ -588,7 +588,7 @@ async fn graceful_close(stream: &TcpStream) {
 }
 
 /// The web-interface ACL has already been enforced by `preflight_target`.
-async fn serve_webui(
+async fn serve_webif(
     conn: ClientConn<'_>,
     uri: &http::Uri,
     appstate: &AppState,
@@ -596,20 +596,20 @@ async fn serve_webui(
 ) -> ZeroCopyResult {
     let response = serve_web_interface(uri, appstate).await;
 
-    if let Err(err) = write_webui_response(conn, response).await {
+    if let Err(err) = write_webif_response(conn, response).await {
         log_client_write_failure(*client, "web-interface response", &err);
         return ZeroCopyResult::Closed;
     }
     // `SERVED_*` means "fully delivered": bump only after the synchronous
-    // write completed (the hyper path gates via `WebUiCountedBody`).
-    metrics::SERVED_WEBUI.increment();
+    // write completed (the hyper path gates via `WebifCountedBody`).
+    metrics::SERVED_WEBIF.increment();
     metrics::SERVED_TOTAL.increment();
     ZeroCopyResult::Served(conn.action)
 }
 
 /// Deliberately not a `ResponseHead`: web-interface responses are
 /// origin-server responses (no `Via:`).
-async fn write_webui_response(conn: ClientConn<'_>, response: WebResponse) -> std::io::Result<()> {
+async fn write_webif_response(conn: ClientConn<'_>, response: WebResponse) -> std::io::Result<()> {
     let ClientConn {
         stream,
         version: conn_version,
@@ -974,10 +974,10 @@ async fn try_sendfile_request(
             port,
             path_and_query,
         }) => (host, port, path_and_query),
-        Ok(RequestTarget::WebUi) => {
+        Ok(RequestTarget::Webif) => {
             let conn_action = compute_conn_action(&req, *conn_version, &client);
             let conn = ClientConn::new(stream, *conn_version, conn_action);
-            return serve_webui(conn, &uri, appstate, &client).await;
+            return serve_webif(conn, &uri, appstate, &client).await;
         }
         Err(reason) => {
             return reject_result(reason, || compute_conn_action(&req, *conn_version, &client));
@@ -1004,29 +1004,27 @@ async fn try_sendfile_request(
             DispatchOutcome::Passthrough(PassthroughRequest {
                 reason,
                 upstream_host,
-                canonical_host,
+                main_host,
                 requested_port,
                 request_received_at,
             }) => {
                 use crate::{
-                    passthrough_limiter,
-                    splice::{UpstreamEndpoint, splice_simple_proxy},
+                    relay_limiter,
+                    splice::{UpstreamEndpoint, splice_passthrough},
                 };
 
-                let Some(_relay_slot) = passthrough_limiter::admit(
-                    global_config().max_passthrough_relays,
-                    &uri,
-                    &client,
-                ) else {
+                let Some(_relay_slot) =
+                    relay_limiter::admit(global_config().max_passthrough_relays, &uri, &client)
+                else {
                     return ZeroCopyResult::Rejection {
                         status: StatusCode::SERVICE_UNAVAILABLE,
                         conn_action,
-                        msg: passthrough_limiter::REFUSAL_BODY,
+                        msg: relay_limiter::REFUSAL_BODY,
                     };
                 };
 
                 warn_once_or_info!(
-                    "Proxying (without caching) request {uri} for client {client} ({})",
+                    "Passing through request {uri} for client {client} ({})",
                     reason.label()
                 );
 
@@ -1035,10 +1033,10 @@ async fn try_sendfile_request(
                     port: requested_port,
                 };
 
-                return match splice_simple_proxy(
+                return match splice_passthrough(
                     conn,
                     endpoint,
-                    canonical_host,
+                    main_host,
                     path_and_query,
                     client,
                     request_received_at,
@@ -1049,7 +1047,7 @@ async fn try_sendfile_request(
                     Err(err) => splice_error_outcome(
                         err,
                         &client,
-                        "simple proxy",
+                        "relay",
                         format_args!("{uri_path} from host {}", endpoint.format_authority()),
                     ),
                 };
@@ -1066,13 +1064,13 @@ async fn try_sendfile_request(
             }
         };
 
-    // `attach()` atomically records the late joiner under the same write
+    // `join()` atomically records the joiner under the same write
     // lock as the lookup; should the response turn out unframeable here (no
-    // Content-Length), the attached status travels to hyper in the
+    // Content-Length), the joined status travels to hyper in the
     // `NotApplicable` plan, so the joiner is never registered twice.
-    if let Some(dl_status) = appstate.active_downloads.attach(conn_details.key()) {
-        // Late joiners count like any request of their flavor that found no
-        // usable file. `attach()` already bumped `LATE_JOINERS_TOTAL`.
+    if let Some(dl_status) = appstate.active_downloads.join(conn_details.key()) {
+        // Joiners count like any request of their flavor that found no
+        // usable file. `join()` already bumped `JOINERS_TOTAL`.
         conn_details.count_lookup(LookupOutcome::Miss(MissReason::InFlight));
         conn_details.count_fetch_role(FetchRole::Joiner);
 
@@ -1181,9 +1179,9 @@ async fn try_sendfile_request(
             Ok(SpliceProxyOutcome::ClientLost) => ZeroCopyResult::Closed,
             Ok(SpliceProxyOutcome::Concurrent { status: dl_status }) => {
                 // Race-loser path: another connection registered the
-                // download between our earlier `attach()` (which saw
+                // download between our earlier `join()` (which saw
                 // nothing) and `splice_proxy`'s `originate()`, which handed
-                // back its status and bumped `LATE_JOINERS_TOTAL`. The miss
+                // back its status and bumped `JOINERS_TOTAL`. The miss
                 // was counted above.
                 serve_unfinished_sendfile(
                     conn,
@@ -1347,7 +1345,7 @@ async fn serve_planned(
     let client = conn_details.client;
     let aliased = conn_details.alias_suffix();
     let role = if progress.is_some() {
-        Role::LateJoiner
+        Role::Joiner
     } else {
         Role::Cached
     };
@@ -1928,7 +1926,7 @@ async fn sendfile_transfer(
     count: u64,
     progress: &mut u64,
 ) -> Result<(), DeliveryFailure> {
-    let _counter = client_counter::ClientDownload::new();
+    let _counter = client_counter::ClientDelivery::new();
 
     // Nothing to transfer: skip the fd dup and the blocking-pool round-trip.
     if count == 0 {
@@ -2015,7 +2013,7 @@ async fn sendfile_transfer(
 /// a concurrent download task, whose pings announce new data on disk.
 ///
 /// The caller is responsible for bumping the appropriate request-count metric
-/// (`REQUESTS_SENDFILE` for the sendfile late-joiner path, no bump for the
+/// (`REQUESTS_SENDFILE` for the sendfile joiner path, no bump for the
 /// splice demoted-client path which already counted as `REQUESTS_SPLICE`).
 pub(crate) async fn async_sendfile_unfinished(
     socket: &TcpStream,
@@ -2052,7 +2050,7 @@ async fn sendfile_unfinished_transfer(
     status: Arc<StatusCell>,
     progress: &mut u64,
 ) -> Result<(), DeliveryFailure> {
-    let _counter = client_counter::ClientDownload::new();
+    let _counter = client_counter::ClientDelivery::new();
 
     let Ok(mut file_offset) = i64::try_from(content_start) else {
         return Err(CacheError::invalid("sendfile offset", "offset exceeds i64::MAX").into());
@@ -2105,7 +2103,7 @@ async fn sendfile_unfinished_transfer(
             let progress = await_progress(
                 &mut receiver,
                 &status,
-                "sendfile attached reader",
+                "sendfile open reader",
                 "unexpected download state after progress sender closed",
             )
             .await?;
@@ -2136,12 +2134,12 @@ async fn sendfile_unfinished_transfer(
                 // bytes as available.  Re-check the download status directly
                 // rather than relying on another fstat round-trip that could
                 // race with the writer task dropping the watch sender.
-                let state = status.read(ActiveDownloadStatus::attached_reader);
-                if let AttachedReaderState::Failed(failure) = state {
+                let state = status.read(ActiveDownloadStatus::open_reader);
+                if let OpenReaderState::Failed(failure) = state {
                     *progress = content_length - remaining + transferred;
                     return Err(DeliveryFailure::Download(failure));
                 }
-                if matches!(state, AttachedReaderState::Drainable) {
+                if matches!(state, OpenReaderState::Drainable) {
                     finished = true;
                 } else if transferred < sendable {
                     // The download is still in flight. Re-stat on the next
@@ -2168,7 +2166,7 @@ async fn sendfile_unfinished_transfer(
 
 /// Takes `conn_details` by value because an in-flight download without a
 /// known `Content-Length` cannot be framed here and is handed to hyper
-/// together with the attached `dl_status` (`HandoffPlan::JoinDownload`).
+/// together with the joined download's `dl_status` (`HandoffPlan::JoinDownload`).
 async fn serve_unfinished_sendfile(
     conn: ClientConn<'_>,
     conn_details: ConnectionDetails,
@@ -2247,7 +2245,7 @@ async fn serve_unfinished_sendfile(
         };
     };
 
-    // Late-joiner: use the in-flight metadata captured from the active-
+    // Joiner: use the in-flight metadata captured from the active-
     // downloads status (no xattr reads — the temp file may still be
     // having its xattrs written concurrently).
     let cache_info = CacheInfo::with_meta(file.metadata(), &status_meta);

@@ -1,6 +1,6 @@
 //! The experimental parallel-download hack: answer a cache miss for a large
 //! permanent file with a configurable `429` plus `Retry-After` while the
-//! proxy keeps downloading, so apt moves on to its next item and late-joins
+//! proxy keeps downloading, so apt moves on to its next item and joins
 //! the still-running download on its retry.
 
 use std::num::NonZero;

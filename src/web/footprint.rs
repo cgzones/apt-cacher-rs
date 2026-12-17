@@ -88,7 +88,7 @@ impl Footprint {
 }
 
 /// The footprint of each of `rows` (a row's site and kind), in order. Rows
-/// are canonical, so the site's host is the `{host[:port]}` directory the
+/// are alias-resolved, so the site's host is the `{host[:port]}` directory the
 /// row's files live in.
 #[must_use]
 pub(super) fn plan_footprints(
@@ -210,7 +210,7 @@ pub(super) async fn walk_footprint(footprint: &Footprint) -> DirStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
 
     /// The tree below, each file sized a distinct power of two so a row's
     /// byte total names exactly the files it counted: `(path below the host
@@ -274,7 +274,7 @@ mod tests {
     async fn every_reachable_file_is_counted_by_exactly_its_row() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = CachePaths::new(dir.path());
-        let host = ClientHost::new("mirror.test")
+        let host = WireHost::new("mirror.test")
             .expect("host")
             .into_cache_host();
         let host_dir = paths.host_dir(&host, None);
@@ -328,7 +328,7 @@ mod tests {
     async fn byhash_and_deb_counts_follow_the_layout() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = CachePaths::new(dir.path());
-        let host = ClientHost::new("mirror.test")
+        let host = WireHost::new("mirror.test")
             .expect("host")
             .into_cache_host();
         let host_dir = paths.host_dir(&host, None);

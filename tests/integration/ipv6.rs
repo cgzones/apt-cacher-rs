@@ -240,7 +240,7 @@ fn a_passthrough_names_the_ipv6_host_as_an_authority() {
     assert_served(&server, upstream.url("/debian/README"), DEB_BODY);
     server.expect_log(
         &format!(
-            "simple proxy: passed through /debian/README from host [::1]:{} for client",
+            "relay: relayed /debian/README from host [::1]:{} for client",
             upstream.port()
         ),
         Duration::from_secs(5),

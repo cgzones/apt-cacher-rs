@@ -188,7 +188,7 @@ fn resume_fallback_when_range_unsupported() {
 #[test]
 fn refused_resume_of_a_byhash_index_still_records_its_origin() {
     let body = b"Package: probe\nFilename: pool/main/p/probe/probe_1_all.deb\n\n";
-    for (suite, refuse_range) in [
+    for (distribution, refuse_range) in [
         ("origin-range-ignored", false),
         ("origin-range-refetch", true),
     ] {
@@ -206,14 +206,15 @@ fn refused_resume_of_a_byhash_index_still_records_its_origin() {
         // an answer.
         let hex = sha256_hex(body);
         seed_partial(&server, &upstream, &hex, &body[..10], Some("\"old\""));
-        let req_path = format!("/debian/dists/{suite}/main/binary-amd64/by-hash/SHA256/{hex}");
+        let req_path =
+            format!("/debian/dists/{distribution}/main/binary-amd64/by-hash/SHA256/{hex}");
         assert_served(&server, upstream.url(&req_path), body);
         // The resume was attempted, and refused the way this case means.
         assert_eq!(recorded_range(&upstream, 1).as_deref(), Some("bytes=10-"));
         assert_eq!(
             upstream.recorded_paths().len(),
             if refuse_range { 2 } else { 1 },
-            "{suite}"
+            "{distribution}"
         );
         server.assert_cached(
             &upstream.cache_rel(&format!("debian/dists/by-hash/{hex}")),
@@ -231,8 +232,8 @@ fn refused_resume_of_a_byhash_index_still_records_its_origin() {
             .map(|(section, _)| section)
             .expect("the dashboard renders an Origins section ahead of Clients");
         assert!(
-            origins.contains(suite),
-            "a refused resume must still register origin {suite}:\n{origins}"
+            origins.contains(distribution),
+            "a refused resume must still register origin {distribution}:\n{origins}"
         );
     }
 }

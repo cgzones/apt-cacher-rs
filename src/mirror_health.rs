@@ -6,7 +6,7 @@
 //! mirror to drop. No failure text is kept -- the log has it.
 //!
 //! Each class is recorded once per failed transfer, where the transfer's
-//! failure is concluded with its canonical mirror in scope. Passthrough
+//! failure is concluded with its alias-resolved mirror in scope. Passthrough
 //! relays -- and the body of a cached route's answer relayed uncached -- are
 //! not attributed: a passthrough's path is not split into mirror and
 //! resource, and hyper's relay has no mirror at all, so attributing splice's
@@ -81,7 +81,7 @@ impl Twin for MirrorHealth {
 
 static HEALTH: MirrorRegistry<MirrorHealth> = MirrorRegistry::new(MAX_MIRRORS);
 
-/// Count one failed transfer from `mirror` (canonical, alias-resolved).
+/// Count one failed transfer from `mirror` (alias-resolved).
 pub(crate) fn record(mirror: &Mirror, fault: MirrorFault) {
     HEALTH.update(mirror, |health| health.bump(fault));
 }
@@ -101,7 +101,7 @@ pub(crate) fn footprint() -> Footprint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::ClientHost, deb_mirror::MirrorKind};
+    use crate::{config::WireHost, deb_mirror::MirrorKind};
 
     #[test]
     fn faults_count_per_class_and_twins_add_up() {
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn the_snapshot_key_is_the_mirror_uri_rendering() {
         let mirror = Mirror::new(
-            ClientHost::new("health-key.example").expect("valid host"),
+            WireHost::new("health-key.example").expect("valid host"),
             std::num::NonZero::new(8080),
             "debian".into(),
             MirrorKind::Structured,

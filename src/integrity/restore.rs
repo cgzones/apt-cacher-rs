@@ -1,4 +1,4 @@
-//! Repopulate checksums from the cached indexes of active suites at startup.
+//! Repopulate checksums from the cached indexes of active distributions at startup.
 
 use std::path::Path;
 
@@ -36,10 +36,10 @@ use crate::{
 /// `.deb`s, so those would be cached unverified until the index changes
 /// upstream (weeks, for a stable release).
 ///
-/// Per active origin's suite, its cached `InRelease`/`Release` is ingested
+/// Per active origin's distribution, its cached `InRelease`/`Release` is ingested
 /// as a touch would, then each `(component, architecture)`'s first cached
 /// `Packages` index whose content is one the cached `Release` lists and
-/// that ingests (see [`ingest_cached_suite`]). A suite whose cached index is
+/// that ingests (see [`ingest_cached_distribution`]). A distribution whose cached index is
 /// stale or absent registers nothing, as on a cold cache.
 ///
 /// An origin's mirror qualifies while a request may still reach its cache:
@@ -63,16 +63,16 @@ pub(crate) async fn ingest_cached_indexes(database: &Database) {
         }
     };
     let config = global_config();
-    let suites = restorable_suites(
+    let distributions = restorable_distributions(
         &origins,
         config,
         coarsetime::Clock::now_since_epoch().into(),
     );
-    // One suite at a time, so a client's ingest still finds a decode permit.
+    // One distribution at a time, so a client's ingest still finds a decode permit.
     let registry = global_checksum_registry();
     let mut indexes = 0;
-    for ((mirror, distribution), scopes) in &suites {
-        indexes += ingest_cached_suite(
+    for ((mirror, distribution), scopes) in &distributions {
+        indexes += ingest_cached_distribution(
             registry,
             CachePaths::global(),
             mirror,
@@ -83,21 +83,21 @@ pub(crate) async fn ingest_cached_indexes(database: &Database) {
         .await;
     }
     info!(
-        "Registered the digests of {indexes} cached Packages indexes of {} suites in {}",
-        suites.len(),
+        "Registered the digests of {indexes} cached Packages indexes of {} distributions in {}",
+        distributions.len(),
         HumanFmt::Time(started.elapsed().into())
     );
 }
 
-/// The suites [`ingest_cached_indexes`] restores: per active origin whose
+/// The distributions [`ingest_cached_indexes`] restores: per active origin whose
 /// cache a request may still reach ([`cache_permitted`]), its mirror and
 /// distribution, with the `(component, architecture)` scopes seen there.
-fn restorable_suites<'o>(
+fn restorable_distributions<'o>(
     origins: &'o [OriginEntry],
     config: &Config,
     now: std::time::Duration,
 ) -> HashMap<(Mirror, &'o str), Vec<(&'o str, &'o str)>> {
-    let mut suites: HashMap<(Mirror, &str), Vec<(&str, &str)>> = HashMap::new();
+    let mut distributions: HashMap<(Mirror, &str), Vec<(&str, &str)>> = HashMap::new();
     for origin in origins.iter().filter(|origin| {
         origin.is_active(now) && cache_permitted(config, &origin.host, origin.port())
     }) {
@@ -107,15 +107,15 @@ fn restorable_suites<'o>(
             origin.mirror_path.as_str().into(),
             MirrorKind::Structured,
         );
-        suites
+        distributions
             .entry((mirror, origin.distribution.as_str()))
             .or_default()
             .push((origin.component.as_str(), origin.architecture.as_str()));
     }
-    suites
+    distributions
 }
 
-/// One suite of [`ingest_cached_indexes`]; how many `Packages` indexes it
+/// One distribution of [`ingest_cached_indexes`]; how many `Packages` indexes it
 /// ingested. A cached `Packages` file is ingested only if cleanup's
 /// [`verify_cache_file`] matches it against a digest the freshest readable
 /// cached `InRelease`/`Release` lists for it: the by-hash file of that
@@ -130,10 +130,10 @@ fn restorable_suites<'o>(
 /// registered for its directory ([`ChecksumRegistry::insert_packages`]).
 /// Once a client's update registered a newer one (or an eviction dropped
 /// the dates that would tell), the pass starts over from the cached
-/// `Release` files, at most [`SUITE_RESTARTS`] times, skipping the scopes
+/// `Release` files, at most [`DISTRIBUTION_RESTARTS`] times, skipping the scopes
 /// already restored: the newer source is cached by then, and an index it
 /// lists unchanged -- one apt does not fetch again -- matches it.
-async fn ingest_cached_suite(
+async fn ingest_cached_distribution(
     registry: &ChecksumRegistry,
     cache: CachePaths<'_>,
     mirror: &Mirror,
@@ -149,7 +149,7 @@ async fn ingest_cached_suite(
         format!("{mirror_path}/dists/{distribution}")
     };
     let mut restored = vec![false; scopes.len()];
-    for attempt in 0..=SUITE_RESTARTS {
+    for attempt in 0..=DISTRIBUTION_RESTARTS {
         // Count evictions from before the read, including the loss of a
         // newer Release registered while we were reading the cached one.
         let date_losses = registry.date_loss_count(authority, mirror_path);
@@ -211,8 +211,8 @@ async fn ingest_cached_suite(
             break;
         }
         debug!(
-            "{} the startup registration of `{release_dir}` for host {} mirror {mirror_path}; a newer Release/InRelease is registered, or an eviction dropped the suite's registered dates",
-            if attempt < SUITE_RESTARTS {
+            "{} the startup registration of `{release_dir}` for host {} mirror {mirror_path}; a newer Release/InRelease is registered, or an eviction dropped the distribution's registered dates",
+            if attempt < DISTRIBUTION_RESTARTS {
                 "Restarting"
             } else {
                 "Stopping"
@@ -242,7 +242,7 @@ fn restore_candidates<'a>(
     })
 }
 
-/// One snapshot of the suite's freshest cached Release. All of its
+/// One snapshot of the distribution's freshest cached Release. All of its
 /// candidates must be checked against the same stamp, including retries
 /// with a different compression or cache path.
 struct RestorePass<'a> {
@@ -323,13 +323,13 @@ impl RestorePass<'_> {
     }
 }
 
-/// Keyed by path: several digests, scopes, suites and restarts can try one
+/// Keyed by path: several digests, scopes, distributions and restarts can try one
 /// file.
 static NON_REGULAR_INDEX_GATE: KeyedGate = KeyedGate::new(1024);
 
-/// How often [`ingest_cached_suite`] starts a suite over after its
+/// How often [`ingest_cached_distribution`] starts a distribution over after its
 /// `Release` was superseded; each restart re-reads the cached files.
-const SUITE_RESTARTS: usize = 2;
+const DISTRIBUTION_RESTARTS: usize = 2;
 
 /// Prefer a dated Release, then the later date, then `InRelease` on a tie.
 async fn freshest_release(
@@ -344,7 +344,7 @@ async fn freshest_release(
             mirror.site(),
             Path::new(&dists_release_debname(distribution, leaf)),
         );
-        // Most suites cache only one of the two; a missing one is no failure,
+        // Most distributions cache only one of the two; a missing one is no failure,
         // an unreadable one is unusable.
         let content = match read_release_to_string(&path).await {
             Ok(content) => content,
@@ -442,7 +442,7 @@ mod tests {
         let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
         let scopes = [("main", "binary-amd64"), ("main", "binary-arm64")];
         assert_eq!(
-            ingest_cached_suite(&reg, cache, &mirror, "sid", &scopes, 64 * 1024).await,
+            ingest_cached_distribution(&reg, cache, &mirror, "sid", &scopes, 64 * 1024).await,
             2
         );
         assert_eq!(
@@ -515,7 +515,7 @@ mod tests {
             }
 
             let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
-            let ingested = ingest_cached_suite(
+            let ingested = ingest_cached_distribution(
                 &reg,
                 cache,
                 &mirror,
@@ -582,7 +582,7 @@ mod tests {
 
             let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
             let mut events = events_during(|| {
-                runtime.block_on(ingest_cached_suite(
+                runtime.block_on(ingest_cached_distribution(
                     &reg,
                     cache,
                     &mirror,
@@ -672,7 +672,7 @@ mod tests {
             write("sid_main_binary-amd64_Packages", packages.as_bytes());
 
             let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
-            let ingested = ingest_cached_suite(
+            let ingested = ingest_cached_distribution(
                 &reg,
                 cache,
                 &mirror,
@@ -697,20 +697,20 @@ mod tests {
                 "{host}"
             );
             let snapshot = mirror_indexes::snapshot();
-            let suite = snapshot[mirror.to_string().as_str()]
-                .suite("sid")
+            let distribution = snapshot[mirror.to_string().as_str()]
+                .distribution("sid")
                 .expect("chosen Release recorded for dashboard");
             assert_eq!(
-                suite.header.date,
+                distribution.header.date,
                 index_parser::parse_release_header(&format!("Date: {newer}\n")).date,
                 "{host}"
             );
         }
     }
 
-    /// A cached suite whose `InRelease` lists `listed` (leaf, body) under
+    /// A cached distribution whose `InRelease` lists `listed` (leaf, body) under
     /// `main/binary-amd64/`, each cached by name, with an optional `Date:`.
-    fn cache_suite(
+    fn cache_distribution(
         cache: CachePaths<'_>,
         mirror: &Mirror,
         date: Option<&str>,
@@ -747,7 +747,7 @@ mod tests {
         let cache = CachePaths::new(root.path());
         let mirror = structured_mirror("restart-undecodable.test", "debian");
         // Listed first, matches its digest, and is no gzip stream.
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             None,
@@ -758,7 +758,7 @@ mod tests {
         );
 
         let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
-        let ingested = ingest_cached_suite(
+        let ingested = ingest_cached_distribution(
             &reg,
             cache,
             &mirror,
@@ -781,7 +781,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let cache = CachePaths::new(root.path());
         let mirror = structured_mirror("restart-running.test", "debian");
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             None,
@@ -800,7 +800,7 @@ mod tests {
         let touch = INGEST_LEDGER.claim(&gz, 0).expect("the touch's claim");
 
         let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
-        let ingested = ingest_cached_suite(
+        let ingested = ingest_cached_distribution(
             &reg,
             cache,
             &mirror,
@@ -829,7 +829,7 @@ mod tests {
         let cache = CachePaths::new(root.path());
         let mirror = structured_mirror(host, "debian");
         let packages = hello_packages(old_sha);
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             Some(older),
@@ -837,11 +837,11 @@ mod tests {
         );
 
         // A client's update registered the newer source and its `Packages`
-        // before the startup pass reached the suite.
+        // before the startup pass reached the distribution.
         let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
         reg.insert(host, "debian", "hello_1.0_amd64.deb", new_sha);
         assert!(reg.insert_release(host, "debian", "debian/dists/sid", newer_date, &[]));
-        let ingested = ingest_cached_suite(
+        let ingested = ingest_cached_distribution(
             &reg,
             cache,
             &mirror,
@@ -866,7 +866,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let cache = CachePaths::new(root.path());
         let mirror = structured_mirror(HOST, "debian");
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             Some("Sat, 19 Sep 2026 08:53:33 UTC"),
@@ -885,10 +885,10 @@ mod tests {
             .acquire_many(u32::try_from(RELEASE_INGEST_QUEUE).expect("small queue"))
             .await
             .expect("the ingest slots are never closed");
-        let suite = tokio::spawn({
+        let distribution = tokio::spawn({
             let (reg, root, mirror) = (Arc::clone(&reg), root.path().to_owned(), mirror.clone());
             async move {
-                ingest_cached_suite(
+                ingest_cached_distribution(
                     &reg,
                     CachePaths::new(&root),
                     &mirror,
@@ -951,7 +951,7 @@ mod tests {
         // its restart then selects the newer cached `Release`, whose
         // `Packages` is not cached.
         drop(slots);
-        let restored = suite.await.expect("the pass");
+        let restored = distribution.await.expect("the pass");
         assert_eq!(restored, 0);
         assert_eq!(
             reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"),
@@ -967,7 +967,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let cache = CachePaths::new(root.path());
         let mirror = structured_mirror(HOST, "debian");
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             Some("Sat, 19 Sep 2026 08:53:33 UTC"),
@@ -981,10 +981,10 @@ mod tests {
             .acquire_many(u32::try_from(RELEASE_INGEST_QUEUE).expect("small queue"))
             .await
             .expect("the ingest slots are never closed");
-        let suite = tokio::spawn({
+        let distribution = tokio::spawn({
             let (reg, root, mirror) = (Arc::clone(&reg), root.path().to_owned(), mirror.clone());
             async move {
-                ingest_cached_suite(
+                ingest_cached_distribution(
                     &reg,
                     CachePaths::new(&root),
                     &mirror,
@@ -1010,7 +1010,7 @@ mod tests {
 
         // A client's update commits a newer `InRelease` listing the same
         // `Packages`, which apt therefore does not fetch again.
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             Some("Sun, 20 Sep 2026 08:53:33 UTC"),
@@ -1019,7 +1019,7 @@ mod tests {
         INGEST_LEDGER.invalidate(&release);
         drop(slots);
 
-        let restored = suite.await.expect("the pass");
+        let restored = distribution.await.expect("the pass");
         assert_eq!(restored, 1);
         assert_eq!(
             reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"),
@@ -1029,7 +1029,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_restores_a_cache_only_a_permitted_alias_reaches() {
-        use crate::config::{Alias, ClientHost, ConfigDomainName};
+        use crate::config::{Alias, ConfigDomainName, WireHost};
         use crate::database::OriginRow;
         use crate::deb_mirror::OriginFields;
 
@@ -1050,19 +1050,19 @@ mod tests {
         let origins = database.get_origins().await.expect("origins");
         let now = coarsetime::Clock::now_since_epoch().into();
 
-        let client = |name: &str| ClientHost::new(name).expect("valid host");
+        let client = |name: &str| WireHost::new(name).expect("valid host");
         let mut config = Config::default();
         config.allowed_mirrors = vec![ConfigDomainName::new("member.test").expect("valid host")];
-        assert!(restorable_suites(&origins, &config, now).is_empty());
+        assert!(restorable_distributions(&origins, &config, now).is_empty());
         config.aliases = vec![Alias {
             main: client("common.test").into_cache_host(),
             aliases: vec![client("member.test")],
             remap: false,
         }];
-        let suites = restorable_suites(&origins, &config, now);
+        let distributions = restorable_distributions(&origins, &config, now);
         let mirror = structured_mirror("common.test", "debian");
         assert_eq!(
-            suites.get(&(mirror, "sid")).map(Vec::as_slice),
+            distributions.get(&(mirror, "sid")).map(Vec::as_slice),
             Some(&[("main", "binary-amd64")][..])
         );
     }
@@ -1079,7 +1079,7 @@ mod tests {
             hello_packages([0x6b; 32]).replace("hello", "world"),
         );
         let gz = gzip(packages.as_bytes());
-        cache_suite(
+        cache_distribution(
             cache,
             &mirror,
             None,
@@ -1098,7 +1098,7 @@ mod tests {
                 [3; 32],
             );
         }
-        let ingested = ingest_cached_suite(
+        let ingested = ingest_cached_distribution(
             &reg,
             cache,
             &mirror,

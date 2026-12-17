@@ -766,10 +766,10 @@ impl std::fmt::Display for DemoteTrigger {
 /// and rate checks.
 struct BodyTransfer<'a, S> {
     /// Dropped at the demotion transition, where the spawned file-serve
-    /// task's own `ClientDownload` (in `async_sendfile_unfinished`) takes
+    /// task's own `ClientDelivery` (in `async_sendfile_unfinished`) takes
     /// over the accounting. `None` from the start for a client-less
-    /// transfer, which must not bump `ACTIVE_CLIENT_DOWNLOADS`.
-    counter: Option<client_counter::ClientDownload>,
+    /// transfer, which must not bump the active-deliveries count.
+    counter: Option<client_counter::ClientDelivery>,
     cache: CacheWriterRef<'a, S>,
     barrier: &'a mut DownloadBarrier,
     rate_checker: Option<RateChecker>,
@@ -814,7 +814,7 @@ impl<'a, S> BodyTransfer<'a, S> {
         let rate_checker = RateChecker::from_config(config);
         let (counter, client_rate_checker, demotion_floor) = match client {
             BodyClient::Attached(..) => (
-                Some(client_counter::ClientDownload::new()),
+                Some(client_counter::ClientDelivery::new()),
                 RateChecker::from_config(config),
                 DemotionFloor::new(mirror_peak, config),
             ),
@@ -1465,7 +1465,7 @@ async fn write_client_or_demote(
 
 /// Hand the client to a task that serves the remaining bytes of the
 /// download from the cache file via [`async_sendfile_unfinished`], like a
-/// sendfile late joiner. The request was already counted as
+/// sendfile joiner. The request was already counted as
 /// `REQUESTS_SPLICE` when its response headers were emitted; only the bytes
 /// flow through `BYTES_SERVED_SENDFILE`.
 ///
@@ -2516,7 +2516,7 @@ mod tests {
             upstream::{PoolCheckout, ResponseBody, pool_checkout},
         };
         use crate::{
-            config::ClientHost, http_last_modified::LastModified, http_range::HttpDate,
+            config::WireHost, http_last_modified::LastModified, http_range::HttpDate,
             precise_instant::PreciseInstant,
         };
         use tokio::io::AsyncWriteExt as _;
@@ -2535,7 +2535,7 @@ mod tests {
                     last_modified: LastModified::from_date(HttpDate::UNIX_EPOCH),
                 },
             };
-            let host = ClientHost::new("short-body.invalid").unwrap();
+            let host = WireHost::new("short-body.invalid").unwrap();
             let (mut origin, socket) = connected_tcp_pair().await;
             let upstream = ResponseBody::new(UpstreamConn::Tcp(socket), host.clone(), 80, true);
             origin.write_all(b"short").await.unwrap();

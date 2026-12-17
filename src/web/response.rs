@@ -1,6 +1,6 @@
 //! [`WebResponse`], the backend-neutral response the route handler returns,
 //! its per-kind header table and the hyper-side body wrapper that credits
-//! `SERVED_WEBUI` on full delivery. `WebResponse` deliberately stays outside
+//! `SERVED_WEBIF` on full delivery. `WebResponse` deliberately stays outside
 //! `response_head.rs`: the web interface is an origin server, not a proxy.
 
 #[cfg(feature = "hyper")]
@@ -47,9 +47,9 @@ const HTML_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self';
      img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; \
      frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
-/// A response from the local web interface. The hyper backend
+/// A response from the web interface. The hyper backend
 /// (`into_hyper_response`) and the sendfile backend
-/// (`sendfile_conn::write_webui_response`) both derive their headers from
+/// (`sendfile_conn::write_webif_response`) both derive their headers from
 /// it, so clients see the same response from either.
 pub(crate) struct WebResponse {
     pub(crate) status: StatusCode,
@@ -211,7 +211,7 @@ impl WebResponse {
                 HeaderValue::from_static(value),
             );
         }
-        let body = WebUiCountedBody {
+        let body = WebifCountedBody {
             inner: Full::new(self.body),
             delivered: sticky::Bool::new(),
         };
@@ -223,29 +223,29 @@ impl WebResponse {
 }
 
 /// `Full<Bytes>` wrapper for hyper-served web-interface responses: credits
-/// `SERVED_WEBUI`/`SERVED_TOTAL` in `Drop` only once the body was polled to
+/// `SERVED_WEBIF`/`SERVED_TOTAL` in `Drop` only once the body was polled to
 /// completion, so a client aborting before the page was written out does not
 /// count as served (`SERVED_*` means "fully delivered", see `metrics.rs`).
 /// The sendfile path instead bumps after its synchronous write succeeds
-/// (`sendfile_conn::serve_webui`).
+/// (`sendfile_conn::serve_webif`).
 #[cfg(feature = "hyper")]
-struct WebUiCountedBody {
+struct WebifCountedBody {
     inner: Full<bytes::Bytes>,
     delivered: sticky::Bool,
 }
 
 #[cfg(feature = "hyper")]
-impl Drop for WebUiCountedBody {
+impl Drop for WebifCountedBody {
     fn drop(&mut self) {
         if self.delivered.get() {
-            metrics::SERVED_WEBUI.increment();
+            metrics::SERVED_WEBIF.increment();
             metrics::SERVED_TOTAL.increment();
         }
     }
 }
 
 #[cfg(feature = "hyper")]
-impl Body for WebUiCountedBody {
+impl Body for WebifCountedBody {
     type Data = bytes::Bytes;
     type Error = std::convert::Infallible;
 
@@ -372,15 +372,15 @@ mod tests {
 
         use super::super::*;
 
-        fn body(bytes: &'static [u8]) -> WebUiCountedBody {
-            WebUiCountedBody {
+        fn body(bytes: &'static [u8]) -> WebifCountedBody {
+            WebifCountedBody {
                 inner: Full::new(bytes::Bytes::from_static(bytes)),
                 delivered: sticky::Bool::new(),
             }
         }
 
         fn served() -> (u64, u64) {
-            (metrics::SERVED_WEBUI.get(), metrics::SERVED_TOTAL.get())
+            (metrics::SERVED_WEBIF.get(), metrics::SERVED_TOTAL.get())
         }
 
         fn delta(before: (u64, u64)) -> (u64, u64) {

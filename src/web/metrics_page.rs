@@ -14,7 +14,7 @@
 //!   pairing is the metric.
 //! - every counter belongs to exactly one [`Groups::group`], and the rows an
 //!   operator reads together share it: download admission, client delivery
-//!   health, passthrough. Adding a counter means choosing its subsection.
+//!   health, relay. Adding a counter means choosing its subsection.
 //! - a part is nested under its total ([`Entry::parts`]): status codes under
 //!   their class, abort causes under the abort count.
 //! - highlighting marks a bad sign (a [`metrics::Signal`]): warn when the
@@ -239,7 +239,7 @@ pub(super) fn build_metrics_html(start_epoch: i64) -> (String, Highlights) {
     build_admission_group(&mut g, shown);
     build_client_delivery_group(&mut g, shown);
     build_delivery_group(&mut g);
-    build_passthrough_group(&mut g);
+    build_relay_group(&mut g);
     build_cache_group(&mut g);
     build_volatile_group(&mut g);
     if shown.verify_checksums {
@@ -267,7 +267,7 @@ fn build_requests_group(g: &mut Groups) {
     // total is bumped first, so this order can only under-read the subset
     // and a comparison cannot flash a warning for one refresh.
     let all = Funnel::load(&metrics::REQUESTS_TOTAL, &metrics::SERVED_TOTAL);
-    let webui = Funnel::load(&metrics::WEBUI_REQUESTS, &metrics::SERVED_WEBUI);
+    let webif = Funnel::load(&metrics::WEBIF_REQUESTS, &metrics::SERVED_WEBIF);
 
     let status_200 = metrics::CLIENT_STATUS_200.get();
     let status_206 = metrics::CLIENT_STATUS_206.get();
@@ -312,11 +312,11 @@ fn build_requests_group(g: &mut Groups) {
             .polled()
             .figure(all.requests)
             .value(all);
-        t.entry("Web UI Requests \u{2192} Served")
-            .tip("The same split for the local web interface.")
+        t.entry("Web Interface Requests \u{2192} Served")
+            .tip("The same split for the web interface.")
             .polled()
-            .figure(webui.requests)
-            .value(webui);
+            .figure(webif.requests)
+            .value(webif);
         t.entry("Client 2xx")
             .tip("Successful responses returned to clients. A relayed 203 or 204 counts here without a code row of its own, so the class may exceed 200 + 206; it warns only if the code rows exceed the class, which is a counting bug.")
             .parts(|p| {
@@ -372,7 +372,7 @@ fn build_requests_group(g: &mut Groups) {
                 );
                 p.signal(
                     "Client 504 Gateway Timeout",
-                    "Late joiners of a download cancelled because the mirror delivered below min_download_rate (Rate-Limit Cancellations (upstream)), or the mirror itself answered 504. The Mirrors table names the mirror.",
+                    "Joiners of a download cancelled because the mirror delivered below min_download_rate (Rate-Limit Cancellations (upstream)), or the mirror itself answered 504. The Mirrors table names the mirror.",
                     Level::Warn,
                     &metrics::CLIENT_STATUS_504,
                 );
@@ -494,13 +494,13 @@ fn build_refusals_group(g: &mut Groups, shown: Shown) {
         t.count_tip(
             "Authorization Rejected (web interface)",
             "Web-interface requests refused because the source address is outside allowed_webif_clients (falling back to allowed_proxy_clients).",
-            metrics::AUTHZ_REJECTED_WEBUI.get(),
+            metrics::AUTHZ_REJECTED_WEBIF.get(),
         );
         t.signal(
             "Authorization Rejected (web-interface host)",
             "Web-interface requests refused with 421 because their Host names neither an IP address, localhost, the system hostname nor a webif_hostnames entry: a browser reached the dashboard under a rebound DNS name, or an admin uses a name missing from webif_hostnames.",
             Level::Warn,
-            &metrics::AUTHZ_REJECTED_WEBUI_HOST,
+            &metrics::AUTHZ_REJECTED_WEBIF_HOST,
         );
         if !shown.tunnels {
             // The tunnel group is hidden while tunnels are off, and this is
@@ -538,7 +538,7 @@ fn build_admission_group(g: &mut Groups, shown: Shown) {
         }
         t.signal(
             "Downloads Rejected (cap)",
-            "New downloads refused with 503 because max_upstream_downloads were already in flight (late joiners are exempt). The Capacity section shows how long the cap was hit; raise max_upstream_downloads if it is often.",
+            "New downloads refused with 503 because max_upstream_downloads were already in flight (joiners are exempt). The Capacity section shows how long the cap was hit; raise max_upstream_downloads if it is often.",
             Level::Warn,
             &metrics::UPSTREAM_DOWNLOAD_REJECTED_CAP,
         );
@@ -630,8 +630,8 @@ fn build_delivery_group(g: &mut Groups) {
             value: metrics::BYTES_SERVED_CHANNEL.get(),
         },
         Segment {
-            name: "passthrough",
-            value: metrics::BYTES_SERVED_PASSTHROUGH.get(),
+            name: "relay",
+            value: metrics::BYTES_SERVED_RELAY.get(),
         },
     ];
     g.group("Delivery Paths", |t| {
@@ -646,7 +646,7 @@ fn build_delivery_group(g: &mut Groups) {
                 ["sendfile Requests \u{2192} Served", "sendfile Bytes"],
                 [
                     "Cached responses served via Linux sendfile(2) zero-copy by the sendfile backend: requests that entered this path \u{2192} requests whose body was fully delivered.",
-                    "Bytes sent via sendfile(2): the sendfile backend's cache hits and late joiners, plus a splice request's demoted tail and resumed prefix (counted as splice requests).",
+                    "Bytes sent via sendfile(2): the sendfile backend's cache hits and joiners, plus a splice request's demoted tail and resumed prefix (counted as splice requests).",
                 ],
                 [&metrics::REQUESTS_SENDFILE, &metrics::SERVED_SENDFILE],
                 metrics::BYTES_SERVED_SENDFILE.get(),
@@ -679,7 +679,7 @@ fn build_delivery_group(g: &mut Groups) {
                 t,
                 ["channel Requests \u{2192} Served", "channel Bytes"],
                 [
-                    "Responses streamed by the hyper backend while their upstream download is still in flight: the client that started the download and any late joiners.",
+                    "Responses streamed by the hyper backend while their upstream download is still in flight: the client that started the download and any joiners.",
                     "Bytes of those responses, counted when each body ends.",
                 ],
                 [&metrics::REQUESTS_CHANNEL, &metrics::SERVED_CHANNEL],
@@ -689,23 +689,23 @@ fn build_delivery_group(g: &mut Groups) {
     });
 }
 
-fn build_passthrough_group(g: &mut Groups) {
-    g.group("Passthrough", |t| {
+fn build_relay_group(g: &mut Groups) {
+    g.group("Relay", |t| {
         delivery_path(
             t,
-            ["passthrough Requests \u{2192} Served", "passthrough Bytes"],
+            ["relay Requests \u{2192} Served", "relay Bytes"],
             [
                 "Uncached responses relayed to clients without storing anything: unrecognised paths, query strings, and upstream answers that are not cached (a 404, a redirect).",
                 "Bytes relayed uncached.",
             ],
-            [&metrics::REQUESTS_PASSTHROUGH, &metrics::SERVED_PASSTHROUGH],
-            metrics::BYTES_SERVED_PASSTHROUGH.get(),
+            [&metrics::REQUESTS_RELAY, &metrics::SERVED_RELAY],
+            metrics::BYTES_SERVED_RELAY.get(),
         );
         t.signal(
-            "Passthroughs Rejected (cap)",
-            "Uncached passthrough requests refused with 503 because max_passthrough_relays relays were already active. The Capacity section shows how long the cap was hit.",
+            "Relays Rejected (cap)",
+            "Relays refused with 503 because max_passthrough_relays were already active. The Capacity section shows how long the cap was hit.",
             Level::Warn,
-            &metrics::PASSTHROUGH_REJECTED_CAP,
+            &metrics::RELAY_REJECTED_CAP,
         );
     });
 }
@@ -749,10 +749,10 @@ fn build_volatile_group(g: &mut Groups) {
             ("Volatile Expired", "Lookup found a file at least 30 seconds old. Compare freshness renewal outcomes before changing the freshness policy.", &metrics::VOLATILE_EXPIRED),
             ("Volatile Future Timestamp", "Lookup found an mtime in the future and treated the file as stale. Check the host clock and cache-file timestamps.", &metrics::VOLATILE_FUTURE),
             #[cfg(feature = "sendfile")]
-            ("Volatile Already In Flight", "Attached to an active download before disk lookup; the cached file's presence and age were not inspected. These four reasons sum to Volatile Refetches once lookups settle.", &metrics::VOLATILE_IN_FLIGHT),
-            ("Volatile Fetch Owners", "Misses admitted to own a download. Later policy checks may still refuse it; this is not a count of upstream HTTP attempts.", &metrics::VOLATILE_ORIGINATORS),
-            ("Volatile Fetch Joiners", "Misses attached to another download, including races after disk lookup. They do not revalidate upstream themselves.", &metrics::VOLATILE_JOINERS),
-            ("Volatile Admission Refused", "Misses refused at the upstream-download cap. Together with owners and joiners, accounts for admitted/refused volatile misses; see max_upstream_downloads.", &metrics::VOLATILE_ADMISSION_REFUSED),
+            ("Volatile Already In Flight", "Joined an active download before disk lookup; the cached file's presence and age were not inspected. These four reasons sum to Volatile Refetches once lookups settle.", &metrics::VOLATILE_IN_FLIGHT),
+            ("Volatile Fetch Originators", "Misses admitted as the originator of a download. Later policy checks may still refuse it; this is not a count of upstream HTTP attempts.", &metrics::VOLATILE_ORIGINATORS),
+            ("Volatile Fetch Joiners", "Misses that joined another download, including races after disk lookup. They do not revalidate upstream themselves.", &metrics::VOLATILE_JOINERS),
+            ("Volatile Admission Refused", "Misses refused at the upstream-download cap. Together with originators and joiners, accounts for admitted/refused volatile misses; see max_upstream_downloads.", &metrics::VOLATILE_ADMISSION_REFUSED),
             ("Volatile Freshness Renewed", "Successful mtime refreshes after client-driven upstream 304 responses. New downloads are not renewals.", &metrics::VOLATILE_RENEWED),
             ("Volatile Renewal Skipped (no birth time)", "304 responses that could not reset the freshness window because mtime is the only content-age timestamp. Immediate repeats may revalidate again; check filesystem birth-time support.", &metrics::VOLATILE_RENEWAL_NO_BTIME),
         ] {
@@ -834,7 +834,7 @@ fn build_cache_group(g: &mut Groups) {
             });
         }
         t.entry("Hits / Misses")
-            .tip("Cache lookups for permanent resources (packages, by-hash indexes and pdiff patches) that found a usable file vs. those that did not, late joiners of an in-flight download counted as misses. The kinds beneath sum to it; it warns only if they exceed it, which is a counting bug.")
+            .tip("Cache lookups for permanent resources (packages, by-hash indexes and pdiff patches) that found a usable file vs. those that did not, joiners of an in-flight download counted as misses. The kinds beneath sum to it; it warns only if they exceed it, which is a counting bug.")
             .parts(|p| {
                 p.row_tip(
                     "Packages (.deb)",
@@ -874,14 +874,14 @@ fn build_cache_group(g: &mut Groups) {
                 refetched < refetched_uptodate + refetched_outofdate,
             ));
         t.count_tip(
-            "Late Joiners (coalesced)",
+            "Joiners (coalesced)",
             "Requests that joined an already in-progress download and shared its data instead of fetching again.",
-            metrics::LATE_JOINERS_TOTAL.get(),
+            metrics::JOINERS_TOTAL.get(),
         );
-        t.entry("Most Late Joiners on One Download")
+        t.entry("Most Joiners on One Download")
             .kind(Kind::Peak)
-            .tip("The most late joiners any single download has had since startup, counting every client that joined it, including those that left before it finished.")
-            .value(Count(metrics::LATE_JOINER_PEAK_PER_DOWNLOAD.get()));
+            .tip("The most joiners any single download has had since startup, counting every client that joined it, including those that left before it finished.")
+            .value(Count(metrics::JOINER_PEAK_PER_DOWNLOAD.get()));
         t.count_tip(
             "Partials Still In Use",
             "Downloads that found their .partial still held by an earlier download of the same file and fetched into a scratch file instead of resuming it.",

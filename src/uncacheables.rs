@@ -9,13 +9,13 @@
 
 use std::{borrow::Cow, num::NonZero, sync::LazyLock};
 
-use crate::{config::ClientHost, metrics, nonzero, ringbuffer::RingBuffer};
+use crate::{config::WireHost, metrics, nonzero, ringbuffer::RingBuffer};
 
 pub(crate) const UNCACHEABLES_MAX: NonZero<usize> = nonzero!(20);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Uncacheable {
-    host: ClientHost,
+    host: WireHost,
     port: Option<NonZero<u16>>,
     pub(crate) path: String,
 }
@@ -36,7 +36,7 @@ impl Uncacheable {
 static UNCACHEABLES: LazyLock<parking_lot::RwLock<RingBuffer<Uncacheable>>> =
     LazyLock::new(|| parking_lot::RwLock::new(RingBuffer::new(UNCACHEABLES_MAX)));
 
-pub(crate) fn record_uncacheable(host: &ClientHost, port: Option<NonZero<u16>>, path: &str) {
+pub(crate) fn record_uncacheable(host: &WireHost, port: Option<NonZero<u16>>, path: &str) {
     let uncacheables = &mut *UNCACHEABLES.write();
 
     if let Some(idx) = uncacheables
@@ -65,8 +65,8 @@ pub(crate) fn get_uncacheables() -> parking_lot::RwLockReadGuard<'static, RingBu
 mod tests {
     use super::*;
 
-    fn host(name: &str) -> ClientHost {
-        ClientHost::new(name).expect("valid host")
+    fn host(name: &str) -> WireHost {
+        WireHost::new(name).expect("valid host")
     }
 
     fn snapshot() -> Vec<(String, String)> {
@@ -76,7 +76,7 @@ mod tests {
             .collect()
     }
 
-    fn contains(host: &ClientHost, path: &str) -> bool {
+    fn contains(host: &WireHost, path: &str) -> bool {
         get_uncacheables()
             .iter()
             .any(|entry| entry.host == *host && entry.port.is_none() && entry.path == path)

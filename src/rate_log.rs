@@ -1,5 +1,5 @@
 //! The trailing parenthesised rate segments of the per-request
-//! download/serve/passthrough log lines, identical across the backends.
+//! download/serve/relay log lines, identical across the backends.
 
 use std::fmt;
 use std::time::Duration;

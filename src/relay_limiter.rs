@@ -1,15 +1,15 @@
-//! The concurrency cap on uncached passthrough relays
+//! The concurrency cap on relays
 //! (`max_passthrough_relays`).
 //!
 //! A cache-fetch relay starts as a download: the upstream request is made
-//! before the answer is known to be a passthrough, under the
+//! before the answer is known to be relayed, under the
 //! `max_upstream_downloads` slot its `InitBarrier` holds. Both backends
 //! `decline` that barrier, giving the slot back, before the body is relayed,
 //! so the relay takes a [`RelaySlot`] of its own; it is admitted before the
 //! `decline`, so a refusal is what joiners are told (`Declined::RelayRefused`).
 //! The refused upstream answer is dropped undrained.
 //!
-//! Passthroughs are not downloads, so `max_upstream_downloads` does not
+//! Relays are not downloads, so `max_upstream_downloads` does not
 //! bound them, yet each one holds an upstream connection and its buffers for
 //! as long as the client keeps reading. The cap is global, not per source
 //! IP: the per-IP accept cap already bounds a single client, this one bounds
@@ -19,8 +19,8 @@ use std::num::NonZero;
 
 use crate::{client_info::ClientInfo, metrics, warn_once_or_info};
 
-/// Body of the 503 a refused passthrough is answered with.
-pub(crate) const REFUSAL_BODY: &str = "Too many concurrent passthrough requests";
+/// Body of the 503 a refused relay is answered with.
+pub(crate) const REFUSAL_BODY: &str = "Too many concurrent relays";
 
 /// The count and the clock move under one lock: with the count an atomic
 /// and the clock updated beside it, an admission landing between a
@@ -55,8 +55,8 @@ impl RelayCounter {
             self.cap_clock.enter();
         }
         drop(held);
-        metrics::PASSTHROUGH_ADMITTED.increment();
-        metrics::PASSTHROUGH_ACTIVE_PEAK.update(now_held as u64);
+        metrics::RELAY_ADMITTED.increment();
+        metrics::RELAY_ACTIVE_PEAK.update(now_held as u64);
         Some(RelaySlot { counter: self })
     }
 
@@ -66,14 +66,14 @@ impl RelayCounter {
     }
 }
 
-static RELAYS: RelayCounter = RelayCounter::new(&metrics::PASSTHROUGH_CAP_CLOCK);
+static RELAYS: RelayCounter = RelayCounter::new(&metrics::RELAY_CAP_CLOCK);
 
 #[must_use]
 pub(crate) fn active_relays() -> usize {
     RELAYS.active()
 }
 
-/// One admitted passthrough relay; released on drop. Hold it for as long as
+/// One admitted relay; released on drop. Hold it for as long as
 /// the relay can move bytes.
 pub(crate) struct RelaySlot {
     counter: &'static RelayCounter,
@@ -107,7 +107,7 @@ pub(crate) fn admit(
 ) -> Option<RelaySlot> {
     let slot = RELAYS.try_acquire(max);
     if slot.is_none() {
-        metrics::PASSTHROUGH_REJECTED_CAP.increment();
+        metrics::RELAY_REJECTED_CAP.increment();
         warn_once_or_info!(
             "Max passthrough relays ({}) exceeded for `{uri}` from client {client}; returning 503",
             max.map_or(0, NonZero::get)
@@ -129,12 +129,12 @@ mod tests {
         let max = NonZero::new(base + 2).expect("non-zero");
         let first = RELAYS.try_acquire(Some(max)).expect("first slot");
         let second = RELAYS.try_acquire(Some(max)).expect("second slot");
-        let before = metrics::PASSTHROUGH_REJECTED_CAP.get();
+        let before = metrics::RELAY_REJECTED_CAP.get();
         assert!(
             admit(Some(max), "/x", &local_client()).is_none(),
             "a third relay must be refused"
         );
-        assert!(metrics::PASSTHROUGH_REJECTED_CAP.get() > before);
+        assert!(metrics::RELAY_REJECTED_CAP.get() > before);
 
         drop(second);
         let third = RELAYS
@@ -173,7 +173,7 @@ mod tests {
     fn no_cap_admits_and_counts() {
         let slot = RELAYS.try_acquire(None).expect("uncapped");
         assert!(active_relays() >= 1);
-        assert!(metrics::PASSTHROUGH_ACTIVE_PEAK.get() >= 1);
+        assert!(metrics::RELAY_ACTIVE_PEAK.get() >= 1);
         drop(slot);
     }
 }

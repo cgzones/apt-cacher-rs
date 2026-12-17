@@ -9,7 +9,7 @@
 //! capped). A successful commit clears the entry.
 //!
 //! Keyed like `active_downloads`: `(Mirror, debname, CacheLayout)`, where
-//! `Mirror` is the alias-resolved canonical mirror
+//! `Mirror` is the alias-resolved mirror
 //! (`request_dispatch::decide_request`), so every alias of a mirror shares
 //! one throttle entry.
 
@@ -195,7 +195,7 @@ impl VerifyThrottle {
 mod tests {
     use super::*;
     use crate::cache_layout::CacheLayout;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
     use crate::test_support::{structured_mirror, structured_pool_key as key};
 
@@ -390,7 +390,7 @@ mod tests {
         let t = throttle();
         let mirror = test_mirror();
         let other_mirror = Mirror::new(
-            ClientHost::new("archive.ubuntu.com").expect("valid host"),
+            WireHost::new("archive.ubuntu.com").expect("valid host"),
             None,
             "".into(),
             MirrorKind::Structured,

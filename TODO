@@ -34,7 +34,7 @@
     connection holds its `max_upstream_downloads` slot and can be dropped by the mirror, which fails the download for
     joiners too.
     Serve the cached part from a file-serve task while the download continues?
-  - follow permitted redirects of uncached passthroughs, as the hyper backend does? `splice_simple_proxy()`
+  - follow permitted redirects of uncached passthroughs, as the hyper backend does? `splice_passthrough()`
     forwards the 3xx, so a proxy-only client needs CONNECT (off by default) for an `https://` target
     (`follow_redirect()` would have to work without `ConnectionDetails`)
   - the end of a range that stops before the end of the file can reach the client up to 200 ms late:

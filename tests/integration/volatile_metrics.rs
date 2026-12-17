@@ -33,8 +33,8 @@ fn volatile_revalidation_matrix_tracks_sent_validators_and_final_heads() {
             ("body", "Body (200/206)", 200),
             ("missing", "Other Status", 404),
         ] {
-            let suite = format!("{case}-{}-{}", u8::from(etag), u8::from(modified));
-            let rel = upstream.cache_rel(&format!("debian/dists/{suite}_Release"));
+            let distribution = format!("{case}-{}-{}", u8::from(etag), u8::from(modified));
+            let rel = upstream.cache_rel(&format!("debian/dists/{distribution}_Release"));
             server.seed_cache(&rel, body);
             let path = server.cache_dir().join(&rel);
             backdate(&path, Duration::from_mins(2));
@@ -51,7 +51,7 @@ fn volatile_revalidation_matrix_tracks_sent_validators_and_final_heads() {
             }
             assert_served_status(
                 &server,
-                upstream.url(&format!("/debian/dists/{suite}/Release")),
+                upstream.url(&format!("/debian/dists/{distribution}/Release")),
                 status,
                 body,
             );
@@ -69,7 +69,7 @@ fn volatile_revalidation_matrix_tracks_sent_validators_and_final_heads() {
     }
     let page = dashboard(&server);
     assert_eq!(metric_cell(&page, "Volatile Expired"), "12");
-    assert_eq!(metric_cell(&page, "Volatile Fetch Owners"), "12");
+    assert_eq!(metric_cell(&page, "Volatile Fetch Originators"), "12");
     assert_eq!(metric_cell(&page, "Volatile Fetch Joiners"), "0");
     let renewed: u64 = metric_cell(&page, "Volatile Freshness Renewed")
         .parse()
@@ -102,7 +102,7 @@ fn volatile_lookup_distinguishes_missing_fresh_and_future_files() {
     assert_eq!(metric_cell(&page, "Volatile Absent"), "1");
     assert_eq!(metric_cell(&page, "Volatile Future Timestamp"), "1");
     assert_eq!(metric_cell(&page, "Volatile Expired"), "0");
-    assert_eq!(metric_cell(&page, "Volatile Fetch Owners"), "2");
+    assert_eq!(metric_cell(&page, "Volatile Fetch Originators"), "2");
     assert_eq!(metric_cell(&page, "no validators: Body (200/206)"), "1");
 }
 
@@ -158,7 +158,7 @@ fn volatile_revalidation_redirect_counts_only_final_response() {
 }
 
 #[test]
-fn volatile_admission_refusal_is_not_an_owner_or_revalidation() {
+fn volatile_admission_refusal_is_not_an_originator_or_revalidation() {
     let body = resume_test_body(10_000);
     let gate = Gate::default();
     let reply_gate = gate.clone();
@@ -174,7 +174,7 @@ fn volatile_admission_refusal_is_not_an_owner_or_revalidation() {
     let origin = std::thread::spawn(move || proxy.get(url).send().unwrap().bytes().unwrap());
     assert!(
         wait_until(Duration::from_secs(10), || upstream.sent_bytes() >= 4_000),
-        "owner must hold the slot"
+        "originator must hold the slot"
     );
     // A stale copy proves that refusal happens before any revalidation starts.
     server.seed_stale_volatile(
@@ -189,7 +189,7 @@ fn volatile_admission_refusal_is_not_an_owner_or_revalidation() {
     assert_eq!(metric_cell(&page, "Volatile Refetches"), "2");
     assert_eq!(metric_cell(&page, "Volatile Absent"), "1");
     assert_eq!(metric_cell(&page, "Volatile Expired"), "1");
-    assert_eq!(metric_cell(&page, "Volatile Fetch Owners"), "1");
+    assert_eq!(metric_cell(&page, "Volatile Fetch Originators"), "1");
     assert_eq!(metric_cell(&page, "Volatile Admission Refused"), "1");
     assert_eq!(
         metric_cell(&page, "Revalidations (Last-Modified only)"),

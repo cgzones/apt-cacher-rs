@@ -651,7 +651,7 @@ fn splice_tls_truncated_download_keeps_every_consumed_byte_in_the_partial() {
 /// The demote branch on the userspace-TLS body loop: `splice_proxy_body_tls`
 /// hands a slow client to a file-serve task while the upstream stays healthy.
 ///
-/// The recipe is `splice_simple_proxy::splice_slow_client_is_demoted_to_file_serve`,
+/// The recipe is `splice_passthrough::splice_slow_client_is_demoted_to_file_serve`,
 /// whose doc explains why only a tail `Range` makes demotion fire: every
 /// byte before `skip` goes to the cache alone, so the upstream rate checker
 /// fills with the healthy fetch rate while the client checker records
@@ -661,7 +661,7 @@ fn splice_tls_truncated_download_keeps_every_consumed_byte_in_the_partial() {
 /// adjudication has to run on that loop, not the zero-copy one.
 #[test]
 fn splice_tls_slow_client_is_demoted_to_file_serve() {
-    use crate::splice_simple_proxy::DEMOTE_NEEDLE;
+    use crate::splice_passthrough::DEMOTE_NEEDLE;
 
     const SKIP: usize = 6 * 1024 * 1024;
     let body = resume_test_body(8 * 1024 * 1024);

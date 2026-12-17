@@ -1,4 +1,4 @@
-//! Local web interface: the dashboard (`/`), the log tail (`/logs`), the
+//! The web interface: the dashboard (`/`), the log tail (`/logs`), the
 //! healthcheck JSON (`/healthcheck`) and the static assets.
 //!
 //! # Scripts are optional
@@ -86,10 +86,10 @@ use self::{
 
 #[must_use]
 pub(crate) async fn serve_web_interface(uri: &http::Uri, appstate: &AppState) -> WebResponse {
-    metrics::WEBUI_REQUESTS.increment();
+    metrics::WEBIF_REQUESTS.increment();
 
     let location = uri.path();
-    debug!("Requested local web interface resource `{location}`");
+    debug!("Requested web interface resource `{location}`");
 
     let response = match location {
         "/" => serve_dashboard(appstate, parse_query(uri.query())).await,
@@ -102,14 +102,14 @@ pub(crate) async fn serve_web_interface(uri: &http::Uri, appstate: &AppState) ->
             if let Some(asset) = assets::find(location) {
                 asset.response(uri.query())
             } else {
-                debug!("Unknown local web interface resource: {uri:?}");
-                WebResponse::not_found("Local interface resource not available")
+                debug!("Unknown web interface resource: {uri:?}");
+                WebResponse::not_found("Web interface resource not available")
             }
         }
     };
 
     trace!(
-        "Local web interface response: status={}, content-type={}, body={} bytes",
+        "Web interface response: status={}, content-type={}, body={} bytes",
         response.status,
         response.content_type(),
         response.body.len()

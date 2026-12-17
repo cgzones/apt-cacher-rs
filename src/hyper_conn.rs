@@ -1,5 +1,5 @@
 //! Hyper client backend: the full request pipeline (pre-flight, dispatch,
-//! cache lookup, upstream fetch, simple proxy) for every request it parses
+//! cache lookup, upstream fetch, relay) for every request it parses
 //! itself, and the resumption point for requests the sendfile backend has
 //! already classified.
 //!
@@ -87,13 +87,12 @@ use crate::{
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
     partial_file::{self, DownloadTarget, TargetMetadata},
-    passthrough_limiter,
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
     proxy_body::{ProxyCacheBody, full_body, quick_response, quick_response_closing},
     rate_checked_body::{MaybeRated, RateCheckedBodyErr},
     rate_checker::RateChecker,
-    rate_log,
+    rate_log, relay_limiter,
     request_dispatch::{
         ClientAcls, DispatchOutcome, PassthroughRequest, RejectReason, RequestKind, RequestTarget,
         dispatch_request, preflight_method, preflight_target, preflight_via,
@@ -553,7 +552,7 @@ async fn send_with_retry(
     })
 }
 
-/// Conclude an unregistered passthrough failure. Registered downloads
+/// Conclude an unregistered relay failure. Registered downloads
 /// report through their guard.
 #[must_use]
 fn upstream_error_response(err: RequestFailure) -> Response<ProxyCacheBody> {
@@ -740,10 +739,7 @@ fn retain_relay_headers(headers: &mut http::HeaderMap) {
 /// to write a head whose own framing lines contradict each other -- the
 /// client would get a closed connection instead of a response.
 #[must_use]
-fn passthrough_response(
-    response: Response<Incoming>,
-    subject: Subject,
-) -> Response<ProxyCacheBody> {
+fn relay_response(response: Response<Incoming>, subject: Subject) -> Response<ProxyCacheBody> {
     let (mut parts, body) = response.into_parts();
 
     retain_relay_headers(&mut parts.headers);
@@ -1085,7 +1081,7 @@ async fn serve_cache_miss(
                 }
                 serve_new_file(conn_details, origination, req, miss, cache_path, appstate).await
             }
-            Admission::LateJoiner { status } => {
+            Admission::Joiner { status } => {
                 conn_details.count_fetch_role(FetchRole::Joiner);
                 if miss == MissReason::Absent {
                     trace!(
@@ -1112,7 +1108,7 @@ async fn serve_cache_miss(
                     tokio::task::yield_now().await;
                     continue;
                 }
-                serve_joined(joined, conn_details, &req, status, Role::LateJoiner)
+                serve_joined(joined, conn_details, &req, status, Role::Joiner)
             }
             Admission::AtCapacity { max } => {
                 conn_details.count_fetch_role(FetchRole::Refused);
@@ -1852,7 +1848,7 @@ async fn serve_new_file_worker(
                 ),
             ));
         }
-        DownloadPlan::Passthrough => {
+        DownloadPlan::Relay => {
             // Released before the entry is retired: a request arriving in
             // between would find the partial still claimed and download to a
             // scratch file.
@@ -1868,7 +1864,7 @@ async fn serve_new_file_worker(
             let relay_slot = if cleanup_probe {
                 None
             } else {
-                let Some(slot) = passthrough_limiter::admit(
+                let Some(slot) = relay_limiter::admit(
                     config.max_passthrough_relays,
                     req_uri,
                     &conn_details.client,
@@ -1877,7 +1873,7 @@ async fn serve_new_file_worker(
                 };
                 Some(slot)
             };
-            let settled = ibarrier.decline(Declined::Passthrough(fwd_response.status()));
+            let settled = ibarrier.decline(Declined::Relay(fwd_response.status()));
 
             // Routine 4xx for cleanup-synthetic clients go to DEBUG:
             // `cleanup::fetch` deliberately walks `.xz -> .gz -> raw`, and
@@ -1900,16 +1896,16 @@ async fn serve_new_file_worker(
 
             // Cleanup probes read only the status; relaying the upstream error
             // body just makes the consumer drop it undrained (a spurious
-            // "aborted passthrough" log), and these are not client passthroughs.
+            // "aborted relay" log), and these are not client relays.
             let Some(relay_slot) = relay_slot else {
                 return Ok((settled, quick_response(fwd_response.status(), "")));
             };
 
             return Ok((
                 settled,
-                passthrough_response(
+                relay_response(
                     fwd_response,
-                    Subject::Passthrough {
+                    Subject::Relay {
                         host: conn_details.mirror.format_authority().to_string(),
                         path: req_uri.path().to_owned(),
                         client: conn_details.client,
@@ -1935,7 +1931,7 @@ async fn serve_new_file_worker(
                     reason.detail()
                 ),
             );
-            // As for a passthrough: the claim goes before the entry.
+            // As for a relay: the claim goes before the entry.
             drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)));
         }
@@ -2078,7 +2074,7 @@ async fn serve_new_file_worker(
 
     // The parallel-download hack: hand the client a `Retry-After` nudge and
     // let the spawned `download_file` above finish on its own; the retry
-    // late-joins it. `splice/mod.rs` gates on the same `should_nudge`.
+    // joins it. `splice/mod.rs` gates on the same `should_nudge`.
     if should_nudge(
         config,
         flavor,
@@ -2252,7 +2248,7 @@ async fn connect_response(
 ///
 /// Sendfile runs the shared pre-flight, `authorize_cache_access` and
 /// `dispatch_request`, and - for a `Cache` outcome - the cache lookup or
-/// late-joiner attach, before deciding it cannot answer the request itself.
+/// join, before deciding it cannot answer the request itself.
 /// The plan carries those results so [`dispatch_client_request`] enters
 /// the pipeline where sendfile left it, and none of that work or its
 /// accounting repeats.
@@ -2277,9 +2273,9 @@ pub(crate) enum HandoffPlan {
         cache_path: CachePath,
         miss: MissReason,
     },
-    /// Dispatch routed through the cache pipeline and sendfile attached to a
+    /// Dispatch routed through the cache pipeline and sendfile joined a
     /// download already in flight, but cannot frame the response itself
-    /// (upstream sent no `Content-Length`).  Late-joiner and miss accounting
+    /// (upstream sent no `Content-Length`).  Joiner and miss accounting
     /// are done; hyper streams the in-flight download.
     #[cfg(feature = "sendfile")]
     JoinDownload {
@@ -2387,7 +2383,7 @@ async fn dispatch_client_request(
                 "Serving file {} already in download from mirror {} for client {}...",
                 conn_details.debname, conn_details.mirror, conn_details.client
             );
-            return serve_downloading_file(conn_details, &req, status, Role::LateJoiner).await;
+            return serve_downloading_file(conn_details, &req, status, Role::Joiner).await;
         }
         #[cfg(all(feature = "sendfile", not(feature = "splice")))]
         Some(HandoffPlan::Passthrough(passthrough)) => {
@@ -2429,7 +2425,7 @@ async fn dispatch_client_request(
             port,
             path_and_query,
         }) => (host, port, path_and_query),
-        Ok(RequestTarget::WebUi) => {
+        Ok(RequestTarget::Webif) => {
             return serve_web_interface(req.uri(), &appstate)
                 .await
                 .into_hyper_response();
@@ -2466,22 +2462,19 @@ async fn serve_passthrough(
     let PassthroughRequest {
         reason: passthrough_reason,
         upstream_host,
-        canonical_host,
+        main_host,
         requested_port,
         request_received_at: passthrough_request_received_at,
     } = passthrough;
 
     let Some(relay_slot) =
-        passthrough_limiter::admit(global_config().max_passthrough_relays, req.uri(), &client)
+        relay_limiter::admit(global_config().max_passthrough_relays, req.uri(), &client)
     else {
-        return quick_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            passthrough_limiter::REFUSAL_BODY,
-        );
+        return quick_response(StatusCode::SERVICE_UNAVAILABLE, relay_limiter::REFUSAL_BODY);
     };
 
     warn_once_or_info!(
-        "Proxying (without caching) request {} for client {client} ({})",
+        "Passing through request {} for client {client} ({})",
         req.uri(),
         passthrough_reason.label()
     );
@@ -2504,15 +2497,15 @@ async fn serve_passthrough(
     // Only a 2xx from the original mirror proves the index exists there.
     if redirect.is_none()
         && exchange.response.status().is_success()
-        && let Some(origin) = Origin::from_path(uri.path(), canonical_host, requested_port, &client)
+        && let Some(origin) = Origin::from_path(uri.path(), main_host, requested_port, &client)
     {
         debug!("Extracted origin: {origin:?}");
         send_db_command(DatabaseCommand::Origin(origin, OriginSighting::Upstream)).await;
     }
 
-    passthrough_response(
+    relay_response(
         exchange.response,
-        Subject::Passthrough {
+        Subject::Relay {
             host: upstream_authority.into_owned(),
             path: uri.path().to_owned(),
             client,
@@ -2819,7 +2812,7 @@ where
 ///
 /// Not when any `Connection` header carries `close`, and not for a response
 /// that is not HTTP/1.1: a relayed passthrough keeps the upstream's version
-/// (`passthrough_response`). hyper frames an HTTP/1.0 response of unknown
+/// (`relay_response`). hyper frames an HTTP/1.0 response of unknown
 /// length by closing the connection, and handing that connection back would
 /// leave the client waiting for the EOF that ends its body until the idle
 /// timeout. One with a known length hyper would keep open for the HTTP/1.1

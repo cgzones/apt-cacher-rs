@@ -152,11 +152,11 @@ mod tests {
     #[test]
     fn accounting_observes_client_rate_failure() {
         use crate::{
-            accounted_body::AccountedBody, test_support::passthrough_subject,
+            accounted_body::AccountedBody, test_support::relay_subject,
             transfer_error::DeliveryFailure,
         };
         let body = breaching_body().into_client_body();
-        let mut body = AccountedBody::new(body, passthrough_subject());
+        let mut body = AccountedBody::new(body, relay_subject());
         let waker = std::task::Waker::noop();
         let before = crate::metrics::RATE_LIMIT_CLIENT.get();
         let failed = match Pin::new(&mut body).poll_frame(&mut Context::from_waker(waker)) {

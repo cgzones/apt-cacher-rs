@@ -37,11 +37,11 @@ mod range;
 mod request_surface;
 mod resume;
 #[cfg(feature = "splice")]
+mod splice_passthrough;
+#[cfg(feature = "splice")]
 mod splice_proxy;
 #[cfg(feature = "splice")]
 mod splice_range;
-#[cfg(feature = "splice")]
-mod splice_simple_proxy;
 #[cfg(all(feature = "splice", not(feature = "webpki-roots")))]
 mod splice_tls;
 mod upstream;

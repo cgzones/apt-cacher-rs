@@ -1,10 +1,10 @@
 {
   "db_name": "SQLite",
-  "query": "\n              SELECT host AS \"host: ClientHost\", port AS \"port: u16\", path, kind AS \"kind!: i64\"\n              FROM mirrors_v2\n              WHERE last_seen >= unixepoch() - ?;\n        ",
+  "query": "\n              SELECT host AS \"host: WireHost\", port AS \"port: u16\", path, kind AS \"kind!: i64\"\n              FROM mirrors_v2;\n        ",
   "describe": {
     "columns": [
       {
-        "name": "host: ClientHost",
+        "name": "host: WireHost",
         "ordinal": 0,
         "type_info": "Text",
         "origin": {
@@ -49,7 +49,7 @@
       }
     ],
     "parameters": {
-      "Right": 1
+      "Right": 0
     },
     "nullable": [
       false,
@@ -58,5 +58,5 @@
       false
     ]
   },
-  "hash": "5e5bafdcfe810731766a1650b768ea15d1e97e25cd9d6b082a233900bc7e0ebb"
+  "hash": "97fdc021ba6264346e636fe97d43c2e8d58f8079e0f2d42e4076400ee7da7443"
 }

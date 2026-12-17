@@ -313,7 +313,7 @@ impl BodyFraming {
                 config.http_timeout,
             )
             .await?;
-            metrics::BYTES_SERVED_PASSTHROUGH.increment_by(body_prefix.len() as u64);
+            metrics::BYTES_SERVED_RELAY.increment_by(body_prefix.len() as u64);
             Ok(())
         }
 
@@ -759,7 +759,7 @@ async fn forward_upstream_body(
 
         write_all_to_stream_rated(client, &buf, &mut client_rate_checker, config.http_timeout)
             .await?;
-        metrics::BYTES_SERVED_PASSTHROUGH.increment_by(n as u64);
+        metrics::BYTES_SERVED_RELAY.increment_by(n as u64);
         total += n as u64;
     }
 
@@ -1094,7 +1094,7 @@ async fn forward_chunked_buf(
     for bytes in [forward_slice, closing_crlf] {
         if !bytes.is_empty() {
             write_all_to_stream_rated(client, bytes, client_rate_checker, http_timeout).await?;
-            metrics::BYTES_SERVED_PASSTHROUGH.increment_by(bytes.len() as u64);
+            metrics::BYTES_SERVED_RELAY.increment_by(bytes.len() as u64);
             *client_total += bytes.len() as u64;
         }
     }
@@ -1534,7 +1534,7 @@ mod tests {
                 let (mut receiver, client) = crate::test_support::connected_tcp_pair().await;
                 let upstream = ResponseBody::new(
                     UpstreamConn::Tcp(stream),
-                    crate::config::ClientHost::new("127.0.0.1").unwrap(),
+                    crate::config::WireHost::new("127.0.0.1").unwrap(),
                     peer.local_addr().unwrap().port(),
                     false,
                 );
@@ -1830,7 +1830,7 @@ mod tests {
     }
 
     /// A head whose framing headers a client could read differently from
-    /// the relay is refused outright, not resolved: the pass-through relays
+    /// the relay is refused outright, not resolved: the relays
     /// announce only the framing resolved here, so refusing is what keeps a
     /// forged response from riding in a body's tail.
     #[test]

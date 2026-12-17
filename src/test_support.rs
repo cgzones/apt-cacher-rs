@@ -8,7 +8,7 @@ use crate::{
     cache_paths::CachePath,
     cache_quota::{CacheQuota, ReservedPartial},
     client_info::ClientInfo,
-    config::ClientHost,
+    config::WireHost,
     deb_mirror::{Mirror, MirrorKind},
     fs_open::SharedCacheFile,
     guards::DownloadBarrier,
@@ -19,7 +19,7 @@ use crate::{
 
 pub(crate) fn structured_mirror(host: &str, path: &str) -> Mirror {
     Mirror::new(
-        ClientHost::new(host).expect("valid host"),
+        WireHost::new(host).expect("valid host"),
         None,
         path.into(),
         MirrorKind::Structured,
@@ -52,15 +52,14 @@ pub(crate) fn connection_details(debname: &str) -> ConnectionDetails {
 }
 
 #[cfg(feature = "hyper")]
-pub(crate) fn passthrough_subject() -> crate::accounted_body::Subject {
-    crate::accounted_body::Subject::Passthrough {
+pub(crate) fn relay_subject() -> crate::accounted_body::Subject {
+    crate::accounted_body::Subject::Relay {
         host: "passthrough.test".into(),
         path: "/body".into(),
         client: local_client(),
         request_received_at: PreciseInstant::now(),
         request_sent: PreciseInstant::now(),
-        relay_slot: crate::passthrough_limiter::admit(None, "/body", &local_client())
-            .expect("uncapped"),
+        relay_slot: crate::relay_limiter::admit(None, "/body", &local_client()).expect("uncapped"),
     }
 }
 

@@ -11,8 +11,8 @@
 //! cryptographic root of trust.
 //!
 //! Scope: verification gates *caching*, not in-flight *delivery*. A client
-//! served concurrently from the same download (a late joiner streaming the
-//! growing partial file, or one attaching during the post-download
+//! served concurrently from the same download (a joiner streaming the
+//! growing partial file, or one joining during the post-download
 //! `Verifying` hash window) receives its bytes before the digest is known. A
 //! mismatch then blocks the `rename` but cannot unsend what was already
 //! streamed. That is by design: the concurrent client's own APT GPG check is
@@ -59,7 +59,7 @@ use crate::{
     log_value::LogPathExt as _,
     mem_usage::Footprint,
     metrics,
-    mirror_indexes::{self, SuiteIndex},
+    mirror_indexes::{self, DistributionIndex},
     verified_marker::FileIdentity,
     warn_once_or_debug,
 };
@@ -80,7 +80,7 @@ static PACKAGES_INGEST_PERMITS: Semaphore = Semaphore::const_new(PACKAGES_INGEST
 /// bound the CPU, not the line in front of them: without a bound, a mirror
 /// serving cap-sized indexes would queue one task per committed or touched
 /// index. Sixty-four holds the burst the first `apt update` after a restart
-/// touches (tens of indexes for a multi-suite, multi-arch Debian mirror).
+/// touches (tens of indexes for a multi-distribution, multi-arch Debian mirror).
 const INGEST_QUEUE: usize = 64;
 
 /// One slot per scheduled `Packages` ingest, from before its spawn to its
@@ -218,8 +218,8 @@ pub(crate) fn note_cached_index_touch(
 }
 
 /// The upstream answered a revalidation of a cached `Release`/`InRelease`
-/// with a 304: the mirror still serves it, so its suite counts as confirmed
-/// now (`mirror_indexes`). A suite no ingest recorded yet -- the touch
+/// with a 304: the mirror still serves it, so its distribution counts as confirmed
+/// now (`mirror_indexes`). A distribution no ingest recorded yet -- the touch
 /// ingest `note_cached_index_touch` just scheduled may still be running --
 /// takes the confirmation once it is recorded.
 pub(crate) fn note_release_revalidated(conn_details: &ConnectionDetails, raw_uri_path: &str) {
@@ -348,7 +348,7 @@ enum IngestError {
     Io(#[from] std::io::Error),
     /// A concurrent update or eviction invalidated the startup pass's Release.
     #[error(
-        "a newer Release/InRelease of the suite is registered, or an eviction dropped its dates"
+        "a newer Release/InRelease of the distribution is registered, or an eviction dropped its dates"
     )]
     Superseded,
     /// The reopened path no longer names the file the startup pass verified.
@@ -375,7 +375,7 @@ fn report_ingest(result: &Result<(), IngestError>, mirror: &Mirror, dest: &Path)
         }
         Err(IngestError::Superseded) => {
             debug!(
-                "Not registering the rest of index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of its suite is registered, or an eviction dropped the suite's registered dates",
+                "Not registering the rest of index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of its distribution is registered, or an eviction dropped the distribution's registered dates",
                 dest.log_path(),
             );
             Outcome::Retry
@@ -745,7 +745,7 @@ async fn ingest_release_file(
     mirror_path: &str,
     path: &Path,
     release_dir: &str,
-) -> std::io::Result<SuiteIndex> {
+) -> std::io::Result<DistributionIndex> {
     let (content, mtime) = read_release(path).await?;
     let header = cached_release_header(&content);
     let dir = release_dir.trim_end_matches('/');
@@ -761,9 +761,9 @@ async fn ingest_release_file(
             path.log_path(),
         );
     }
-    Ok(SuiteIndex {
+    Ok(DistributionIndex {
         header,
-        // Truncated, not rounded up like a validator: `SuiteIndex::expired`
+        // Truncated, not rounded up like a validator: `DistributionIndex::expired`
         // compares it with `Valid-Until:` to the second.
         confirmed_at: HttpDate::truncated(mtime).unix_secs(),
     })
@@ -1401,7 +1401,7 @@ mod tests {
             .expect("ingest");
         assert_eq!(
             seen,
-            SuiteIndex {
+            DistributionIndex {
                 header: ReleaseHeader {
                     date: Some(1_789_894_413),
                     valid_until: Some(1_789_894_413 + 7 * 86_400),
@@ -1717,7 +1717,7 @@ mod tests {
     #[tokio::test]
     async fn ingest_scopes_digests_by_port() {
         use crate::{
-            config::ClientHost,
+            config::WireHost,
             deb_mirror::{Mirror, MirrorKind},
         };
 
@@ -1729,7 +1729,7 @@ mod tests {
         );
         let f = temp_file_with(packages.as_bytes());
         let mirror = Mirror::new(
-            ClientHost::new("deb.debian.org").expect("valid host"),
+            WireHost::new("deb.debian.org").expect("valid host"),
             NonZero::new(8080),
             "debian".into(),
             MirrorKind::Structured,

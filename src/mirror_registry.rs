@@ -2,7 +2,7 @@
 //! storage behind the dashboard's per-mirror columns (`mirror_health`, and
 //! every other since-start figure the Mirrors table joins in).
 //!
-//! Keyed by the canonical [`Mirror`] itself. One short lock per record,
+//! Keyed by the alias-resolved [`Mirror`] itself. One short lock per record,
 //! never held across an `.await`.
 //!
 //! A snapshot renders each key as `host[:port]/path` -- the Mirrors table's
@@ -108,7 +108,7 @@ impl<T: Default + Clone + Twin> MirrorRegistry<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::ClientHost, deb_mirror::MirrorKind};
+    use crate::{config::WireHost, deb_mirror::MirrorKind};
 
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
     struct Tally(u64);
@@ -120,7 +120,7 @@ mod tests {
 
     fn mirror(host: &str, path: &str, kind: MirrorKind) -> Mirror {
         Mirror::new(
-            ClientHost::new(host).expect("valid host"),
+            WireHost::new(host).expect("valid host"),
             None,
             path.into(),
             kind,

@@ -153,7 +153,7 @@ pub(crate) fn record_throughput(details: &ConnectionDetails, wire_bytes: u64, wi
     }
 }
 
-/// The fastest download recorded from `mirror` (canonical, its twin not
+/// The fastest download recorded from `mirror` (alias-resolved, its twin not
 /// merged in), bytes per second; `None` before its first recorded
 /// throughput.
 #[cfg(feature = "splice")]

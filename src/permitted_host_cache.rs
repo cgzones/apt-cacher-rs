@@ -6,7 +6,7 @@ use http::StatusCode;
 use crate::{
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
-    config::{ClientHost, Config, ConfigDomainName, DomainName, HostError},
+    config::{Config, ConfigDomainName, DomainName, HostError, WireHost},
     global_config,
     mem_usage::Footprint,
     metrics,
@@ -37,7 +37,7 @@ pub(crate) fn mirror_permitted(
 }
 
 /// Whether the allow-lists in `config` still let a request reach the cache
-/// of the database mirror `host` (canonical, so an alias group's main host)
+/// of the database mirror `host` (alias-resolved, so a group's main host)
 /// on `port`: [`mirror_permitted`] for `host` itself, or for an alias of a
 /// plain group whose main `host` is. A client naming such an alias is
 /// fetched from the alias but cached under `host`, which `allowed_mirrors`
@@ -98,7 +98,7 @@ pub(crate) const PERMITTED_HOST_CACHE_MAX_ENTRIES: usize = 256;
 /// same bad host doesn't re-validate or re-scan `allowed_mirrors`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostReject {
-    /// Failed `ClientHost::new` — a malformed host, and why.
+    /// Failed `WireHost::new` — a malformed host, and why.
     Unsupported(HostError),
     /// Validated, but not permitted by `allowed_mirrors`.
     Forbidden,
@@ -107,15 +107,15 @@ pub(crate) enum HostReject {
 /// Caches the validation + allow-list check result per raw host string.
 #[derive(Default)]
 struct PermittedHostCache {
-    entries: parking_lot::RwLock<HashMap<Box<str>, Result<ClientHost, HostReject>>>,
+    entries: parking_lot::RwLock<HashMap<Box<str>, Result<WireHost, HostReject>>>,
 }
 
 impl PermittedHostCache {
-    fn lookup(&self, host: &str) -> Option<Result<ClientHost, HostReject>> {
+    fn lookup(&self, host: &str) -> Option<Result<WireHost, HostReject>> {
         self.entries.read().get(host).cloned()
     }
 
-    fn insert(&self, host: Box<str>, result: Result<ClientHost, HostReject>) {
+    fn insert(&self, host: Box<str>, result: Result<WireHost, HostReject>) {
         let mut map = self.entries.write();
         if map.len() >= PERMITTED_HOST_CACHE_MAX_ENTRIES && !map.contains_key(host.as_ref()) {
             // Best-effort cap — clear and start over rather than implement
@@ -153,7 +153,7 @@ pub(crate) fn footprint() -> Footprint {
 
 /// Validate a raw host (an authority's `host()`, brackets and all) and
 /// check it against `allowed_mirrors`, through the cache: the raw spelling
-/// is the key, `ClientHost::new` folds it to the canonical host (a
+/// is the key, `WireHost::new` folds it to the canonical host (a
 /// bracketed IPv6 authority to its bare address, a DNS name to lowercase).
 ///
 /// The one gate for every host the proxy may fetch from: a request's own
@@ -161,13 +161,13 @@ pub(crate) fn footprint() -> Footprint {
 /// to `[2001:db8::1]` or to `DEB.debian.org` is judged as the canonical
 /// host it names. Nothing is logged or counted here: each caller words its
 /// own refusal.
-pub(crate) fn permitted_host(raw_host: &str) -> Result<ClientHost, HostReject> {
+pub(crate) fn permitted_host(raw_host: &str) -> Result<WireHost, HostReject> {
     if let Some(cached) = PERMITTED_HOST_CACHE.lookup(raw_host) {
         return cached;
     }
 
     // Every outcome is cached, rejections included.
-    let result = match ClientHost::new(raw_host) {
+    let result = match WireHost::new(raw_host) {
         Ok(c) if host_allowed(global_config(), &c) => Ok(c),
         Ok(_) => Err(HostReject::Forbidden),
         Err(err) => Err(HostReject::Unsupported(err)),
@@ -205,7 +205,7 @@ pub(crate) fn authorize_cache_access(
     client: &ClientInfo,
     requested_host: &str,
     requested_port: Option<NonZero<u16>>,
-) -> Result<ClientHost, (StatusCode, &'static str)> {
+) -> Result<WireHost, (StatusCode, &'static str)> {
     let config = global_config();
 
     let host = finalize_host_result(permitted_host(requested_host), requested_host, client)?;
@@ -225,10 +225,10 @@ pub(crate) fn authorize_cache_access(
 }
 
 fn finalize_host_result(
-    result: Result<ClientHost, HostReject>,
+    result: Result<WireHost, HostReject>,
     raw_host: &str,
     client: &ClientInfo,
-) -> Result<ClientHost, (StatusCode, &'static str)> {
+) -> Result<WireHost, (StatusCode, &'static str)> {
     match result {
         Ok(d) => Ok(d),
         Err(HostReject::Unsupported(err)) => {
@@ -276,9 +276,9 @@ mod tests {
 
     #[test]
     fn a_cache_is_reachable_through_a_permitted_plain_alias_only() {
-        use crate::config::{Alias, ClientHost, ConfigDomainName};
+        use crate::config::{Alias, ConfigDomainName, WireHost};
 
-        let client = |name: &str| ClientHost::new(name).expect("valid host");
+        let client = |name: &str| WireHost::new(name).expect("valid host");
         let group = |main: &str, alias: &str, remap: bool| Alias {
             main: client(main).into_cache_host(),
             aliases: vec![client(alias)],
@@ -319,9 +319,9 @@ mod tests {
 
     #[test]
     fn configured_hosts_are_exact_entries_and_the_groups_they_alias() {
-        use crate::config::{Alias, ClientHost};
+        use crate::config::{Alias, WireHost};
 
-        let client = |name: &str| ClientHost::new(name).expect("valid host");
+        let client = |name: &str| WireHost::new(name).expect("valid host");
         let group = |main: &str, alias: &str, remap: bool| Alias {
             main: client(main).into_cache_host(),
             aliases: vec![client(alias)],

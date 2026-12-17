@@ -3,7 +3,7 @@
 //! `splice_proxy`'s nudge gate answers the client with a `429` plus
 //! `Retry-After` (see `crate::parallel_hack`) and hands everything the
 //! download still needs to a [`DetachedDownload`], which finishes it on its
-//! own task. The client's retry late-joins through `ActiveDownloads::attach`
+//! own task. The client's retry joins through `ActiveDownloads::join`
 //! like any other concurrent request for an in-flight download.
 //!
 //! `DetachedDownload::run` mirrors the tail of `splice_proxy` from the

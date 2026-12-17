@@ -1334,7 +1334,7 @@ mod tests {
     fn cancelled_commit_still_reports_and_removes_a_checksum_mismatch() {
         use crate::{
             cache_layout::{ByHashContent, ResourceKind},
-            config::ClientHost,
+            config::WireHost,
             deb_mirror::{Mirror, MirrorKind},
             index_parser::HashAlgo,
             integrity::FinishedCacheFile,
@@ -1367,7 +1367,7 @@ mod tests {
             let mut details = connection_details(&"00".repeat(32));
             // On a port of its own, which the verdict's line must name.
             details.mirror = Mirror::new(
-                ClientHost::new("fixture.test").expect("valid host"),
+                WireHost::new("fixture.test").expect("valid host"),
                 NonZero::new(8080),
                 "debian".into(),
                 MirrorKind::Structured,

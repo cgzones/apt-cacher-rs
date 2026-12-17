@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n              SELECT id, host AS \"host: ClientHost\", port AS \"port: u16\", path, kind AS \"kind!: i64\"\n              FROM mirrors_v2\n              WHERE NOT EXISTS (SELECT 1 FROM origins WHERE origins.mirror_id = mirrors_v2.id);\n            ",
+  "query": "\n              SELECT id, host AS \"host: WireHost\", port AS \"port: u16\", path, kind AS \"kind!: i64\"\n              FROM mirrors_v2\n              WHERE NOT EXISTS (SELECT 1 FROM origins WHERE origins.mirror_id = mirrors_v2.id);\n            ",
   "describe": {
     "columns": [
       {
@@ -15,7 +15,7 @@
         }
       },
       {
-        "name": "host: ClientHost",
+        "name": "host: WireHost",
         "ordinal": 1,
         "type_info": "Text",
         "origin": {
@@ -70,5 +70,5 @@
       false
     ]
   },
-  "hash": "afdf89a6f0adf868ac623e1bdac005278fa217cec75712bc63bd8f527643498b"
+  "hash": "beb41faf267af18848e297633d99b58aadc71a7c82510c66430289b26be78e1e"
 }

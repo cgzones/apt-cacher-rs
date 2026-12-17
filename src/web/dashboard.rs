@@ -17,7 +17,7 @@ use crate::{
     build_info::{APP_VERSION, FEATURES_ONE_LINE},
     cache_metadata,
     cleanup::{CLEANUP_INTERVAL, next_cleanup_epoch},
-    client_counter::{active_client_downloads, busiest_client_connections, connected_clients},
+    client_counter::{active_client_deliveries, busiest_client_connections, connected_clients},
     client_trouble,
     config::HttpsUpgradeMode,
     connect_tunnel::{active_tunnels, busiest_client_tunnels},
@@ -33,9 +33,9 @@ use crate::{
     log_value::LogPathExt as _,
     main_loop::LISTEN_ADDR,
     mem_usage::{self, Footprint, ProcessMemory},
-    metrics, mirror_health, mirror_indexes, mirror_perf,
-    passthrough_limiter::active_relays,
-    permitted_host_cache, runtime_details, scheme_cache,
+    metrics, mirror_health, mirror_indexes, mirror_perf, permitted_host_cache,
+    relay_limiter::active_relays,
+    runtime_details, scheme_cache,
     sqlite_error::SqlxErrorReport,
     swrite,
     uncacheables::UNCACHEABLES_MAX,
@@ -526,12 +526,12 @@ fn build_daemon_status_html(
         bytes: database_size,
         fallback: "N/A",
     });
-    t.entry("Active Client Downloads")
+    t.entry("Active Deliveries")
         .kind(Kind::Live)
         .value(format_args!(
             "{} <span class=\"peak\">peak {}</span>",
-            Count::len(active_client_downloads()),
-            Count(metrics::ACTIVE_CLIENT_DOWNLOADS_PEAK.get()),
+            Count::len(active_client_deliveries()),
+            Count(metrics::ACTIVE_CLIENT_DELIVERIES_PEAK.get()),
         ));
     t.finish()
 }
@@ -790,22 +790,22 @@ fn build_capacity_html(rd: &RuntimeDetails, active_mirror_downloads: usize) -> S
         peak: Some(metrics::ACTIVE_UPSTREAM_DOWNLOADS_PEAK.get()),
     });
 
-    let refused = metrics::PASSTHROUGH_REJECTED_CAP.get();
-    let mut relays = t.entry("Passthrough Relays")
+    let refused = metrics::RELAY_REJECTED_CAP.get();
+    let mut relays = t.entry("Relays")
         .kind(Kind::Live)
         .tip("Uncached requests currently relayed to an upstream, against max_passthrough_relays; a relay past it is refused with 503.");
     if config.max_passthrough_relays.is_some() {
         relays = relays.note(Saturation {
-            at_cap: metrics::PASSTHROUGH_CAP_CLOCK.total(),
+            at_cap: metrics::RELAY_CAP_CLOCK.total(),
             refused,
-            attempts: metrics::PASSTHROUGH_ADMITTED.get() + refused,
+            attempts: metrics::RELAY_ADMITTED.get() + refused,
             verb: "refused",
         });
     }
     relays.value(Gauge {
         current: active_relays() as u64,
         cap: cap_of(config.max_passthrough_relays),
-        peak: Some(metrics::PASSTHROUGH_ACTIVE_PEAK.get()),
+        peak: Some(metrics::RELAY_ACTIVE_PEAK.get()),
     });
 
     let accepted = metrics::CONNECTIONS_ACCEPTED.get();

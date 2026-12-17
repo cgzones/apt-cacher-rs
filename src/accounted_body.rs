@@ -2,7 +2,7 @@
 //! client; the completion bookkeeping runs on `Drop`.
 //!
 //! "Fully delivered" (the `SERVED_*` credit) is decided here: every promised
-//! byte shipped for a cached file, clean end of stream for a passthrough, and
+//! byte shipped for a cached file, clean end of stream for a relay, and
 //! no error surfaced either way.
 //!
 //! Cleanup's synthetic index fetches (`ClientInfo::is_cleanup_synthetic`)
@@ -19,15 +19,16 @@ use tracing::info;
 
 use crate::{
     cache_layout::ConnectionDetails,
-    client_counter::ClientDownload,
+    client_counter::ClientDelivery,
     client_info::ClientInfo,
     database_task::{DatabaseCommand, send_db_command_nonblocking},
     delivery::{Mechanism, Role, ServeOutcome, finish_cached_serve},
     humanfmt::HumanFmt,
     metrics,
-    passthrough_limiter::RelaySlot,
     precise_instant::PreciseInstant,
-    rate_log, sticky,
+    rate_log,
+    relay_limiter::RelaySlot,
+    sticky,
     transfer_error::{DeliveryEnd, DeliveryFailure, EndsDelivery as _},
 };
 
@@ -44,8 +45,8 @@ pub(crate) enum Subject {
         /// A 206 delivery.
         partial: bool,
     },
-    /// An uncached passthrough; no DB row.
-    Passthrough {
+    /// A relay; no DB row.
+    Relay {
         host: String,
         path: String,
         client: ClientInfo,
@@ -70,7 +71,7 @@ impl Subject {
                 role: _,
                 partial: _,
             } => &conn_details.client,
-            Self::Passthrough {
+            Self::Relay {
                 host: _,
                 path: _,
                 client,
@@ -92,7 +93,7 @@ pub(crate) struct AccountedBody<B: Body<Error = DeliveryFailure>> {
     error: Option<DeliveryFailure>,
     start: PreciseInstant,
     /// `None` for a cleanup-synthetic subject, which is accounted nowhere.
-    client_slot: Option<ClientDownload>,
+    client_slot: Option<ClientDelivery>,
 }
 
 impl<B: Body<Error = DeliveryFailure>> AccountedBody<B> {
@@ -105,9 +106,9 @@ impl<B: Body<Error = DeliveryFailure>> AccountedBody<B> {
         } else {
             match &subject {
                 Subject::Cached { mechanism, .. } => mechanism.requests().increment(),
-                Subject::Passthrough { .. } => metrics::REQUESTS_PASSTHROUGH.increment(),
+                Subject::Relay { .. } => metrics::REQUESTS_RELAY.increment(),
             }
-            Some(ClientDownload::new())
+            Some(ClientDelivery::new())
         };
         Self {
             inner,
@@ -209,7 +210,7 @@ impl<B: Body<Error = DeliveryFailure>> Drop for AccountedBody<B> {
                     send_db_command_nonblocking(DatabaseCommand::Transfer(cmd));
                 }
             }
-            Subject::Passthrough {
+            Subject::Relay {
                 host,
                 path,
                 client,
@@ -217,20 +218,20 @@ impl<B: Body<Error = DeliveryFailure>> Drop for AccountedBody<B> {
                 request_sent,
                 relay_slot,
             } => {
-                metrics::BYTES_SERVED_PASSTHROUGH.increment_by(transferred);
+                metrics::BYTES_SERVED_RELAY.increment_by(transferred);
                 let in_time = request_received_at.elapsed();
                 if end_of_stream && error.is_none() {
-                    metrics::SERVED_PASSTHROUGH.increment();
+                    metrics::SERVED_RELAY.increment();
                     metrics::SERVED_TOTAL.increment();
                     info!(
-                        "simple proxy: passed through {path} from host {host} for client {client} in {} ({}, {})",
+                        "relay: relayed {path} from host {host} for client {client} in {} ({}, {})",
                         HumanFmt::Time(in_time),
                         rate_log::upstream_segment(transferred, request_sent.elapsed()),
                         rate_log::client_segment(transferred, elapsed),
                     );
                 } else {
                     let _reported = error.unwrap_or(DeliveryFailure::Cancelled).conclude(Some(&client), format_args!(
-                        "simple proxy: aborted passthrough of {path} from host {host} for client {client} in {} ({})",
+                        "relay: aborted relay of {path} from host {host} for client {client} in {} ({})",
                         HumanFmt::Time(in_time),
                         rate_log::client_abort_segment(transferred, elapsed),
                     ));
@@ -248,7 +249,7 @@ mod tests {
     use crate::{
         channel_body::{ChannelBody, ChannelEvent},
         nonzero,
-        test_support::{connection_details, passthrough_subject},
+        test_support::{connection_details, relay_subject},
         transfer_error::CacheError,
         upstream_head::ContentLength,
     };
@@ -260,7 +261,7 @@ mod tests {
             conn_details: connection_details("accounted.deb"),
             mechanism: Mechanism::Channel,
             size,
-            role: Role::LateJoiner,
+            role: Role::Joiner,
             partial: false,
         }
     }
@@ -390,7 +391,7 @@ mod tests {
                 conn_details,
                 mechanism: Mechanism::Channel,
                 size: Some(4),
-                role: Role::LateJoiner,
+                role: Role::Joiner,
                 partial: false,
             },
         );
@@ -405,18 +406,18 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_final_frame_is_clean_completion() {
+    fn relay_final_frame_is_clean_completion() {
         use crate::rate_checked_body::MaybeRated;
         let inner = MaybeRated::new(http_body_util::Full::new(Bytes::from_static(b"body")), None)
             .into_client_body();
-        let mut body = AccountedBody::new(inner, passthrough_subject());
-        let before = metrics::SERVED_PASSTHROUGH.get();
+        let mut body = AccountedBody::new(inner, relay_subject());
+        let before = metrics::SERVED_RELAY.get();
         let frame = Pin::new(&mut body)
             .poll_frame(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         assert!(matches!(frame, Poll::Ready(Some(Ok(_)))));
         assert!(body.is_end_stream());
         // Hyper is allowed to stop now, without polling Ready(None).
         drop(body);
-        assert_eq!(metrics::SERVED_PASSTHROUGH.get(), before + 1);
+        assert_eq!(metrics::SERVED_RELAY.get(), before + 1);
     }
 }

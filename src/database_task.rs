@@ -293,7 +293,7 @@ async fn stage(
                 create: sighting == OriginSighting::Upstream,
             };
             // Dedup within the batch: every Packages request for an origin
-            // enqueues the same upsert, so a fleet refreshing one suite
+            // enqueues the same upsert, so a fleet refreshing one distribution
             // produces runs of identical rows. Batches are <= flush size
             // (256), and origin rows are a small fraction, so a linear scan
             // is fine.

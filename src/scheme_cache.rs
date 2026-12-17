@@ -560,7 +560,7 @@ fn forget_http_at(key: SchemeKeyRef<'_>, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ClientHost;
+    use crate::config::WireHost;
     use crate::deb_mirror::MirrorKind;
 
     fn key(host: &str) -> SchemeKeyRef<'_> {
@@ -585,7 +585,7 @@ mod tests {
         let auth = Authority::try_from("[2001:db8::1]:8080").expect("valid authority");
         let from_auth = SchemeKeyRef::from(&auth);
         let mirror = Mirror::new(
-            ClientHost::new("2001:db8::1").expect("valid host"),
+            WireHost::new("2001:db8::1").expect("valid host"),
             NonZero::new(8080),
             "debian".into(),
             MirrorKind::Structured,

@@ -28,7 +28,7 @@ fn index_cell(server: &TestServer, mirror: &str) -> String {
     (*cells.last().expect("cells")).to_owned()
 }
 
-/// A mirror whose freshest suite was three weeks old when it served it has
+/// A mirror whose freshest distribution was three weeks old when it served it has
 /// likely stopped syncing: a notice, and the Origins row shows the date.
 #[test]
 fn a_mirror_serving_an_old_index_gets_a_notice() {
@@ -69,7 +69,7 @@ fn a_mirror_serving_an_old_index_gets_a_notice() {
     assert!(origins.contains(">21 d ago</time>"), "{origins}");
 }
 
-/// A suite the mirror keeps confirming (304) after its Valid-Until has
+/// A distribution the mirror keeps confirming (304) after its Valid-Until has
 /// passed is served expired: apt refuses it, and the cell warns. Until the
 /// confirmation it was fine, so the warning comes from the 304 alone.
 #[test]
@@ -120,7 +120,7 @@ fn a_mirror_confirming_an_expired_index_warns() {
 
 /// The first revalidation of a `Release` this process never parsed (cached
 /// before a restart) confirms it too: the 304 lands before the ingest that
-/// records the suite, and the ingest, dating the index by the file's old
+/// records the distribution, and the ingest, dating the index by the file's old
 /// mtime, must not hide that the mirror served it past its Valid-Until.
 #[test]
 fn a_304_before_the_first_ingest_still_confirms_the_index() {

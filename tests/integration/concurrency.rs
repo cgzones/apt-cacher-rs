@@ -1,4 +1,4 @@
-//! Several clients on one slow download: late joiners, disconnects, rate limits, pipelining.
+//! Several clients on one slow download: joiners, disconnects, rate limits, pipelining.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
@@ -54,7 +54,7 @@ fn upstream_timeout_is_preserved_for_joining_delivery() {
     }
     assert!(origin.join().expect("origin reader").is_err());
     server.expect_log_count(
-        "Aborted serving downloading file timeout_1.0_amd64.deb",
+        "Aborted serving in-flight file timeout_1.0_amd64.deb",
         JOINERS,
         Duration::from_secs(5) * scale,
     );
@@ -62,7 +62,7 @@ fn upstream_timeout_is_preserved_for_joining_delivery() {
     let aborts: Vec<_> = lines
         .iter()
         .filter(|line| {
-            line.contains("Aborted serving downloading file")
+            line.contains("Aborted serving in-flight file")
                 && line.contains("upstream download aborted:")
         })
         .collect();
@@ -316,7 +316,7 @@ fn joining_client_full_request_on_downloading_file() {
 
 /// `max_upstream_downloads = 1`: while one download is in flight, an
 /// origination for a DIFFERENT file is rejected with the canonical 503, while
-/// a request for the SAME file late-joins the in-flight download. Enforcement
+/// a request for the SAME file joins the in-flight download. Enforcement
 /// lives in `ActiveDownloads::lookup_or_insert`, so this must hold for
 /// whichever backend (hyper or splice) serves the miss in the current build.
 #[test]
@@ -364,15 +364,11 @@ fn max_upstream_downloads_rejects_second_origination() {
         "expected the canonical cap body, got: {body_b}"
     );
 
-    // The same file late-joins the in-flight download (no new upstream
+    // The same file joins the in-flight download (no new upstream
     // connection) — exempt from the cap. Headers arriving proves acceptance;
     // drop the response without draining the trickling body.
     let resp_join = server.get(&url_a);
-    assert_eq!(
-        resp_join.status(),
-        200,
-        "same-key request must late-join at cap"
-    );
+    assert_eq!(resp_join.status(), 200, "same-key request must join at cap");
     drop(resp_join);
 
     // The originator still completes with the full body.
@@ -381,11 +377,11 @@ fn max_upstream_downloads_rejects_second_origination() {
     assert_eq!(body_a, expected_body, "apkg body content mismatch");
 
     // Exactly one upstream connection: neither the rejected bpkg origination
-    // nor the late join may dial upstream.
+    // nor the join may dial upstream.
     assert_eq!(
         upstream.connection_count(),
         1,
-        "cap rejection and late join must not reach upstream"
+        "cap rejection and join must not reach upstream"
     );
 
     // The slot is released by the commit, which runs off the connection task
@@ -647,13 +643,13 @@ fn assert_cached_volatile_ims(client: &reqwest::blocking::Client, url: &str, exp
     assert_eq!(&body[..], expected_body, "invalid IMS body mismatch");
 }
 
-/// Late-joining client arrives mid-download and still receives the full body.
+/// A joining client arrives mid-download and still receives the full body.
 ///
 /// The first client starts the download.  After the upstream has sent roughly
 /// half the data, a second client connects.  Both must receive the complete,
 /// correct body — and only a single upstream request should occur.
 #[test]
-fn slow_upstream_late_joiner() {
+fn slow_upstream_joiner() {
     let body = resume_test_body(10_000);
     let upstream = MockUpstream::metered(&body, 500, Duration::from_millis(50));
 
@@ -676,11 +672,11 @@ fn slow_upstream_late_joiner() {
     assert!(
         wait_until(Duration::from_secs(5), || upstream.sent_bytes()
             >= threshold),
-        "upstream didn't send enough data before late joiner (sent {})",
+        "upstream didn't send enough data before joiner (sent {})",
         upstream.sent_bytes()
     );
 
-    // Now start the late-joining second client.
+    // Now start the joining second client.
     let client2 = proxy_client(&server);
     let h2 = std::thread::spawn(move || {
         let resp = client2.get(&url).send().expect("client 2 request failed");
@@ -707,15 +703,15 @@ fn slow_upstream_late_joiner() {
     );
 }
 
-/// A late joiner on a volatile resource counts as a refetch, like a late
-/// joiner on a permanent file counts as a miss, on every backend: two
+/// A joiner on a volatile resource counts as a refetch, like a joiner
+/// on a permanent file counts as a miss, on every backend: two
 /// requests, one upstream fetch, two refetches, one of them coalesced.
 ///
-/// The upstream holds the rest of the body until the joiner has attached
+/// The upstream holds the rest of the body until the joiner has joined
 /// (the coalesced count is bumped when it joins), so the download cannot
 /// commit first and turn the second request into a fresh cache hit.
 #[test]
-fn volatile_late_joiner_counts_as_refetch() {
+fn volatile_joiner_counts_as_refetch() {
     const PREFIX: usize = 4_000;
     let body = resume_test_body(10_000);
     let gate = Gate::default();
@@ -748,7 +744,7 @@ fn volatile_late_joiner_counts_as_refetch() {
     assert!(
         wait_until(Duration::from_secs(10), || metric_cell(
             &dashboard(&server),
-            "Late Joiners (coalesced)"
+            "Joiners (coalesced)"
         ) == "1"),
         "the second request did not join the download"
     );
@@ -772,7 +768,7 @@ fn volatile_late_joiner_counts_as_refetch() {
 
     let page = dashboard(&server);
     assert_eq!(metric_cell(&page, "Volatile Refetches"), "2");
-    assert_eq!(metric_cell(&page, "Volatile Fetch Owners"), "1");
+    assert_eq!(metric_cell(&page, "Volatile Fetch Originators"), "1");
     assert_eq!(metric_cell(&page, "Volatile Fetch Joiners"), "1");
     assert_eq!(metric_cell(&page, "Volatile Admission Refused"), "0");
     let absent: u64 = metric_cell(&page, "Volatile Absent").parse().unwrap();
@@ -789,7 +785,7 @@ fn volatile_late_joiner_counts_as_refetch() {
     );
     assert_eq!(metric_cell(&page, "Revalidations (no validators)"), "0");
 
-    assert_eq!(metric_cell(&page, "Late Joiners (coalesced)"), "1");
+    assert_eq!(metric_cell(&page, "Joiners (coalesced)"), "1");
 }
 
 /// Staggered clients: three waves of clients join at different points during
@@ -894,7 +890,7 @@ fn slow_upstream_post_download_served_from_cache() {
         "cached request must not hit upstream"
     );
     // The request-count guard rules out a refetch; the completion line pins
-    // that the on-disk serve path answered, not a late join of anything.
+    // that the on-disk serve path answered, not a join of anything.
     // the second request should be served from the cache file
     server.expect_log("Served cached file", Duration::from_secs(5));
 }
@@ -1101,7 +1097,7 @@ fn slow_upstream_large_body_concurrent() {
 
 /// Joiners on a download whose upstream EOFs mid-body -- neither a timeout
 /// nor a rate abort, just a connection that closes short of its announced
-/// `Content-Length`. Every client gets a short body, the owner reports the
+/// `Content-Length`. Every client gets a short body, the originator reports the
 /// failure once, and the `.partial` with everything received stays behind for
 /// a later resume.
 #[test]
@@ -1118,7 +1114,7 @@ fn joiners_share_upstream_eof_mid_body() {
     let spec = ResponseSpec::deb(&body)
         .announced_len(ANNOUNCED)
         .header("ETag: \"joiner-eof\"");
-    // `lead` puts the pause before each piece, so the joiners attach while
+    // `lead` puts the pause before each piece, so the joiners join while
     // the body is still streaming.
     let upstream = MockUpstream::serve(move |_, _| Reply::Paced {
         spec: spec.clone(),
@@ -1131,7 +1127,7 @@ fn joiners_share_upstream_eof_mid_body() {
     let client = proxy_client(&server);
 
     // Receiving the first body byte proves the download has entered its body
-    // phase; the joiners attach behind it.
+    // phase; the joiners join behind it.
     let mut origin = client.get(&url).send().expect("origin response");
     assert_eq!(origin.status(), 200);
     origin.read_exact(&mut [0; 1]).expect("first origin byte");
@@ -1142,7 +1138,7 @@ fn joiners_share_upstream_eof_mid_body() {
     });
     assert!(
         upstream.sent_bytes() < SENT,
-        "joiners must attach while the upstream is still sending"
+        "joiners must join while the upstream is still sending"
     );
     let joiners: Vec<_> = std::iter::repeat_with(|| {
         let response = client.get(&url).send().expect("joiner response");
@@ -1174,7 +1170,7 @@ fn joiners_share_upstream_eof_mid_body() {
         }
     }
 
-    // The owner reports the upstream EOF once; the joiners' delivery
+    // The originator reports the upstream EOF once; the joiners' delivery
     // summaries may repeat its cause without repeating the counters.
     server.expect_log(
         "Aborted downloading file eof_1.0_amd64.deb",
@@ -1309,7 +1305,7 @@ fn rate_limit_upstream_too_slow() {
         "upstream rate limit should trigger within the timeframe, took {elapsed:?}"
     );
 
-    // The shared owner reports the upstream failure once; delivery summaries
+    // The originator reports the upstream failure once; delivery summaries
     // may repeat its cause without repeating the source counters.
     server.expect_log(
         "Aborted downloading file rateup_1.0_amd64.deb",
@@ -1929,8 +1925,8 @@ fn down_mirror_fan_out_is_once_gated() {
 }
 
 /// hyper streams a cache miss to the client that started it through the
-/// same channel body a late joiner gets; its completion line must still name
-/// a plain client, since "joining client" marks late joiners only.
+/// same channel body a joiner gets; its completion line must still name
+/// a plain client, since "joining client" marks joiners only.
 #[cfg(not(feature = "splice"))]
 #[test]
 fn hyper_originating_client_is_not_a_joiner() {
@@ -1944,7 +1940,7 @@ fn hyper_originating_client_is_not_a_joiner() {
         &body,
     );
 
-    let completion = server.wait_for_log_line("Served downloading file", Duration::from_secs(10));
+    let completion = server.wait_for_log_line("Served in-flight file", Duration::from_secs(10));
     let log = server.log_snapshot();
     assert!(
         completion.contains("for client 127.0.0.1"),

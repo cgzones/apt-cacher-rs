@@ -63,7 +63,7 @@ fn double_slash_pool_cache_hit() {
 #[test]
 fn component_release_cache_hit() {
     // Per-component-architecture Release file — previously fell through
-    // to the simple-proxy passthrough as `Unrecognized resource path`.
+    // to the passthrough path as `Unrecognized resource path`.
     let server = TestServer::start();
     let content = b"Component: main\nArchitecture: amd64\n";
     server.seed_cache(
@@ -646,7 +646,7 @@ fn gitea_flat_pool_deb_cache_miss_downloads_and_caches() {
         "non-canonical pool deb must be recognized"
     );
     assert!(
-        !server.log_has("Proxying (without caching)"),
+        !server.log_has("Passing through request"),
         "non-canonical pool deb must not be passed through uncached"
     );
 
@@ -964,10 +964,7 @@ fn a_joined_delivery_outlives_the_deletion_of_its_file() {
         "the download did not start"
     );
     let joined = start_slow_get(&server, &url);
-    assert_eq!(
-        metric_cell(&dashboard(&server), "Late Joiners (coalesced)"),
-        "1"
-    );
+    assert_eq!(metric_cell(&dashboard(&server), "Joiners (coalesced)"), "1");
     gate.open();
 
     let origin = origin.join().expect("origin thread").expect("origin body");

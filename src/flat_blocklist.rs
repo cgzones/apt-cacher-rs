@@ -56,7 +56,7 @@ fn startup_collision(kind: MirrorKind, path: &str) -> bool {
                 .is_some_and(|(first, _)| first.eq_ignore_ascii_case(SUBDIR_FLAT)))
 }
 
-/// Seed the blocklist from the canonical snapshot shared with the startup scan.
+/// Seed the blocklist from the alias-resolved snapshot shared with the startup scan.
 pub(crate) fn init(mirrors: &[MirrorEntry]) {
     let mut set = HashSet::new();
     for entry in mirrors {
@@ -65,8 +65,8 @@ pub(crate) fn init(mirrors: &[MirrorEntry]) {
         }
         let port = entry.port();
         let path = entry.path.as_str();
-        // Rows are canonical (alias-resolved at dispatch; legacy rows folded
-        // by `merge_alias_rows` before this runs), so the row host *is* the
+        // Rows are alias-resolved (at dispatch; legacy rows folded by
+        // `merge_alias_rows` before this runs), so the row host *is* the
         // on-disk host directory the blocklist keys on.
         let resolved = entry.host.clone().into_cache_host();
 

@@ -93,7 +93,7 @@ fn remapped_download_follows_location_without_remapping_it_again() {
 }
 
 #[test]
-fn failed_alias_reports_dial_target_and_canonical_mirror() {
+fn failed_alias_reports_dial_target_and_main_host_mirror() {
     let upstream = MockUpstream::serve(|_, _| Reply::Close);
     let server = TestServer::start_with_config(&alias_config(""));
     let url = format!(
@@ -148,7 +148,7 @@ fn aliased_concurrent_downloads_share_one_upstream_fetch() {
     assert!(
         wait_until(Duration::from_secs(10), || metric_cell(
             &dashboard(&server),
-            "Late Joiners (coalesced)"
+            "Joiners (coalesced)"
         ) == "1"),
         "the alias request did not join the active download"
     );
@@ -216,7 +216,7 @@ fn aliased_requests_register_one_mirror_row() {
 
 /// A passthrough index answer through the alias host records its origin
 /// under the alias' main host, like a cached index does: aliases resolve
-/// once, in the dispatcher, and every mirror and origin row is canonical.
+/// once, in the dispatcher, and every mirror and origin row is alias-resolved.
 /// A row under the alias host gave the alias a mirror row of its own until
 /// the next restart's alias merge, reconciled as a second cleanup unit of
 /// the shared tree.

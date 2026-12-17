@@ -891,7 +891,7 @@ mod tests {
             cache_layout::CacheEntryKeyRef,
             cache_metadata::{self, UpstreamMetadata},
             cleanup::model::Walk,
-            config::{ClientHost, HttpsUpgradeMode},
+            config::{HttpsUpgradeMode, WireHost},
             database::{Database, OriginRow},
             deb_mirror::OriginFields,
             global_config, test_support,
@@ -905,7 +905,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = NonZero::new(listener.local_addr().unwrap().port());
-        let host = ClientHost::new("127.0.0.1").unwrap();
+        let host = WireHost::new("127.0.0.1").unwrap();
         let (dir, database) = Database::temp().await;
         let mut config = Config::default();
         config.cache_directory = dir.path().to_owned();

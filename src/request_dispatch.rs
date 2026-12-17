@@ -41,7 +41,7 @@ use crate::{
     cache_layout::{self, ClassifyError, ConnectionDetails, MAX_DEBNAME_LEN, StorageError},
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
-    config::{Alias, CacheHost, ClientHost, Config, IpNetOrAddr, resolve_alias_group},
+    config::{Alias, CacheHost, Config, IpNetOrAddr, WireHost, resolve_alias_group},
     deb_mirror::{
         Mirror, is_diff_request_path, is_unsafe_cache_path, is_unsafe_proxy_path,
         normalize_uri_path, parse_request_path,
@@ -74,12 +74,12 @@ pub(crate) enum RejectReason {
     UnsupportedScheme,
     /// Origin-form (web-interface) request from a client outside
     /// `allowed_webif_clients`.
-    UnauthorizedWebUi,
+    UnauthorizedWebif,
     /// Origin-form (web-interface) request whose `Host` names neither an IP
     /// literal, `localhost`, the system hostname nor a `webif_hostnames`
     /// entry: a DNS-rebinding page addressing the daemon under its own name
     /// (see [`crate::web::host_gate`]).
-    MisdirectedWebUi,
+    MisdirectedWebif,
     /// Absolute-form `GET` naming an invalid or zero port.
     InvalidPort,
     /// A `GET` whose request target carries no absolute path: the
@@ -91,7 +91,7 @@ pub(crate) enum RejectReason {
     /// A decoded field failed its allowlist validator
     /// (`valid_mirrorname`, `valid_path_segment`, etc.).
     InvalidValue,
-    /// The simple-proxy gate found `..`/`.` traversal segments or a
+    /// The passthrough gate found `..`/`.` traversal segments or a
     /// control byte in the percent-decoded path, or the cache-route gate an
     /// empty or dot segment or a control byte in the decoded normalized path.
     UnsafePath,
@@ -122,8 +122,8 @@ impl RejectReason {
             | Self::UnknownMethod
             | Self::UnauthorizedClient
             | Self::UnsupportedScheme
-            | Self::UnauthorizedWebUi
-            | Self::MisdirectedWebUi
+            | Self::UnauthorizedWebif
+            | Self::MisdirectedWebif
             | Self::InvalidPort
             | Self::InvalidTarget
             | Self::BadEncoding
@@ -138,11 +138,11 @@ impl RejectReason {
         match self {
             Self::UnsupportedMethod => (StatusCode::METHOD_NOT_ALLOWED, "Method not supported"),
             Self::UnknownMethod => (StatusCode::NOT_IMPLEMENTED, "Method not implemented"),
-            Self::UnauthorizedClient | Self::UnauthorizedWebUi => {
+            Self::UnauthorizedClient | Self::UnauthorizedWebif => {
                 (StatusCode::FORBIDDEN, "Unauthorized client")
             }
             Self::UnsupportedScheme => (StatusCode::BAD_REQUEST, "Unsupported URI scheme"),
-            Self::MisdirectedWebUi => (StatusCode::MISDIRECTED_REQUEST, "Misdirected request"),
+            Self::MisdirectedWebif => (StatusCode::MISDIRECTED_REQUEST, "Misdirected request"),
             Self::InvalidPort => (StatusCode::BAD_REQUEST, "Invalid port"),
             Self::InvalidTarget => (StatusCode::BAD_REQUEST, "Invalid request target"),
             Self::BadEncoding => (StatusCode::BAD_REQUEST, "Unsupported URL encoding"),
@@ -372,9 +372,9 @@ pub(crate) fn preflight_via<'a>(
 /// Where an accepted `GET` is headed.
 #[derive(Debug)]
 pub(crate) enum RequestTarget<'a> {
-    /// Origin-form request (no authority): the local web interface.  The
+    /// Origin-form request (no authority): the web interface.  The
     /// web-interface ACL has passed.
-    WebUi,
+    Webif,
     /// Absolute-form request to a mirror from a client permitted by
     /// `allowed_proxy_clients`.  `host` is the raw authority host, still to
     /// be validated by `permitted_host_cache::authorize_cache_access`;
@@ -424,14 +424,14 @@ pub(crate) fn preflight_target<'a, 'h>(
     let Some(authority) = uri.authority() else {
         let host = host_header();
 
-        // No authority means it's a direct request to the local web interface.
+        // No authority means it's a direct request to the web interface.
         if !client_permitted(acls.webif_clients, client) {
             warn_once_or_info!(
                 "Unauthorized web-interface access by client {client}; returning 403"
             );
-            metrics::AUTHZ_REJECTED_WEBUI.increment();
+            metrics::AUTHZ_REJECTED_WEBIF.increment();
             client_trouble::record(client, Trouble::Unauthorized);
-            return Err(RejectReason::UnauthorizedWebUi);
+            return Err(RejectReason::UnauthorizedWebif);
         }
 
         // DNS rebinding: a browser page that re-pointed its own name at us
@@ -444,11 +444,11 @@ pub(crate) fn preflight_target<'a, 'h>(
                 "Web-interface request from client {client} names the unrecognized host `{}`; returning 421",
                 host.escape_ascii()
             );
-            metrics::AUTHZ_REJECTED_WEBUI_HOST.increment();
+            metrics::AUTHZ_REJECTED_WEBIF_HOST.increment();
             client_trouble::record(client, Trouble::Unauthorized);
-            return Err(RejectReason::MisdirectedWebUi);
+            return Err(RejectReason::MisdirectedWebif);
         }
-        return Ok(RequestTarget::WebUi);
+        return Ok(RequestTarget::Webif);
     };
 
     if !client_permitted(acls.proxy_clients, client) {
@@ -543,17 +543,17 @@ pub(crate) enum DispatchOutcome {
     Passthrough(PassthroughRequest),
 }
 
-/// A request the cache pipeline declined, on its way to a simple proxy.  A
+/// A request the cache pipeline declined, on its way to a relay.  A
 /// sendfile handoff (`HandoffPlan::Passthrough`) carries it to hyper as is.
 #[derive(Debug)]
 pub(crate) struct PassthroughRequest {
     pub(crate) reason: PassthroughReason,
     /// The host the upstream is dialled at: the one the client named, or
     /// the group's main host when `remaps` lists that name.
-    pub(crate) upstream_host: ClientHost,
+    pub(crate) upstream_host: WireHost,
     /// The alias' main host, or the host the client named when it is no
     /// alias: the host a passthrough's `Origin` row is recorded under.
-    pub(crate) canonical_host: ClientHost,
+    pub(crate) main_host: WireHost,
     pub(crate) requested_port: Option<NonZero<u16>>,
     pub(crate) request_received_at: PreciseInstant,
 }
@@ -575,7 +575,7 @@ pub(crate) fn split_query(path_and_query: &str) -> (&str, Option<&str>) {
 /// uncacheables ring.
 pub(crate) fn dispatch_request(
     path_and_query: &str,
-    requested_host: ClientHost,
+    requested_host: WireHost,
     requested_port: Option<NonZero<u16>>,
     client: &ClientInfo,
 ) -> DispatchOutcome {
@@ -611,7 +611,7 @@ pub(crate) fn dispatch_request(
 )]
 fn decide_request(
     path_and_query: &str,
-    requested_host: ClientHost,
+    requested_host: WireHost,
     requested_port: Option<NonZero<u16>>,
     client: &ClientInfo,
     aliases: &[Alias],
@@ -647,11 +647,10 @@ fn decide_request(
     // unless the group is a remap: its main host is dialled as well.
     let alias = resolve_alias_group(aliases, &requested_host);
     let aliased_host = alias.map(|alias| &alias.main);
-    let canonical_host =
-        || aliased_host.map_or_else(|| requested_host.clone(), CacheHost::to_client_host);
+    let main_host = || aliased_host.map_or_else(|| requested_host.clone(), CacheHost::to_wire_host);
     let remapped_host = alias
         .filter(|alias| alias.remap)
-        .map(|alias| alias.main.to_client_host());
+        .map(|alias| alias.main.to_wire_host());
 
     let passthrough_reason: PassthroughReason = match parse_request_path(&normalized) {
         None => {
@@ -712,7 +711,7 @@ fn decide_request(
                     PassthroughReason::FlatBlocked
                 } else {
                     let mirror = Mirror::new(
-                        canonical_host(),
+                        main_host(),
                         requested_port,
                         class.mirror_path,
                         layout.mirror_kind(),
@@ -798,7 +797,7 @@ fn decide_request(
 
     DispatchOutcome::Passthrough(PassthroughRequest {
         reason: passthrough_reason,
-        canonical_host: canonical_host(),
+        main_host: main_host(),
         upstream_host: remapped_host.unwrap_or(requested_host),
         requested_port,
         request_received_at,
@@ -986,7 +985,7 @@ mod tests {
         let uri: Uri = "/".parse().unwrap();
         assert_eq!(
             preflight_target(&uri, || LOCALHOST, &local_client(), &OTHER_HOST_ACLS).unwrap_err(),
-            RejectReason::UnauthorizedWebUi
+            RejectReason::UnauthorizedWebif
         );
         // The proxy-client ACL is not consulted for the web interface once a
         // dedicated webif list is given.
@@ -997,7 +996,7 @@ mod tests {
         };
         assert!(matches!(
             preflight_target(&uri, || LOCALHOST, &local_client(), &webif_only),
-            Ok(RequestTarget::WebUi)
+            Ok(RequestTarget::Webif)
         ));
     }
 
@@ -1012,12 +1011,12 @@ mod tests {
                 &OPEN_ACLS
             )
             .unwrap_err(),
-            RejectReason::MisdirectedWebUi
+            RejectReason::MisdirectedWebif
         );
         // HTTP/1.0 can pass the header gate without a Host field.
         assert!(matches!(
             preflight_target(&uri, || None, &local_client(), &OPEN_ACLS),
-            Ok(RequestTarget::WebUi)
+            Ok(RequestTarget::Webif)
         ));
         assert!(matches!(
             preflight_target(
@@ -1026,7 +1025,7 @@ mod tests {
                 &local_client(),
                 &OPEN_ACLS
             ),
-            Ok(RequestTarget::WebUi)
+            Ok(RequestTarget::Webif)
         ));
         // The client ACL is still decided first.
         assert_eq!(
@@ -1037,7 +1036,7 @@ mod tests {
                 &OTHER_HOST_ACLS
             )
             .unwrap_err(),
-            RejectReason::UnauthorizedWebUi
+            RejectReason::UnauthorizedWebif
         );
         // The proxy path does not look at `Host` at all.
         let uri: Uri = "http://deb.example.com/debian/dists/sid/Release"
@@ -1208,7 +1207,7 @@ mod tests {
             (StatusCode::FORBIDDEN, "Unauthorized client")
         );
         assert_eq!(
-            RejectReason::UnauthorizedWebUi.response_parts(),
+            RejectReason::UnauthorizedWebif.response_parts(),
             (StatusCode::FORBIDDEN, "Unauthorized client")
         );
         assert_eq!(
@@ -1216,7 +1215,7 @@ mod tests {
             (StatusCode::BAD_REQUEST, "Unsupported URI scheme")
         );
         assert_eq!(
-            RejectReason::MisdirectedWebUi.response_parts(),
+            RejectReason::MisdirectedWebif.response_parts(),
             (StatusCode::MISDIRECTED_REQUEST, "Misdirected request")
         );
         assert_eq!(
@@ -1249,8 +1248,8 @@ mod tests {
         );
     }
 
-    fn fake_host() -> ClientHost {
-        ClientHost::new("deb.example.com").unwrap()
+    fn fake_host() -> WireHost {
+        WireHost::new("deb.example.com").unwrap()
     }
 
     fn never_flat_blocked(_: &CacheHost, _: Option<NonZero<u16>>) -> bool {
@@ -1309,8 +1308,8 @@ mod tests {
     #[test]
     fn cache_outcome_resolves_alias_once_and_keeps_the_upstream_host() {
         use crate::config::Alias;
-        let main = ClientHost::new("deb.debian.org").expect("valid host");
-        let alias = ClientHost::new("ftp.ca.debian.org").expect("valid host");
+        let main = WireHost::new("deb.debian.org").expect("valid host");
+        let alias = WireHost::new("ftp.ca.debian.org").expect("valid host");
         let aliases = [Alias {
             main: main.clone().into_cache_host(),
             aliases: vec![alias.clone()],
@@ -1336,19 +1335,19 @@ mod tests {
         assert_eq!(conn_details.upstream_authority(), "ftp.ca.debian.org");
     }
 
-    /// A passthrough's `Origin` row is canonical too: the verdict carries the
+    /// A passthrough's `Origin` row is alias-resolved too: the verdict carries the
     /// alias' main host for it, next to the host the relay dials.
     #[test]
     fn passthrough_outcome_resolves_alias_once_and_keeps_the_upstream_host() {
         use crate::config::Alias;
-        let main = ClientHost::new("deb.debian.org").expect("valid host");
-        let alias = ClientHost::new("ftp.ca.debian.org").expect("valid host");
+        let main = WireHost::new("deb.debian.org").expect("valid host");
+        let alias = WireHost::new("ftp.ca.debian.org").expect("valid host");
         let aliases = [Alias {
             main: main.clone().into_cache_host(),
             aliases: vec![alias.clone()],
             remap: false,
         }];
-        for (host, canonical) in [(&alias, &main), (&main, &main)] {
+        for (host, resolved) in [(&alias, &main), (&main, &main)] {
             let decision = decide_request(
                 "/debian/dists/sid/main/binary-amd64/Packages?x=1",
                 host.clone(),
@@ -1372,18 +1371,18 @@ mod tests {
             let hosts = if let DispatchOutcome::Passthrough(PassthroughRequest {
                 reason: _,
                 upstream_host,
-                canonical_host,
+                main_host,
                 requested_port: _,
                 request_received_at: _,
             }) = decision
             {
-                Some((upstream_host, canonical_host))
+                Some((upstream_host, main_host))
             } else {
                 None
             };
-            let (upstream_host, canonical_host) = hosts.expect("asserted above");
+            let (upstream_host, main_host) = hosts.expect("asserted above");
             assert_eq!(&upstream_host, host);
-            assert_eq!(&canonical_host, canonical);
+            assert_eq!(&main_host, resolved);
         }
     }
 
@@ -1392,8 +1391,8 @@ mod tests {
     #[test]
     fn remapped_alias_is_fetched_from_the_main_host() {
         use crate::config::Alias;
-        let main = ClientHost::new("deb.debian.org").expect("valid host");
-        let alias = ClientHost::new("debian.internal").expect("valid host");
+        let main = WireHost::new("deb.debian.org").expect("valid host");
+        let alias = WireHost::new("debian.internal").expect("valid host");
         let aliases = [Alias {
             main: main.clone().into_cache_host(),
             aliases: vec![alias.clone()],
@@ -1425,7 +1424,7 @@ mod tests {
         }
         .expect("a query string is passed through");
         assert_eq!(passthrough.upstream_host, main);
-        assert_eq!(passthrough.canonical_host, main);
+        assert_eq!(passthrough.main_host, main);
     }
 
     #[derive(Debug, PartialEq, Eq)]

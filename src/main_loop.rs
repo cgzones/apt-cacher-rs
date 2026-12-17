@@ -79,13 +79,13 @@ fn log_shutdown_summary(signal: &str, active_downloads: &ActiveDownloads) {
         metrics::BYTES_SERVED_SPLICE.get(),
         metrics::BYTES_SERVED_COPY.get(),
         metrics::BYTES_SERVED_CHANNEL.get(),
-        metrics::BYTES_SERVED_PASSTHROUGH.get(),
+        metrics::BYTES_SERVED_RELAY.get(),
     ]
     .into_iter()
     .fold(0u64, u64::saturating_add);
 
     info!(
-        "{signal} shutdown summary after {}: {} requests, {} fully served, {} cache hits, {} misses, {} served to clients, {} fetched upstream; dropping {} client connections, {} client downloads, {} upstream downloads",
+        "{signal} shutdown summary after {}: {} requests, {} fully served, {} cache hits, {} misses, {} served to clients, {} fetched upstream; dropping {} client connections, {} deliveries, {} upstream downloads",
         HumanFmt::Time(uptime),
         metrics::REQUESTS_TOTAL.get(),
         metrics::SERVED_TOTAL.get(),
@@ -94,7 +94,7 @@ fn log_shutdown_summary(signal: &str, active_downloads: &ActiveDownloads) {
         HumanFmt::Size(bytes_served),
         HumanFmt::Size(metrics::BYTES_DOWNLOADED_UPSTREAM.get()),
         client_counter::connected_clients(),
-        client_counter::active_client_downloads(),
+        client_counter::active_client_deliveries(),
         active_downloads.len(),
     );
 }
@@ -176,7 +176,7 @@ pub(crate) async fn main_loop(
 
     // Fold mirror rows an earlier version wrote under an alias host into
     // their main row before anything reads them: the startup scan, the
-    // flat blocklist and cleanup all key on the canonical host.
+    // flat blocklist and cleanup all key on the main host.
     match database.merge_alias_rows(&config.aliases).await {
         Ok(0) => {}
         Ok(merged) => {

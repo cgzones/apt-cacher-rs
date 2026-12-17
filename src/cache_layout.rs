@@ -62,7 +62,7 @@ use tracing::trace;
 use crate::{
     cache_paths::{CachePath, CachePaths, MirrorSite},
     client_info::ClientInfo,
-    config::ClientHost,
+    config::WireHost,
     database_task::{DatabaseCommand, send_db_command_nonblocking},
     deb_mirror::{
         DistsScope, FlatKind, Mirror, MirrorKind, Origin, OriginFields, OriginSighting,
@@ -233,8 +233,9 @@ pub(crate) enum LookupOutcome {
     Miss(MissReason),
 }
 
-/// Why a lookup could not use a complete cached file. In-flight attachment
-/// happens before disk inspection, so it must not claim the file is absent.
+/// Why a lookup could not use a complete cached file. Joining an in-flight
+/// download happens before disk inspection, so it must not claim the file is
+/// absent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissReason {
     Absent,
@@ -391,7 +392,7 @@ pub(crate) struct ConnectionDetails {
     /// Monotonic instant the client request was parsed - origin of the
     /// `in <time>` total-proxy-time figure in download/serve logs.
     pub(crate) request_received_at: PreciseInstant,
-    /// The canonical mirror: alias-resolved once in
+    /// The alias-resolved mirror: resolved once in
     /// `request_dispatch::decide_request`, so the active-downloads key, the
     /// on-disk site, the DB rows and the logs all name the alias' main host.
     pub(crate) mirror: Mirror,
@@ -400,10 +401,10 @@ pub(crate) struct ConnectionDetails {
     /// unifies the cache identity), or the main host of its group when
     /// `remaps` lists that name.  Equal to `mirror.host()` unless an alias
     /// of a plain `aliases` group matched.
-    pub(crate) upstream_host: ClientHost,
+    pub(crate) upstream_host: WireHost,
     /// The host the client named when `remaps` lists it: neither the cache
     /// identity nor the dial carries it, so only the log lines keep it.
-    pub(crate) remapped_from: Option<ClientHost>,
+    pub(crate) remapped_from: Option<WireHost>,
     pub(crate) debname: String,
     pub(crate) resource_kind: ResourceKind,
     /// The `Origin` this request would register, for real-arch index
@@ -541,7 +542,7 @@ impl ConnectionDetails {
         self.upstream_host.format_authority(self.mirror.port())
     }
 
-    /// Dial the upstream host while retaining the canonical cache identity.
+    /// Dial the upstream host while retaining the alias-resolved cache identity.
     #[cfg(feature = "splice")]
     #[must_use]
     pub(crate) fn upstream_endpoint(&self) -> crate::splice::UpstreamEndpoint<'_> {
@@ -553,7 +554,7 @@ impl ConnectionDetails {
 
     /// Log suffix naming the alias the client used (` via alias host X`,
     /// or ` (remapped from X)` for a name `remaps` lists), empty when the
-    /// request named the canonical host itself.
+    /// request named the main host itself.
     #[must_use]
     pub(crate) const fn alias_suffix(&self) -> AliasSuffix<'_> {
         AliasSuffix(self)
@@ -703,9 +704,9 @@ pub(crate) const fn origin_index_name_len(
     distribution.len() + component.len() + architecture.len() + SEPARATORS + LONGEST_FILENAME.len()
 }
 
-/// The cache debname of a suite's `Release`, `InRelease` or `Release.gpg`.
+/// The cache debname of a distribution's `Release`, `InRelease` or `Release.gpg`.
 /// [`classify_request`] mints it for a request and the startup digest
-/// registration (`integrity::ingest_cached_suite`) to find the cached file:
+/// registration (`integrity::ingest_cached_distribution`) to find the cached file:
 /// if the two disagreed, the pass would find no `Release` and register
 /// nothing.
 #[must_use]
@@ -2151,14 +2152,14 @@ mod tests {
     fn alias_suffix_names_only_an_alias_host() {
         let mut details = crate::test_support::connection_details("foo_1.0_amd64.deb");
         assert_eq!(details.alias_suffix().to_string(), "");
-        details.upstream_host = ClientHost::new("alias.test").unwrap();
+        details.upstream_host = WireHost::new("alias.test").unwrap();
         assert_eq!(
             details.alias_suffix().to_string(),
             " via alias host alias.test"
         );
         // A remap dials the main host and names the client's host instead.
         details.upstream_host = details.mirror.host().clone();
-        details.remapped_from = Some(ClientHost::new("remapped.test").unwrap());
+        details.remapped_from = Some(WireHost::new("remapped.test").unwrap());
         assert_eq!(
             details.alias_suffix().to_string(),
             " (remapped from remapped.test)"

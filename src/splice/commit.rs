@@ -234,7 +234,7 @@ async fn receive_client_report(
 
 impl CommitTail {
     /// Fire-and-forget: the connection task returns to its next request
-    /// while this one commits. A request arriving meanwhile still late-joins
+    /// while this one commits. A request arriving meanwhile still joins
     /// the `Verifying` entry rather than missing the cache -- the entry only
     /// retires inside the commit.
     ///

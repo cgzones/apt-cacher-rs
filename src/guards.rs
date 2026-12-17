@@ -844,7 +844,7 @@ mod tests {
     use crate::{
         active_downloads::ActiveDownloadStatus,
         cache_quota::CacheQuota,
-        config::ClientHost,
+        config::WireHost,
         deb_mirror::MirrorKind,
         partial_claim::{PartialClaim, is_claimed},
         test_support::{
@@ -860,7 +860,7 @@ mod tests {
     fn key_on(host: &str, debname: &str) -> CacheEntryKey {
         CacheEntryKey {
             mirror: Mirror::new(
-                ClientHost::new(host).expect("valid host"),
+                WireHost::new(host).expect("valid host"),
                 std::num::NonZero::new(80),
                 "/debian".into(),
                 MirrorKind::Structured,
@@ -1093,11 +1093,7 @@ mod tests {
         let key = key("declined.deb");
         let details = details_for(&key);
         let declined = metrics::DOWNLOADS_DECLINED.get();
-        let status = decline(
-            &active,
-            &key,
-            Declined::Passthrough(http::StatusCode::NOT_FOUND),
-        );
+        let status = decline(&active, &key, Declined::Relay(http::StatusCode::NOT_FOUND));
         // An abort is counted where it is published (`publish_abort`), so the
         // status says none was; `DOWNLOADS_ABORTED` itself is process-wide.
         assert!(matches!(

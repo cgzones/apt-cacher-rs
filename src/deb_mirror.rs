@@ -11,7 +11,7 @@ use crate::{
     cache_layout::{MAX_DEBNAME_LEN, classify_request, origin_index_name_len},
     cache_paths::{MirrorSite, SUBDIR_DISTS, SUBDIR_FLAT_BYHASH, SUBDIR_TMP},
     client_info::ClientInfo,
-    config::{CacheHost, ClientHost},
+    config::{CacheHost, WireHost},
     database::{self, MirrorEntry},
     index_parser::HashAlgo,
 };
@@ -52,7 +52,7 @@ impl MirrorKind {
 
 #[derive(Debug)]
 pub(crate) struct Mirror {
-    host: ClientHost,
+    host: WireHost,
     port: Option<NonZero<u16>>,
     /// Shared like the host's text, so a clone (an active-downloads key, a
     /// DB command, a registry entry) bumps a refcount instead of copying it.
@@ -66,7 +66,7 @@ pub(crate) struct Mirror {
 impl Mirror {
     #[must_use]
     pub(crate) const fn new(
-        host: ClientHost,
+        host: WireHost,
         port: Option<NonZero<u16>>,
         path: Arc<str>,
         kind: MirrorKind,
@@ -110,7 +110,7 @@ impl Mirror {
     }
 
     #[must_use]
-    pub(crate) const fn host(&self) -> &ClientHost {
+    pub(crate) const fn host(&self) -> &WireHost {
         &self.host
     }
 
@@ -125,7 +125,7 @@ impl Mirror {
     }
 
     /// The on-disk identity of this mirror: a plain projection, so callers
-    /// must hold the canonical (alias-resolved) mirror.
+    /// must hold the alias-resolved mirror.
     #[must_use]
     pub(crate) fn site(&self) -> MirrorSite<'_> {
         MirrorSite {
@@ -338,7 +338,7 @@ impl Origin {
     #[must_use]
     pub(crate) fn from_path(
         path: &str,
-        host: ClientHost,
+        host: WireHost,
         port: Option<NonZero<u16>>,
         client: &ClientInfo,
     ) -> Option<Self> {
@@ -364,7 +364,7 @@ pub(crate) trait UriFormat {
 }
 
 fn format_origin_uri(
-    host: &ClientHost,
+    host: &WireHost,
     port: Option<NonZero<u16>>,
     mirror_path: &str,
     dist: &str,
@@ -1212,7 +1212,7 @@ fn derive_nested_paths(mirror_path: &str, host_paths_sorted: &[&str]) -> Vec<Str
 /// The [`derive_nested_paths`] of every row of `mirrors`, in row order: the
 /// paths of the other rows nested inside it, which bound its walks.
 ///
-/// Rows are canonical (alias-resolved at dispatch, legacy rows folded at
+/// Rows are alias-resolved (at dispatch, legacy rows folded at
 /// startup), so the row host *is* the `<cache>/<host>/` tree the per-host
 /// bucket must follow.
 ///
@@ -1413,7 +1413,7 @@ mod tests {
         // URL.
         let origin = Origin::from_path(
             PATH,
-            ClientHost::new("deb.debian.org").unwrap(),
+            WireHost::new("deb.debian.org").unwrap(),
             None,
             &local_client(),
         )
@@ -1434,7 +1434,7 @@ mod tests {
             assert!(
                 Origin::from_path(
                     path,
-                    ClientHost::new("deb.debian.org").unwrap(),
+                    WireHost::new("deb.debian.org").unwrap(),
                     None,
                     &local_client(),
                 )
@@ -1490,7 +1490,7 @@ mod tests {
                 "http://[::1]:8080/debian/dists/sid/main/binary-amd64/Packages",
             ),
         ] {
-            let host = || ClientHost::new(host).unwrap();
+            let host = || WireHost::new(host).unwrap();
             let origin = Origin::from_path(path, host(), port, &local_client()).expect(path);
             assert_eq!(
                 origin,
@@ -2353,7 +2353,7 @@ mod tests {
 
     #[test]
     fn test_origin_from_path_double_slash() {
-        let host = || ClientHost::new("deb.debian.org").unwrap();
+        let host = || WireHost::new("deb.debian.org").unwrap();
 
         // `//` in the mirror path resolves to the same Origin as the
         // un-doubled form thanks to internal normalisation.
@@ -2392,7 +2392,7 @@ mod tests {
     #[test]
     fn pseudo_architectures_mint_no_origin() {
         const DIGEST: &str = "84b902c50d12a499fb2156ca2190ddaa9bb9dd8c7354aaccfc56590318bc0b83";
-        let host = || ClientHost::new("deb.debian.org").unwrap();
+        let host = || WireHost::new("deb.debian.org").unwrap();
         for arch in ["dep11", "i18n", "source"] {
             let path = format!("/debian/dists/sid/main/{arch}/by-hash/SHA256/{DIGEST}");
             assert_eq!(
@@ -2415,7 +2415,7 @@ mod tests {
     #[test]
     fn non_binary_directories_mint_no_origin() {
         const DIGEST: &str = "84b902c50d12a499fb2156ca2190ddaa9bb9dd8c7354aaccfc56590318bc0b83";
-        let host = || ClientHost::new("archive.ubuntu.com").unwrap();
+        let host = || WireHost::new("archive.ubuntu.com").unwrap();
         // `binary-` with an empty suffix names no architecture either.
         for dir in ["cnf", "uefi", "signed", "binary-"] {
             let path = format!("/ubuntu/dists/noble/main/{dir}/by-hash/SHA256/{DIGEST}");
@@ -2429,7 +2429,7 @@ mod tests {
 
     #[test]
     fn test_origin_from_path_byhash_validates_algo_and_digest() {
-        let host = || ClientHost::new("deb.debian.org").unwrap();
+        let host = || WireHost::new("deb.debian.org").unwrap();
 
         // SHA512 with a 128-char hex digest: accepted.
         let sha512_digest = "4f8878062744fae5ff91f1ad0f3efecc760514381bf029d06bdf7023cfc379ba\
@@ -2515,7 +2515,7 @@ mod tests {
 
     #[test]
     fn test_origin_from_path_rejects_trailing_junk() {
-        let host = || ClientHost::new("deb.debian.org").unwrap();
+        let host = || WireHost::new("deb.debian.org").unwrap();
 
         // Trailing non-empty segment after `Packages`: rejected.
         assert_eq!(
@@ -2580,7 +2580,7 @@ mod tests {
     /// host.
     #[test]
     fn test_origin_from_path_validates_like_the_classifier() {
-        let host = || ClientHost::new("deb.debian.org").unwrap();
+        let host = || WireHost::new("deb.debian.org").unwrap();
         let from = |path: &str| Origin::from_path(path, host(), None, &local_client());
 
         for path in [

@@ -374,8 +374,7 @@ impl UpstreamError {
     }
 
     /// Count a failure that ends a transfer: its terminal counter, and its
-    /// fault against `mirror`'s health where the transfer has a canonical
-    /// mirror.
+    /// fault against `mirror`'s health where the transfer has a mirror.
     fn record(&self, mirror: Option<&Mirror>) {
         self.record_terminal();
         if let Some(mirror) = mirror
@@ -395,7 +394,7 @@ impl UpstreamError {
     }
 
     /// End the transfer this failure stops outside any download runner or
-    /// delivery sink (a pass-through relay's connect, a cleanup fetch):
+    /// delivery sink (a passthrough relay's connect, a cleanup fetch):
     /// count it -- against `mirror`'s health too, `None` for a passthrough,
     /// whose path names no mirror -- then log it through `log`, whose
     /// [`Logged`] proves the line was written.
