@@ -10,7 +10,7 @@ use crate::{
     cache_paths::CachePath,
     deb_mirror::Mirror,
     error::ErrorReport,
-    index_parser::{Stanza, StanzaStream, structured_lookup_key},
+    index_parser::{Digest, Stanza, StanzaStream, structured_lookup_key},
     limits::{PackagesCompression, check_packages_file_size, decompressed_limit, packages_reader},
     log_value::Quoted,
     metrics,
@@ -20,7 +20,7 @@ use crate::{
 use super::engine::{SpanClass, UnitStats};
 use super::fetch::FetchedPackages;
 use super::sweep::invalidate_metadata_for;
-use super::verify::{Verdict, verify_cache_file};
+use super::verify::{Verdict, VerificationBatch};
 
 /// How a `Filename:` value from a Packages stanza maps to a key in the
 /// scanned candidate map.
@@ -59,36 +59,26 @@ pub(super) struct ReduceContext<'a> {
     pub(super) keymap: KeyMapper<'a>,
 }
 
-/// Process one stanza: if its `Filename:` value resolves to a candidate
-/// cached file, verify the file content and retain it unless the digest
-/// genuinely mismatches.
-async fn process_stanza(
+/// Retain a referenced candidate and queue it for verification if its stanza
+/// advertises a digest. Only the first matching stanza claims a candidate.
+fn process_stanza(
     stanza: &Stanza,
     file_list: &mut HashMap<OsString, SpanClass>,
+    ctx: &ReduceContext<'_>,
+) -> Option<(CachePath, Digest)> {
+    let lookup_key = ctx.keymap.map(stanza.filename()?)?;
+    file_list.remove(OsStr::new(lookup_key))?;
+    let expected = stanza.chosen_digest()?;
+    Some((ctx.root.join(lookup_key), expected))
+}
+
+async fn apply_verdict(
+    path: &CachePath,
+    expected: &Digest,
+    verdict: Verdict,
     ctx: &mut ReduceContext<'_>,
 ) {
-    let Some(filename) = stanza.filename() else {
-        return;
-    };
-
-    let Some(lookup_key) = ctx.keymap.map(filename) else {
-        return;
-    };
-
-    if file_list.remove(OsStr::new(lookup_key)).is_none() {
-        return;
-    }
-    let Some(expected) = stanza.chosen_digest() else {
-        // Retained without verification; `StanzaStream` already warned about
-        // the digest-less stanza.
-        return;
-    };
-    let path = ctx.root.join(lookup_key);
-
-    // No pre-verify stat: `verify_cache_file` opens the file `O_NOFOLLOW |
-    // O_NONBLOCK` and `fstat`s the descriptor it actually hashed, so it detects
-    // a concurrent type swap itself.
-    match verify_cache_file(path.clone(), expected.clone()).await {
+    match verdict {
         Verdict::Match { identity: _ } => {}
         Verdict::NonRegular => {
             warn!(
@@ -102,10 +92,10 @@ async fn process_stanza(
             warn!(
                 "Cache file {path} failed {} verification (expected {}, computed {}); removing it",
                 expected.algo().as_str(),
-                const_hex::display(&*expected),
+                const_hex::display(expected.as_slice()),
                 const_hex::display(&*computed),
             );
-            if let Err(err) = tokio::fs::remove_file(&path).await {
+            if let Err(err) = tokio::fs::remove_file(path).await {
                 ctx.tally.io_failures += 1;
                 metrics::CACHE_IO_FAILURE.increment();
                 error!(
@@ -113,7 +103,7 @@ async fn process_stanza(
                     ErrorReport(&err)
                 );
             } else {
-                invalidate_metadata_for(&path, ctx.mirror, ctx.layout);
+                invalidate_metadata_for(path, ctx.mirror, ctx.layout);
                 metrics::CLEANUP_CHECKSUM_MISMATCHES.increment();
                 mirror_health::record(ctx.mirror, MirrorFault::Checksum);
                 ctx.tally.record_mismatch(pre_size);
@@ -165,6 +155,9 @@ pub(super) enum ReduceError {
     },
 }
 
+/// Cap on queued paths per mirror and on marker reads per blocking job.
+const VERIFY_BATCH_SIZE: usize = 32;
+
 /// Stream a (possibly compressed) Debian `Packages` file stanza by stanza,
 /// reducing the candidate `file_list` and verifying matched cache files
 /// against the stanza's `SHA256:`/`SHA512:` digest.
@@ -215,19 +208,35 @@ pub(super) async fn reduce_file_list(
         reader,
         Stanza::new().with_source(format!("mirror {} index {filename}", ctx.mirror)),
     );
-    loop {
-        match stanzas.next().await {
-            Ok(Some(stanza)) => {
-                process_stanza(stanza, file_list, ctx).await;
-                if file_list.is_empty() {
-                    return Ok(());
-                }
-            }
-            Ok(None) => return Ok(()),
-            Err(source) => {
-                return Err(ReduceError::Read { filename, source });
-            }
+    let mut checks = Vec::new();
+    let result = loop {
+        let stanza = match stanzas.next().await {
+            Ok(Some(stanza)) => stanza,
+            Ok(None) => break Ok(()),
+            Err(source) => break Err(ReduceError::Read { filename, source }),
+        };
+        if let Some(check) = process_stanza(stanza, file_list, ctx) {
+            checks.push(check);
         }
+        if file_list.is_empty() {
+            break Ok(());
+        }
+        if checks.len() == VERIFY_BATCH_SIZE {
+            verify_batch(std::mem::take(&mut checks), ctx).await;
+        }
+    };
+    // A later decode error must not discard checks from valid stanzas.
+    verify_batch(checks, ctx).await;
+    result
+}
+
+async fn verify_batch(checks: Vec<(CachePath, Digest)>, ctx: &mut ReduceContext<'_>) {
+    if checks.is_empty() {
+        return;
+    }
+    let mut batch = VerificationBatch::new(checks);
+    while let Some((path, expected, verdict)) = batch.next().await {
+        apply_verdict(path, expected, verdict, ctx).await;
     }
 }
 
@@ -280,8 +289,8 @@ mod tests {
         assert_eq!(km.map("arm64/sibling.deb"), None);
     }
 
-    #[tokio::test]
-    async fn process_stanza_flat_prefix_strips_in_subtree_and_drops_siblings() {
+    #[test]
+    fn process_stanza_flat_prefix_strips_in_subtree_and_drops_siblings() {
         // A flat mirror at `apt/amd64` reusing a Packages index fetched at
         // the ancestor `apt/`: `Filename:` values are relative to `apt/`.
         use std::num::NonZero;
@@ -297,7 +306,7 @@ mod tests {
         let mut tally = UnitStats::default();
 
         {
-            let mut ctx = ReduceContext {
+            let ctx = ReduceContext {
                 root: &CachePath::from("/tmp/cache"),
                 mirror: &mirror,
                 layout: CacheLayout::Flat,
@@ -306,7 +315,7 @@ mod tests {
             };
             let mut stanza = Stanza::new();
             stanza.ingest_text("Filename: arm64/sibling.deb\n");
-            process_stanza(&stanza, &mut file_list, &mut ctx).await;
+            assert!(process_stanza(&stanza, &mut file_list, &ctx).is_none());
         }
         assert_eq!(file_list.len(), 2);
         assert!(file_list.contains_key(OsStr::new("pkg.deb")));
@@ -314,7 +323,7 @@ mod tests {
 
         // With no SHA advertised, the stanza retains the file unverified.
         {
-            let mut ctx = ReduceContext {
+            let ctx = ReduceContext {
                 root: &CachePath::from("/tmp/cache"),
                 mirror: &mirror,
                 layout: CacheLayout::Flat,
@@ -323,7 +332,7 @@ mod tests {
             };
             let mut stanza = Stanza::new();
             stanza.ingest_text("Filename: amd64/pkg.deb\n");
-            process_stanza(&stanza, &mut file_list, &mut ctx).await;
+            assert!(process_stanza(&stanza, &mut file_list, &ctx).is_none());
         }
         assert!(!file_list.contains_key(OsStr::new("pkg.deb")));
         assert!(file_list.contains_key(OsStr::new("other.deb")));
@@ -527,6 +536,58 @@ mod tests {
                 "via {via:?}: {result:?}"
             );
             assert!(left.contains_key(OsStr::new("unreferenced.deb")));
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_full_batch_and_pending_mismatches_before_index_error() {
+        use sha2::Digest as _;
+        use std::io::Write as _;
+
+        use crate::index_parser::hex_encode;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let names: Vec<_> = (0..=VERIFY_BATCH_SIZE)
+            .map(|i| format!("pkg{i}.deb"))
+            .collect();
+        let keys: Vec<_> = names
+            .iter()
+            .map(String::as_str)
+            .chain(["unreferenced.deb"])
+            .collect();
+        let digest = hex_encode(&sha2::Sha256::digest(KEPT_DEB));
+        let changed = hex_encode(&sha2::Sha256::digest(b"rebuilt"));
+        let mut original = Vec::new();
+        let mut updated = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            std::fs::write(dir.path().join(name), KEPT_DEB).unwrap();
+            writeln!(original, "Filename: {name}\nSHA256: {digest}\n").unwrap();
+            // The new index changes one digest in the first batch and
+            // another in the partial batch just before the malformed row.
+            let expected = if i == 1 || i == VERIFY_BATCH_SIZE {
+                &changed
+            } else {
+                &digest
+            };
+            writeln!(updated, "Filename: {name}\nSHA256: {expected}\n").unwrap();
+        }
+        let index = index_via(Via::Bytes, PackagesCompression::Raw, original);
+        reduce_keys(index, dir.path(), &keys).await.0.unwrap();
+
+        updated.extend_from_slice(b"Filename: bad\xff.deb\n\n");
+        let index = index_via(Via::Bytes, PackagesCompression::Raw, updated);
+        let (result, left) = reduce_keys(index, dir.path(), &keys).await;
+        assert!(matches!(result, Err(ReduceError::Read { .. })));
+        assert_eq!(
+            left.keys().collect::<Vec<_>>(),
+            [OsStr::new("unreferenced.deb")]
+        );
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                dir.path().join(name).exists(),
+                i != 1 && i != VERIFY_BATCH_SIZE,
+                "{name}"
+            );
         }
     }
 

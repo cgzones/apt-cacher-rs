@@ -1,5 +1,6 @@
 use crate::cache_paths::CachePath;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::fs_open::{
     hint_sequential_read, is_non_regular_errno, nofollow_nonblock_options, release_page_cache,
@@ -39,7 +40,7 @@ enum Opened {
     },
 }
 
-/// The two steps [`verify_cache_file`] runs as separate blocking jobs.
+/// Exercise the same open, marker and hash checks without the async admission gate.
 #[cfg(test)]
 fn verify_file_sync(path: &Path, expected: &Digest) -> Verdict {
     match open_and_check_marker(path, expected) {
@@ -165,17 +166,31 @@ const VERIFY_CONCURRENCY: usize = 3;
 
 static VERIFY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(VERIFY_CONCURRENCY);
 
+impl Opened {
+    /// Hash on the worker that opened the file when possible. A busy
+    /// semaphore leaves the descriptor with the caller to await a slot.
+    fn try_hash(self, path: &Path, expected: &Digest) -> Self {
+        match self {
+            Self::NeedsHash { file, pre_identity } => {
+                if let Ok(_permit) = VERIFY_SLOTS.try_acquire() {
+                    Self::Decided(hash_and_compare(file, path, pre_identity, expected))
+                } else {
+                    Self::NeedsHash { file, pre_identity }
+                }
+            }
+            decided @ Self::Decided(_) => decided,
+        }
+    }
+}
+
 /// Verify the cache file at `path` against `expected`.
 ///
-/// Two blocking jobs: the open and the memoized-marker check run unthrottled
-/// and only a file that must really be hashed takes one of the
-/// [`VERIFY_SLOTS`], so a few cold multi-second hashes never stall other
-/// mirrors' microsecond marker checks. The hash job keeps the descriptor the
-/// first job opened, so its type and identity checks still hold for the file
-/// it reads.
+/// Marker checks run without a hash permit. On a miss the opening worker
+/// hashes immediately if a slot is free. Otherwise the caller waits for a
+/// permit asynchronously and hands the same descriptor to a second worker.
 pub(crate) async fn verify_cache_file(path: CachePath, expected: Digest) -> Verdict {
     let (opened, path, expected) = match tokio::task::spawn_blocking(move || {
-        let opened = open_and_check_marker(&path, &expected);
+        let opened = open_and_check_marker(&path, &expected).try_hash(&path, &expected);
         (opened, path, expected)
     })
     .await
@@ -187,7 +202,72 @@ pub(crate) async fn verify_cache_file(path: CachePath, expected: Digest) -> Verd
         Opened::Decided(verdict) => return verdict,
         Opened::NeedsHash { file, pre_identity } => (file, pre_identity),
     };
+    hash_when_ready(file, path, pre_identity, expected).await
+}
 
+/// Cache files of one index awaiting verification, in stanza order.
+pub(super) struct VerificationBatch {
+    checks: Arc<[(CachePath, Digest)]>,
+    start: usize,
+}
+
+impl VerificationBatch {
+    pub(super) fn new(checks: Vec<(CachePath, Digest)>) -> Self {
+        Self {
+            checks: checks.into(),
+            start: 0,
+        }
+    }
+
+    /// Skip consecutive marker hits in one job. Yield after a hash or other
+    /// non-hit so the caller can settle that file before starting another hash.
+    pub(super) async fn next(&mut self) -> Option<(&CachePath, &Digest, Verdict)> {
+        let start = self.start;
+        if start == self.checks.len() {
+            return None;
+        }
+        let batch = Arc::clone(&self.checks);
+        let next = tokio::task::spawn_blocking(move || {
+            for (i, (path, expected)) in batch.iter().enumerate().skip(start) {
+                let opened = open_and_check_marker(path, expected);
+                if matches!(opened, Opened::Decided(Verdict::Match { .. })) {
+                    continue;
+                }
+                return Some((i, opened.try_hash(path, expected)));
+            }
+            None
+        })
+        .await;
+        let (i, opened) = match next {
+            Ok(Some(next)) => next,
+            Ok(None) => {
+                self.start = self.checks.len();
+                return None;
+            }
+            Err(err) => (
+                start,
+                Opened::Decided(Verdict::IoError(std::io::Error::other(err))),
+            ),
+        };
+        let (path, expected) = &self.checks[i];
+        let verdict = match opened {
+            Opened::Decided(verdict) => verdict,
+            Opened::NeedsHash { file, pre_identity } => {
+                hash_when_ready(file, path.clone(), pre_identity, expected.clone()).await
+            }
+        };
+        self.start = i + 1;
+        Some((path, expected, verdict))
+    }
+}
+
+/// Wait off the blocking pool while keeping the descriptor the marker check opened.
+async fn hash_when_ready(
+    file: std::fs::File,
+    path: CachePath,
+    pre_identity: FileIdentity,
+    expected: Digest,
+) -> Verdict {
     let permit = match VERIFY_SLOTS.acquire().await {
         Ok(permit) => permit,
         // `AcquireError` is a tuple struct with a private field, so the
@@ -218,6 +298,37 @@ mod tests {
 
     fn sha256(digest: &[u8]) -> Digest {
         Digest::from_bytes(HashAlgo::Sha256, digest).expect("matching digest length")
+    }
+
+    #[test]
+    fn verification_waits_off_worker_when_hash_slots_are_full() {
+        use std::task::{Context, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = CachePath::from(dir.path().join("cache.deb"));
+        std::fs::write(&path, b"payload").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let slots = VERIFY_SLOTS
+                .acquire_many(VERIFY_CONCURRENCY.try_into().unwrap())
+                .await
+                .unwrap();
+            let mut batch = VerificationBatch::new(vec![(path, sha256(&[0; 32]))]);
+            let mut verify = Box::pin(batch.next());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(verify.as_mut().poll(&mut cx).is_pending());
+            // The sole worker must be available even while all permits are held.
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(verify.as_mut().poll(&mut cx).is_pending());
+            drop(slots);
+            assert!(matches!(
+                verify.await,
+                Some((_, _, Verdict::Mismatch { .. }))
+            ));
+        });
     }
 
     #[test]
