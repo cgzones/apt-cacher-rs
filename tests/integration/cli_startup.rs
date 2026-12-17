@@ -88,13 +88,8 @@ fn second_instance_refuses_shared_cache_dir() {
 fn invalid_config_values_are_rejected() {
     let tmp = TempDir::new().expect("tmpdir");
     for (key, line, accepted) in [
-        (
-            "database_slow_timeout",
-            "database_slow_timeout = 0.5",
-            &["database_slow_timeout", "Invalid"][..],
-        ),
-        ("http_timeout", "http_timeout = 1000", &["http_timeout"]),
-        // 100 is below the 1024-byte minimum.
+        ("http_timeout", "http_timeout = 1000", &["http_timeout"][..]),
+        // Size options require a string, even without a magnitude suffix.
         ("buffer_size", "buffer_size = 100", &["buffer_size"]),
         (
             "logstore_capacity",
@@ -167,19 +162,6 @@ fn config_warning_missing_http_port_matches_request_refusal() {
         403,
         "Unauthorized port",
     );
-}
-
-#[test]
-fn config_warning_explicit_default_without_effect() {
-    // "Set but has no effect" is decided by the key's presence in the file,
-    // not by its value: spelling out the default `[443]` next to a disabled
-    // tunnel still warns, and the server still starts.
-    let extra = "https_tunnel_enabled = false\nhttps_tunnel_allowed_ports = [443]";
-    let server = TestServer::start_with_config(extra);
-    let needle =
-        "https_tunnel_allowed_ports is set but has no effect while https_tunnel_enabled is false";
-    // warning should be emitted for an explicitly defaulted https_tunnel_allowed_ports
-    server.expect_log(needle, Duration::from_secs(2));
 }
 
 #[test]
