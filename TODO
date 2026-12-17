@@ -28,6 +28,22 @@
   - `std::mem::DropGuard` instead of the function-local guard structs
     (`Stopped` in *src/main.rs*, `Refreshing` in *src/cache_quota.rs*)
 
+* splice backend:
+  - a slow client of a download that resumes a large partial stalls the upstream: `send_resumed_prefix()` sends all
+    it requested of the cached part before the body loop reads on, and demotion only starts there. The unread upstream
+    connection holds its `max_upstream_downloads` slot and can be dropped by the mirror, which fails the download for
+    joiners too.
+    Serve the cached part from a file-serve task while the download continues?
+  - follow permitted redirects of uncached passthroughs, as the hyper backend does? `splice_simple_proxy()`
+    forwards the 3xx, so a proxy-only client needs CONNECT (off by default) for an `https://` target
+    (`follow_redirect()` would have to work without `ConnectionDetails`)
+  - the end of a range that stops before the end of the file can reach the client up to 200 ms late:
+    `splice_proxy()` keeps `TCP_CORK` set until the whole body is downloaded. Uncork once the client's last byte
+    is sent, which the resumed prefix, the body prefix, the body loop or a demoted delivery can do.
+
+* hide the query of a followed redirect's target (signed URLs) in the log lines and failure messages of both
+  backends: at WARN they also reach the web log page. Only splice's relative-Location refusal cuts it today.
+
 # Utils
 
 curl --fail -o /dev/null --proxy 127.0.0.1:3142 http://deb.debian.org/debian/pool/main/f/firefox-esr/firefox-esr_115.9.1esr-1_amd64.deb
