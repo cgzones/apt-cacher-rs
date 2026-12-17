@@ -12,24 +12,6 @@ use crate::{
     sticky, warn_once, warn_once_or_debug,
 };
 
-/// Split one stanza line into its deb822 field name and trimmed value.
-///
-/// **Security**: `None` for a continuation line (leading space or tab). A
-/// package maintainer writes such lines verbatim into a long `Description:`,
-/// so reading `  SHA256: <hex>` there as a field would let any maintainer
-/// override the digest the registry expects for any deb (a persistent
-/// checksum-mismatch denial of service).
-///
-/// Splits bytes: a `Packages` line need be UTF-8 only where a tracked value
-/// is decoded ([`field_text`]).
-fn split_field(line: &[u8]) -> Option<(&[u8], &[u8])> {
-    if matches!(line.first(), Some(b' ' | b'\t')) {
-        return None;
-    }
-    let colon = memchr::memchr(b':', line)?;
-    Some((&line[..colon], line[colon + 1..].trim_ascii()))
-}
-
 /// A tracked field that is not UTF-8 fails the whole index read: a consumer
 /// acting on part of an index (cleanup's reference set) must not mistake it
 /// for the whole. Other fields are never decoded, so a Latin-1
@@ -202,13 +184,20 @@ enum TrackedField {
 }
 
 impl TrackedField {
-    fn from_name(name: &[u8]) -> Option<Self> {
-        match name {
-            b"Filename" => Some(Self::Filename),
-            b"SHA256" => Some(Self::Sha256),
-            b"SHA512" => Some(Self::Sha512),
-            _ => None,
-        }
+    /// Match the whole prefix before trimming or decoding a value. Most
+    /// lines in a Packages index are fields we can skip entirely.
+    ///
+    /// Match only at byte zero: an indented `SHA256:` in a Description
+    /// continuation must never supply a package digest.
+    fn parse_line(line: &[u8]) -> Option<(Self, &[u8])> {
+        let (field, value) = if let Some(value) = line.strip_prefix(b"Filename:") {
+            (Self::Filename, value)
+        } else if let Some(value) = line.strip_prefix(b"SHA256:") {
+            (Self::Sha256, value)
+        } else {
+            (Self::Sha512, line.strip_prefix(b"SHA512:")?)
+        };
+        Some((field, value.trim_ascii()))
     }
 
     const fn as_str(self) -> &'static str {
@@ -305,10 +294,7 @@ impl Stanza {
 
     /// `Err` for a tracked field whose value is not UTF-8, repeated or not.
     fn ingest(&mut self, line: &[u8]) -> io::Result<()> {
-        let Some((name, value)) = split_field(line) else {
-            return Ok(());
-        };
-        let Some(field) = TrackedField::from_name(name) else {
+        let Some((field, value)) = TrackedField::parse_line(line) else {
             return Ok(());
         };
         let value = field_text(value)?;
@@ -427,7 +413,7 @@ impl<R: AsyncBufRead + Unpin> StanzaStream<R> {
                 }
                 Ok(CappedLine::Skipped) => {}
                 Ok(CappedLine::Line(line)) => {
-                    if !line.trim_ascii().is_empty() {
+                    if !line.trim_ascii_start().is_empty() {
                         if let Err(err) = self.stanza.ingest(line) {
                             self.done.set();
                             return Err(err);
@@ -519,7 +505,8 @@ fn release_hash_entries(
             let indented = line.starts_with(' ') || line.starts_with('\t');
             if !indented {
                 let malformed = section.is_some()
-                    && !split_field(line.as_bytes()).is_some_and(|(name, _)| {
+                    && !line.split_once(':').is_some_and(|(name, _)| {
+                        let name = name.as_bytes();
                         !matches!(name.first(), None | Some(b'#' | b'-'))
                             && name.iter().all(u8::is_ascii_graphic)
                     });
@@ -800,8 +787,8 @@ mod tests {
     use super::*;
 
     fn parse_filename_field(line: &str) -> Option<&str> {
-        match split_field(line.as_bytes())? {
-            (b"Filename", value) => filename_value(field_text(value).ok()?).ok(),
+        match TrackedField::parse_line(line.as_bytes())? {
+            (TrackedField::Filename, value) => filename_value(field_text(value).ok()?).ok(),
             _ => None,
         }
     }
@@ -843,6 +830,8 @@ mod tests {
     #[test]
     fn parse_filename_field_skips_other_keys() {
         assert_eq!(parse_filename_field("Package: stub\n"), None);
+        assert_eq!(parse_filename_field("Filename-Old: pool/a.deb\n"), None);
+        assert_eq!(parse_filename_field("Filename : pool/a.deb\n"), None);
         assert_eq!(parse_filename_field("\n"), None);
         assert_eq!(parse_filename_field(""), None);
     }
