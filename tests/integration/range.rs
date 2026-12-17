@@ -170,6 +170,7 @@ fn unsatisfiable_ranges_return_416() {
     ] {
         let resp = get_with_header(&server, url, "Range", range);
         assert_eq!(resp.status(), 416, "{label}");
+        assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs", "{label}");
         // `ResponseHead::range_not_satisfiable` is an `Error` head: the
         // unsatisfied-range form of `Content-Range` (RFC 9110 section
         // 14.4), `Server`, and an empty body.

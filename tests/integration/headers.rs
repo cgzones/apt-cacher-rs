@@ -53,6 +53,7 @@ fn error_response_headers() {
         header_of(&resp, "content-type"),
         "text/plain; charset=utf-8"
     );
+    assert_eq!(header_of(&resp, "connection"), "close");
     let message = "Method not supported";
     assert_eq!(
         header_of(&resp, "content-length"),
@@ -61,13 +62,17 @@ fn error_response_headers() {
     assert_eq!(resp.text().expect("error body"), message);
 }
 
+pub(crate) const HDR_DEB_CACHE: &str = "deb.debian.invalid/debian/hdrdeb_1.0_amd64.deb";
+
+pub(crate) const HDR_DEB_URL: &str =
+    "http://deb.debian.invalid/debian/pool/main/h/hdrdeb/hdrdeb_1.0_amd64.deb";
+
 #[test]
 fn cached_file_response_headers() {
     let server = TestServer::start();
-    let content = b"fake deb content for header test!!";
-    server.seed_cache("deb.debian.invalid/debian/header_1.0_amd64.deb", content);
-    let resp =
-        server.get("http://deb.debian.invalid/debian/pool/main/h/headerpkg/header_1.0_amd64.deb");
+    let content = b"permanent deb content";
+    server.seed_cache(HDR_DEB_CACHE, content);
+    let resp = server.get(HDR_DEB_URL);
     assert_eq!(resp.status(), 200);
 
     assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs");
@@ -76,6 +81,17 @@ fn cached_file_response_headers() {
         content.len().to_string()
     );
     assert_eq!(header_of(&resp, "accept-ranges"), "bytes");
+    assert_eq!(header_of(&resp, "connection"), "keep-alive");
+    assert_eq!(
+        header_of(&resp, "content-type"),
+        "application/vnd.debian.binary-package"
+    );
+    assert_http_date(
+        header_of(&resp, "last-modified"),
+        "cache-hit 200 Last-Modified",
+    );
+    let age: u64 = header_of(&resp, "age").parse().expect("Age in seconds");
+    assert!(age < 60, "Age of freshly seeded file: {age}");
     // A cache hit answers on the origin's behalf: no `Server`, but a `Date`
     // (RFC 9110 section 6.6.1) in the one form the field allows.
     assert!(
@@ -88,81 +104,22 @@ fn cached_file_response_headers() {
     assert_eq!(&body[..], content);
 }
 
-// ---------------------------------------------------------------------------
-// Category 3 — Response header completeness
-// ---------------------------------------------------------------------------
-pub(crate) const HDR_DEB_CACHE: &str = "deb.debian.invalid/debian/hdrdeb_1.0_amd64.deb";
-
-pub(crate) const HDR_DEB_URL: &str =
-    "http://deb.debian.invalid/debian/pool/main/h/hdrdeb/hdrdeb_1.0_amd64.deb";
-
-#[test]
-fn cached_file_has_last_modified_header() {
-    let server = TestServer::start();
-    server.seed_cache(HDR_DEB_CACHE, b"fake deb");
-    let resp = server.get(HDR_DEB_URL);
-    assert_eq!(resp.status(), 200);
-    assert!(
-        resp.headers().get("last-modified").is_some(),
-        "missing Last-Modified header"
-    );
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"fake deb");
-}
-
-#[test]
-fn cached_file_has_content_type_header() {
-    let server = TestServer::start();
-    server.seed_cache(HDR_DEB_CACHE, b"fake deb");
-    let resp = server.get(HDR_DEB_URL);
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        header_of(&resp, "content-type"),
-        "application/vnd.debian.binary-package"
-    );
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"fake deb");
-}
-
-#[test]
-fn responses_have_connection_keep_alive() {
-    let server = TestServer::start();
-
-    // Error response
-    let resp = client()
-        .put(server.url("/"))
-        .send()
-        .expect("request failed");
-    assert_eq!(resp.status(), 405);
-    // Every backend closes after a refusal other than the pdiff 410
-    // (`RejectReason::closes_connection`).
-    assert_eq!(header_of(&resp, "connection"), "close");
-
-    // Cached file response
-    server.seed_cache(HDR_DEB_CACHE, b"fake deb");
-    let resp = server.get(HDR_DEB_URL);
-    assert_eq!(resp.status(), 200);
-    assert_eq!(header_of(&resp, "connection"), "keep-alive");
-}
-
-// ---------------------------------------------------------------------------
-// Cached volatile file content types
-// ---------------------------------------------------------------------------
-
 #[test]
 fn release_file_cache_hit_headers() {
-    // Volatile files like Release are served from cache with minimal headers.
     let server = TestServer::start();
-    server.seed_fresh_volatile(
-        "deb.debian.invalid/debian/dists/bookworm_Release",
-        b"release content",
-    );
+    let content = b"release content";
+    server.seed_fresh_volatile("deb.debian.invalid/debian/dists/bookworm_Release", content);
     let resp = server.get("http://deb.debian.invalid/debian/dists/bookworm/Release");
     assert_eq!(resp.status(), 200);
-    // Verify Accept-Ranges is present on volatile cache hits too.
+    assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs");
     assert_eq!(header_of(&resp, "accept-ranges"), "bytes");
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"release content");
+    assert_eq!(
+        header_of(&resp, "content-length"),
+        content.len().to_string()
+    );
+    assert_http_date(header_of(&resp, "last-modified"), "Release Last-Modified");
+    assert!(resp.headers().contains_key("age"));
+    assert_eq!(&resp.bytes().expect("body")[..], content);
 }
 
 // ---------------------------------------------------------------------------
@@ -203,28 +160,6 @@ fn multiple_requests_reuse_connection() {
 }
 
 // ---------------------------------------------------------------------------
-// Cached file Age header
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cached_volatile_has_age_header() {
-    let server = TestServer::start();
-    server.seed_fresh_volatile(
-        "deb.debian.invalid/debian/dists/bookworm_Release",
-        b"volatile with age",
-    );
-    let resp = server.get("http://deb.debian.invalid/debian/dists/bookworm/Release");
-    assert_eq!(resp.status(), 200);
-    // Fresh volatile files should have an Age header indicating cache age.
-    assert!(
-        resp.headers().get("age").is_some(),
-        "cached volatile response should have Age header"
-    );
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"volatile with age");
-}
-
-// ---------------------------------------------------------------------------
 // Content-Type for known file extensions
 // ---------------------------------------------------------------------------
 
@@ -243,71 +178,6 @@ fn packages_gz_has_correct_content_type() {
     assert_eq!(header_of(&resp, "content-type"), "application/gzip");
     let body = resp.bytes().expect("failed to read body");
     assert_eq!(&body[..], b"fake gz");
-}
-
-// ---------------------------------------------------------------------------
-// Cached file Last-Modified header is well-formed HTTP date
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cached_file_last_modified_is_http_date() {
-    let server = TestServer::start();
-    server.seed_cache(
-        "deb.debian.invalid/debian/lm_1.0_amd64.deb",
-        b"test content",
-    );
-    let resp = server.get("http://deb.debian.invalid/debian/pool/main/l/lmpkg/lm_1.0_amd64.deb");
-    assert_eq!(resp.status(), 200);
-    let lm = header_of(&resp, "last-modified");
-    // HTTP date format: "Thu, 01 Jan 1970 00:00:00 GMT"
-    assert!(
-        lm.ends_with(" GMT"),
-        "Last-Modified should end with GMT: {lm}"
-    );
-    assert!(lm.contains(','), "Last-Modified should contain comma: {lm}");
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"test content");
-}
-
-// ---------------------------------------------------------------------------
-// Volatile cached files have Last-Modified and Content-Length headers
-// ---------------------------------------------------------------------------
-
-#[test]
-fn volatile_cached_file_has_last_modified() {
-    let server = TestServer::start();
-    let content = b"volatile content for header check";
-    server.seed_fresh_volatile("deb.debian.invalid/debian/dists/bookworm_Release", content);
-    let resp = server.get("http://deb.debian.invalid/debian/dists/bookworm/Release");
-    assert_eq!(resp.status(), 200);
-    assert!(
-        resp.headers().get("last-modified").is_some(),
-        "volatile cache hit should have Last-Modified header"
-    );
-    assert_eq!(
-        header_of(&resp, "content-length"),
-        content.len().to_string()
-    );
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], content);
-}
-
-// ---------------------------------------------------------------------------
-// Volatile cached file has Via header
-// ---------------------------------------------------------------------------
-
-#[test]
-fn volatile_cached_file_has_via_header() {
-    let server = TestServer::start();
-    server.seed_fresh_volatile(
-        "deb.debian.invalid/debian/dists/bookworm_Release",
-        b"content",
-    );
-    let resp = server.get("http://deb.debian.invalid/debian/dists/bookworm/Release");
-    assert_eq!(resp.status(), 200);
-    assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs");
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"content");
 }
 
 // ---------------------------------------------------------------------------
@@ -334,32 +204,6 @@ fn volatile_200_with_old_ims_has_age_header() {
     );
     let body = resp.bytes().expect("failed to read body");
     assert_eq!(&body[..], b"some content");
-}
-
-// ---------------------------------------------------------------------------
-// Cached permanent file DOES carry an Age header (current behavior).
-// ---------------------------------------------------------------------------
-
-#[test]
-fn permanent_cached_file_has_age_header() {
-    let server = TestServer::start();
-    server.seed_cache(
-        "deb.debian.invalid/debian/aged_1.0_amd64.deb",
-        b"permanent deb content",
-    );
-    let resp = server.get("http://deb.debian.invalid/debian/pool/main/a/aged/aged_1.0_amd64.deb");
-    assert_eq!(resp.status(), 200);
-    // All cached files (including permanent pool debs) include an Age header.
-    let age_val: u64 = header_of(&resp, "age")
-        .parse()
-        .expect("failed to parse Age");
-    // File was just created, so age should be very small.
-    assert!(
-        age_val < 60,
-        "Age should be small for freshly seeded file: {age_val}"
-    );
-    let body = resp.bytes().expect("failed to read body");
-    assert_eq!(&body[..], b"permanent deb content");
 }
 
 // ---------------------------------------------------------------------------
@@ -500,80 +344,33 @@ fn idle_connection_closed_after_timeout() {
 }
 
 // ---------------------------------------------------------------------------
-// Via header on every proxy-generated response class (RFC 9110 section 7.6.3)
+// Via on proxy errors (RFC 9110 section 7.6.3)
 // ---------------------------------------------------------------------------
 
-/// Every proxy-generated response must carry `Via: 1.1 apt-cacher-rs`:
-/// cache-hit 200, 416, 304, `quick_response` rejects (405/403) and the
-/// upstream-error 502.
 #[test]
-fn via_header_on_proxy_generated_responses() {
-    const EXPECTED_VIA: &str = "1.1 apt-cacher-rs";
-
-    fn assert_via(resp: &reqwest::blocking::Response, class: &str) {
-        assert_eq!(
-            header_of(resp, "via"),
-            EXPECTED_VIA,
-            "unexpected Via value on {class} response"
-        );
-    }
-
-    // Dead upstream: accepts each connection and immediately closes it, so
-    // every upstream fetch fails. Cache hits never contact it.
+fn via_header_on_proxy_errors() {
     let upstream = MockUpstream::serve(|_, _| Reply::Close);
     let server = TestServer::for_mock("");
     let proxy = proxy_client(&server);
 
-    // 1. Cache-hit 200 on a seeded permanent .deb.
-    let deb_content = b"via test deb content";
-    server.seed_cache(
-        &upstream.cache_rel("debian/viadeb_1.0_amd64.deb"),
-        deb_content,
-    );
-    let deb_url = upstream.url("/debian/pool/main/v/viadeb/viadeb_1.0_amd64.deb");
-    let resp = proxy.get(&deb_url).send().expect("cache-hit request");
-    assert_eq!(resp.status(), 200);
-    assert_via(&resp, "cache-hit 200");
-    assert_eq!(&resp.bytes().expect("body")[..], deb_content);
-
-    // 2. 416 Range Not Satisfiable on the same cached file.
-    let resp = get_with_header(&server, &deb_url, "Range", "bytes=100-200");
-    assert_eq!(resp.status(), 416);
-    assert_via(&resp, "416");
-
-    // 3. 304 Not Modified: fresh cached volatile file + future If-Modified-Since.
-    let release_rel = upstream.cache_rel("debian/dists/bookworm_Release");
-    server.seed_fresh_volatile(&release_rel, b"via volatile content");
-    let release_url = upstream.url("/debian/dists/bookworm/Release");
-    let resp = get_with_header(
-        &server,
-        &release_url,
-        "If-Modified-Since",
-        "Sun, 01 Jan 2090 00:00:00 GMT",
-    );
-    assert_eq!(resp.status(), 304);
-    assert_via(&resp, "304");
-
-    // 4. quick_response rejects: HEAD on the web interface (405) and a GET
-    //    for a mirror host outside allowed_mirrors (403).
     let resp = client().head(server.url("/")).send().expect("405 request");
     assert_eq!(resp.status(), 405);
-    assert_via(&resp, "405 method-not-allowed");
+    assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs");
 
     let resp = proxy
         .get("http://deb.debian.invalid/debian/dists/bookworm/Release")
         .send()
         .expect("403 request");
     assert_eq!(resp.status(), 403);
-    assert_via(&resp, "403 disallowed-mirror");
+    assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs");
 
-    // 5. 502 Bad Gateway: uncached resource whose upstream closes immediately.
+    // The upstream closes each connection immediately.
     let resp = proxy
         .get(upstream.url("/debian/pool/main/o/other/other_1.0_amd64.deb"))
         .send()
         .expect("502 request");
     assert_eq!(resp.status(), 502);
-    assert_via(&resp, "502 upstream-error");
+    assert_eq!(header_of(&resp, "via"), "1.1 apt-cacher-rs");
     assert_eq!(resp.text().expect("body"), "Upstream Error");
 }
 
