@@ -576,21 +576,20 @@ pub(crate) fn parse_release_checksums<'a>(
     })
 }
 
-/// [`parse_release_checksums`] over the `SHA512:` section too, for a caller
-/// matching a cached file named by either digest (by-hash).
-pub(crate) fn parse_release_digests<'a>(
+/// Like [`parse_release_checksums`], including SHA512 for by-hash files.
+/// Map a validated path to its restore candidate before decoding the
+/// digest, skipping unrelated paths without allocating their digests.
+pub(crate) fn parse_release_digests<'a, T>(
     content: &'a str,
-    mut wanted: impl FnMut(&str) -> bool + 'a,
-) -> impl Iterator<Item = (&'a str, Digest)> + 'a {
+    mut candidate: impl FnMut(&'a str) -> Option<T> + 'a,
+) -> impl Iterator<Item = (T, Digest)> + 'a {
     release_hash_entries(content).filter_map(move |entry| {
-        let Ok((section, hex, path)) = entry else {
-            return None;
-        };
+        let (section, hex, path) = entry.ok()?;
         let path = strip_leading_dot_segments(path);
-        if !is_safe_filename_relpath(path) || !wanted(path) {
+        if !is_safe_filename_relpath(path) {
             return None;
         }
-        Some((path, byhash_digest_for_algo(section, hex)?))
+        Some((candidate(path)?, byhash_digest_for_algo(section, hex)?))
     })
 }
 

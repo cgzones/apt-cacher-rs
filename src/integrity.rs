@@ -1873,6 +1873,25 @@ enum SuitePass {
     Superseded,
 }
 
+/// The requested Packages files in Release order, each tagged with its
+/// scope's position in the restore pass. Ignore unrelated paths before
+/// allocating their digests.
+fn restore_candidates<'a>(
+    content: &'a str,
+    scopes: &[(&str, &str)],
+) -> impl Iterator<Item = ((usize, &'a str), Digest)> + 'a {
+    let directories: HashMap<_, _> = scopes
+        .iter()
+        .enumerate()
+        .map(|(i, &(component, arch))| (format!("{component}/{arch}"), i))
+        .collect();
+    index_parser::parse_release_digests(content, move |path| {
+        let (dir, leaf) = path.rsplit_once('/')?;
+        PackagesCompression::from_filename(leaf)?;
+        Some((*directories.get(dir)?, leaf))
+    })
+}
+
 /// One pass of [`ingest_cached_suite`] over the scopes not yet `restored`,
 /// against the freshest cached `Release` read now.
 #[expect(clippy::too_many_arguments, reason = "one call site, all plain inputs")]
@@ -1936,17 +1955,28 @@ async fn restore_suite(
     // its `Packages` digests may register.
     ingest_awaited(registry, &kind, mirror, &release, buffer_size, None).await;
 
-    'scope: for (done, &(component, architecture)) in restored.iter_mut().zip(scopes) {
+    // Read the listing once. Save candidates encountered ahead of their
+    // scope so both the database order and each scope's file order survive.
+    // Once every scope has a match, leave the rest of the Release unread.
+    let mut listing = restore_candidates(&content, scopes);
+    let mut pending = vec![Vec::new(); scopes.len()];
+    'scope: for (i, (done, &(component, architecture))) in
+        restored.iter_mut().zip(scopes).enumerate()
+    {
         if *done {
             continue;
         }
-        let dir = format!("{component}/{architecture}/");
-        let listed = index_parser::parse_release_digests(&content, |rel| {
-            rel.strip_prefix(dir.as_str())
-                .is_some_and(|leaf| PackagesCompression::from_filename(leaf).is_some())
+        let saved = std::mem::take(&mut pending[i]);
+        let remaining = listing.by_ref().filter_map(|((scope, leaf), digest)| {
+            if scope == i {
+                return Some((leaf, digest));
+            }
+            if scope > i {
+                pending[scope].push((leaf, digest));
+            }
+            None
         });
-        for (rel, digest) in listed {
-            let leaf = rel.rsplit_once('/').map_or(rel, |(_, leaf)| leaf);
+        for (leaf, digest) in saved.into_iter().chain(remaining) {
             let compression = PackagesCompression::from_filename(leaf);
             let by_hash = cache.entry_file(
                 CacheLayout::DistsByHash,
@@ -3606,6 +3636,48 @@ mod tests {
                 "debian/dists/sid/main/binary-amd64/Packages.xz"
             ),
             Some(pkg_sha),
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_preserves_candidates_listed_before_their_scope() {
+        use std::fmt::Write as _;
+
+        use sha2::Digest as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = CachePaths::new(root.path());
+        let mirror = structured_mirror("restore-order.test", "debian");
+        let write = |name: &str, data: &str| {
+            let path = cache.entry_file(CacheLayout::Dists, mirror.site(), Path::new(name));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, data).unwrap();
+        };
+        let mut release = String::from("SHA256:\n");
+        for (arch, byte) in [("arm64", 1u8), ("amd64", 2)] {
+            let packages = format!(
+                "Filename: pool/main/p/pkg/pkg_1_{arch}.deb\nSHA256: {}\n\n",
+                index_parser::hex_encode(&[byte; 32])
+            );
+            write(&format!("sid_main_binary-{arch}_Packages"), &packages);
+            let digest = index_parser::hex_encode(&sha2::Sha256::digest(&packages));
+            writeln!(
+                release,
+                " {digest} {} main/binary-{arch}/Packages",
+                packages.len()
+            )
+            .unwrap();
+        }
+        write("sid_InRelease", &release);
+        let reg = ChecksumRegistry::new(NonZero::new(100).unwrap(), Vec::new());
+        let scopes = [("main", "binary-amd64"), ("main", "binary-arm64")];
+        assert_eq!(
+            ingest_cached_suite(&reg, cache, &mirror, "sid", &scopes, 64 * 1024).await,
+            2
+        );
+        assert_eq!(
+            reg.lookup("restore-order.test", "debian", "pkg_1_arm64.deb"),
+            Some([1; 32])
         );
     }
 
