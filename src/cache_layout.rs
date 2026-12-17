@@ -71,7 +71,6 @@ use crate::{
         valid_mirrorname, valid_path_segment,
     },
     flat_blocklist::path_collides_with_flat_layout,
-    fs_open::RegularCacheFile,
     index_parser::HashAlgo,
     metrics,
     partial_file::PARTIAL_SUFFIX,
@@ -245,6 +244,14 @@ pub(crate) enum MissReason {
     InFlight,
 }
 
+#[cfg(feature = "hyper")]
+impl MissReason {
+    /// Only a stale disk lookup calls for reopening the file after admission.
+    pub(crate) const fn is_stale(self) -> bool {
+        matches!(self, Self::Expired | Self::FutureTimestamp)
+    }
+}
+
 /// Registration result, distinct from the earlier disk lookup.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FetchRole {
@@ -374,41 +381,6 @@ impl Equivalent<CacheEntryKey> for CacheEntryKeyRef<'_> {
             layout: klayout,
         } = key;
         mirror == kmirror && debname == kdebname && layout == *klayout
-    }
-}
-
-/// Verdict of a cache-file lookup that found nothing serveable.
-///
-/// The producer counts the miss ([`ConnectionDetails::count_lookup`]) when
-/// it builds one of these, so a consumer must never count it again.  The
-/// stale copy travels with the verdict so the fetcher can revalidate against
-/// it without a second open/stat.
-#[derive(Debug)]
-// Only the hyper backend revalidates from the carried copy; the splice
-// backend re-opens the file on its own path, so in a splice-only build the
-// verdict is built and dropped unread.
-#[cfg_attr(
-    not(feature = "hyper"),
-    expect(dead_code, reason = "consumed only by hyper_conn::serve_cache_miss")
-)]
-pub(crate) enum CacheMiss {
-    NotFound,
-    /// A volatile copy exists but is older than `VOLATILE_CACHE_MAX_AGE`
-    /// (or its mtime is in the future); revalidate it upstream.
-    StaleVolatile {
-        reason: MissReason,
-        /// Its metadata gives the size and timestamps for quota, renewal
-        /// and serving.
-        file: Box<RegularCacheFile>,
-    },
-}
-
-impl CacheMiss {
-    pub(crate) const fn outcome(&self) -> LookupOutcome {
-        LookupOutcome::Miss(match self {
-            Self::NotFound => MissReason::Absent,
-            Self::StaleVolatile { reason, file: _ } => *reason,
-        })
     }
 }
 

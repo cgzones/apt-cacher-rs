@@ -54,9 +54,7 @@ use crate::{
     },
     build_info::{APP_USER_AGENT, APP_VIA},
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
-    cache_layout::{
-        CacheMiss, CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason,
-    },
+    cache_layout::{CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason},
     cache_metadata::{self, UpstreamMetadata, ValidatorGates, check_upstream_validators},
     cache_paths::CachePath,
     cache_quota::QuotaExceeded,
@@ -1053,7 +1051,7 @@ async fn serve_volatile_file(
         }
     };
 
-    let reason = match check_volatile_hit(&file_path, cached.metadata()) {
+    let miss = match check_volatile_hit(&file_path, cached.metadata()) {
         Ok(()) => {
             // Lookup-site accounting (see `process_cache_request`).
             conn_details.count_lookup(LookupOutcome::Hit);
@@ -1066,11 +1064,8 @@ async fn serve_volatile_file(
 
     // Lookup-site parent refetch bump; dominates the revalidation outcome
     // `serve_new_file` records.
-    let miss = CacheMiss::StaleVolatile {
-        reason,
-        file: Box::new(cached),
-    };
-    conn_details.count_lookup(miss.outcome());
+    drop(cached);
+    conn_details.count_lookup(LookupOutcome::Miss(miss));
 
     serve_cache_miss(conn_details, req, file_path, miss, appstate).await
 }
@@ -1089,37 +1084,34 @@ async fn serve_cache_miss(
     conn_details: ConnectionDetails,
     req: Request<Empty<()>>,
     cache_path: CachePath,
-    miss: CacheMiss,
+    miss: MissReason,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
     loop {
         return match appstate.active_downloads.register(conn_details.key()) {
             Admission::Originator(origination) => {
                 conn_details.count_fetch_role(FetchRole::Originator);
-                if matches!(miss, CacheMiss::NotFound) {
+                if miss == MissReason::Absent {
                     trace!("File {cache_path} not found, serving new version...");
                 }
                 serve_new_file(conn_details, origination, req, miss, cache_path, appstate).await
             }
             Admission::LateJoiner { status } => {
                 conn_details.count_fetch_role(FetchRole::Joiner);
-                match miss {
-                    CacheMiss::NotFound => {
-                        trace!(
-                            "File {} not found, serving in-download version...",
-                            cache_path
-                        );
-                        debug!(
-                            "Serving file {} already in download from mirror {} for client {}...",
-                            conn_details.debname, conn_details.mirror, conn_details.client
-                        );
-                    }
-                    CacheMiss::StaleVolatile { .. } => {
-                        debug!(
-                            "Serving file {} already in cache / download from mirror {} for client {}...",
-                            conn_details.debname, conn_details.mirror, conn_details.client
-                        );
-                    }
+                if miss == MissReason::Absent {
+                    trace!(
+                        "File {} not found, serving in-download version...",
+                        cache_path
+                    );
+                    debug!(
+                        "Serving file {} already in download from mirror {} for client {}...",
+                        conn_details.debname, conn_details.mirror, conn_details.client
+                    );
+                } else {
+                    debug!(
+                        "Serving file {} already in cache / download from mirror {} for client {}...",
+                        conn_details.debname, conn_details.mirror, conn_details.client
+                    );
                 }
                 let joined = await_serveable(&status, &conn_details).await;
                 if let Err(failure) = &joined
@@ -1480,17 +1472,15 @@ fn redirect_permitted(moved_uri: &Uri) -> bool {
 /// Open a stale copy again once the caller owns the resource's
 /// active-downloads entry, behind which no other download can replace it; a
 /// copy gone meanwhile is a plain miss.
-fn reopen_stale(miss: CacheMiss, path: &Path) -> Result<CacheMiss, CacheError> {
-    let CacheMiss::StaleVolatile { reason, file } = miss else {
-        return Ok(CacheMiss::NotFound);
-    };
-    drop(file);
+fn reopen_stale(miss: MissReason, path: &Path) -> Result<Option<RegularCacheFile>, CacheError> {
+    if !miss.is_stale() {
+        return Ok(None);
+    }
     match CacheFile::open_read_inline(path) {
-        Ok(file) => Ok(CacheMiss::StaleVolatile {
-            reason,
-            file: Box::new(file.into_regular_typed(path, "inspect cache file")?),
-        }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(CacheMiss::NotFound),
+        Ok(file) => file
+            .into_regular_typed(path, "inspect cache file")
+            .map(Some),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(CacheError::counted_io("reopen cache file", path, err)),
     }
 }
@@ -1550,7 +1540,7 @@ async fn serve_new_file(
     conn_details: ConnectionDetails,
     origination: Origination,
     req: Request<Empty<()>>,
-    miss: CacheMiss,
+    miss: MissReason,
     cache_path: CachePath,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
@@ -1680,7 +1670,7 @@ async fn serve_new_file_worker(
     ibarrier: &mut InitBarrier,
     status: Arc<StatusCell>,
     req: &Request<Empty<()>>,
-    miss: CacheMiss,
+    miss: MissReason,
     cache_path: CachePath,
     appstate: &AppState,
 ) -> Result<(Settled, Response<ProxyCacheBody>), DownloadFailure> {
@@ -1693,10 +1683,7 @@ async fn serve_new_file_worker(
     // download that committed in between replaced it. Everything below reads
     // the copy at the path now -- its size for the quota, and its validators,
     // which are looked up by key.
-    let cached = match reopen_stale(miss, &cache_path)? {
-        CacheMiss::StaleVolatile { file, .. } => Some(file),
-        CacheMiss::NotFound => None,
-    };
+    let cached = reopen_stale(miss, &cache_path)?;
     let warn_on_override = cached.is_none();
     let prev_file_size = cached.as_ref().map_or(0, |file| file.metadata().len());
 
@@ -1729,7 +1716,11 @@ async fn serve_new_file_worker(
         .map(|file| cache_metadata::store().resolve(&conn_details.key(), file.file(), &cache_path));
     let revalidate = metadata.as_deref();
     let flavor = conn_details.cached_flavor();
-    let mut partial = if flavor == CachedFlavor::Permanent && cached.is_none() {
+    debug_assert!(
+        !miss.is_stale() || flavor == CachedFlavor::Volatile,
+        "only volatile files can require revalidation"
+    );
+    let mut partial = if flavor == CachedFlavor::Permanent {
         partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::Unprefixed).await?
     } else {
         partial_file::PartialDownload::Scratch
@@ -2163,7 +2154,7 @@ pub(crate) async fn process_cache_request(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             conn_details.count_lookup(LookupOutcome::Miss(MissReason::Absent));
 
-            serve_cache_miss(conn_details, req, cache_path, CacheMiss::NotFound, appstate).await
+            serve_cache_miss(conn_details, req, cache_path, MissReason::Absent, appstate).await
         }
         Err(err) => {
             // A symlink or directory at the path is a non-regular entry.
@@ -2296,7 +2287,7 @@ pub(crate) enum HandoffPlan {
     CacheMiss {
         conn_details: ConnectionDetails,
         cache_path: CachePath,
-        miss: CacheMiss,
+        miss: MissReason,
     },
     /// Dispatch routed through the cache pipeline and sendfile attached to a
     /// download already in flight, but cannot frame the response itself
@@ -3555,43 +3546,25 @@ mod tests {
     /// replaced by a download that committed in between.
     #[test]
     fn a_stale_copy_is_reopened_once_the_entry_is_owned() {
-        use super::{CacheMiss, reopen_stale};
+        use super::reopen_stale;
         use crate::cache_layout::MissReason;
         use std::os::unix::fs::MetadataExt as _;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("InRelease");
-        let stale = |path: &std::path::Path| CacheMiss::StaleVolatile {
-            reason: MissReason::Expired,
-            file: Box::new(
-                super::CacheFile::open_read_inline(path)
-                    .unwrap()
-                    .into_regular(path)
-                    .map_err(|super::CacheAccessFailure(_)| ())
-                    .unwrap(),
-            ),
-        };
+        let miss = MissReason::Expired;
         std::fs::write(&path, b"old").unwrap();
-        let miss = stale(&path);
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, b"newer").unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"newer").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
         let current = std::fs::metadata(&path).unwrap().ino();
-        let reopened = reopen_stale(miss, &path).unwrap();
-        assert!(
-            matches!(&reopened, CacheMiss::StaleVolatile { reason: _, file }
-                if file.metadata().ino() == current && file.metadata().len() == 5),
-            "the copy at the path, not the one opened earlier"
-        );
+        let reopened = reopen_stale(miss, &path).unwrap().unwrap();
+        assert_eq!(reopened.metadata().ino(), current);
+        assert_eq!(reopened.metadata().len(), 5);
+        assert!(reopen_stale(MissReason::Absent, &path).unwrap().is_none());
 
         std::fs::remove_file(&path).unwrap();
-        assert!(matches!(
-            reopen_stale(reopened, &path),
-            Ok(CacheMiss::NotFound)
-        ));
-        assert!(matches!(
-            reopen_stale(CacheMiss::NotFound, &path),
-            Ok(CacheMiss::NotFound)
-        ));
+        assert!(reopen_stale(miss, &path).unwrap().is_none());
     }
 
     #[tokio::test]

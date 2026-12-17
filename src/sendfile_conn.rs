@@ -12,7 +12,7 @@
 //! buffered bytes are prepended to hyper's stream and hyper serves every
 //! later request.  Every `NotApplicable` site builds the plan variant
 //! matching what it has already run and accounted for; the accounting rules
-//! are on `HandoffPlan` and `cache_layout::CacheMiss`.
+//! are on `HandoffPlan`.
 
 use std::{
     io::ErrorKind,
@@ -59,10 +59,8 @@ use crate::{
     },
     build_info::APP_NAME,
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
-    cache_layout::{
-        CacheMiss, CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason,
-    },
-    cache_metadata::{self},
+    cache_layout::{CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason},
+    cache_metadata,
     cache_paths::CachePath,
     client_counter,
     client_info::ClientInfo,
@@ -132,18 +130,6 @@ const MIN_HEADER_READ_ROOM: usize = INITIAL_HEADER_SIZE / 2;
 /// Matches hyper's default.
 const MAX_HEADERS: usize = 100;
 
-// The large variant is the `CacheMiss` handoff plan, which exists only
-// without splice; `expect` is an error when unfulfilled, so the gate must
-// match exactly.
-#[cfg_attr(
-    all(feature = "hyper", not(feature = "splice")),
-    expect(
-        clippy::large_enum_variant,
-        reason = "transient value: returned by try_sendfile_request and matched once by the \
-                  connection loop, never stored or collected; boxing the handoff plan would \
-                  add a heap alloc per default-build cache miss"
-    )
-)]
 enum ZeroCopyResult {
     Served(ConnectionAction),
 
@@ -1106,7 +1092,7 @@ async fn try_sendfile_request(
         let file = match CacheFile::open_read_inline(&cache_path) {
             Ok(f) => f,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                break 'cache_lookup Err(CacheMiss::NotFound);
+                break 'cache_lookup Err(MissReason::Absent);
             }
             Err(err) => {
                 // A symlink or directory at the path is a non-regular entry.
@@ -1145,10 +1131,7 @@ async fn try_sendfile_request(
         if volatile {
             // A stale volatile file is a cache miss.
             if let Err(reason) = check_volatile_hit(&cache_path, cached.metadata()) {
-                break 'cache_lookup Err(CacheMiss::StaleVolatile {
-                    reason,
-                    file: Box::new(cached),
-                });
+                break 'cache_lookup Err(reason);
             }
             record_hit();
         }
@@ -1174,14 +1157,11 @@ async fn try_sendfile_request(
 
     // Cache miss or stale volatile file: a permanent file not found is a real
     // cache miss; a volatile file not found or stale is a refetch.
-    conn_details.count_lookup(miss.outcome());
+    conn_details.count_lookup(LookupOutcome::Miss(miss));
 
     #[cfg(feature = "splice")]
     {
         use crate::splice::{SpliceProxyOutcome, splice_proxy};
-
-        // Splice fetches on its own path and re-opens a stale copy itself.
-        drop(miss);
 
         let outcome = splice_proxy(
             conn,
@@ -1237,9 +1217,10 @@ async fn try_sendfile_request(
 
     #[cfg(not(feature = "splice"))]
     {
-        let reason = match miss {
-            CacheMiss::NotFound => "file not found in cache",
-            CacheMiss::StaleVolatile { .. } => "stale volatile file in cache",
+        let reason = if miss.is_stale() {
+            "stale volatile file in cache"
+        } else {
+            "file not found in cache"
         };
         ZeroCopyResult::NotApplicable {
             reason,
