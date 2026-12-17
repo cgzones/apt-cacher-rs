@@ -2500,7 +2500,7 @@ async fn connect_response(
 /// Sendfile runs the shared pre-flight, `authorize_cache_access` and
 /// `dispatch_request`, and - for a `Cache` outcome - the cache lookup or
 /// late-joiner attach, before deciding it cannot answer the request itself.
-/// The plan carries those results so [`pre_process_client_request`] enters
+/// The plan carries those results so [`dispatch_client_request`] enters
 /// the pipeline where sendfile left it, and none of that work or its
 /// accounting repeats.
 ///
@@ -2542,7 +2542,7 @@ pub(crate) enum HandoffPlan {
 }
 
 #[inline]
-async fn pre_process_client_request_wrapper(
+async fn serve_client_request(
     client: ClientInfo,
     req: Request<Incoming>,
     appstate: AppState,
@@ -2563,7 +2563,7 @@ async fn pre_process_client_request_wrapper(
     // hidden TE+CL ambiguity can never reach another request on this socket
     // (RFC 9112 section 6.1). Request bodies are discarded, never forwarded.
     let close = req.headers().contains_key(http::header::TRANSFER_ENCODING);
-    let mut response = pre_process_client_request(client, req, appstate, handoff, upgrades).await;
+    let mut response = dispatch_client_request(client, req, appstate, handoff, upgrades).await;
     if close {
         response
             .headers_mut()
@@ -2599,8 +2599,7 @@ fn strip_request_body(client: ClientInfo, req: Request<Incoming>) -> Request<Emp
             HumanFmt::Size(req.body().size_hint().lower()),
         );
     }
-    let (parts, _body) = req.into_parts();
-    Request::from_parts(parts, Empty::new())
+    req.map(|_body| Empty::new())
 }
 
 /// Entry point for every request hyper serves.  With a [`HandoffPlan`] the
@@ -2608,7 +2607,7 @@ fn strip_request_body(client: ClientInfo, req: Request<Incoming>) -> Request<Emp
 /// (which also bumped `REQUESTS_TOTAL` for it); without one this is the
 /// proxy entry and everything runs here.
 #[must_use]
-async fn pre_process_client_request(
+async fn dispatch_client_request(
     client: ClientInfo,
     req: Request<Incoming>,
     appstate: AppState,
@@ -2617,93 +2616,98 @@ async fn pre_process_client_request(
 ) -> Response<ProxyCacheBody> {
     trace!("Incoming request: {req:?}");
 
-    let handoff_passthrough: Option<PassthroughRequest> = match handoff {
-        #[cfg(not(feature = "splice"))]
-        Some(HandoffPlan::CacheMiss {
-            conn_details,
-            cache_path,
-            miss,
-        }) => {
-            let req = strip_request_body(client, req);
-            return serve_cache_miss(conn_details, req, cache_path, miss, appstate).await;
-        }
-        Some(HandoffPlan::JoinDownload {
-            conn_details,
-            status,
-        }) => {
-            let req = strip_request_body(client, req);
-            debug!(
-                "Serving file {} already in download from mirror {} for client {}...",
-                conn_details.debname, conn_details.mirror, conn_details.client
-            );
-            return serve_downloading_file(conn_details, &req, status, Role::LateJoiner).await;
-        }
-        #[cfg(not(feature = "splice"))]
-        Some(HandoffPlan::Passthrough(passthrough)) => Some(passthrough),
-        None => None,
-    };
-
-    let (req, passthrough) = if let Some(passthrough) = handoff_passthrough {
-        (strip_request_body(client, req), passthrough)
-    } else {
-        metrics::REQUESTS_TOTAL.increment();
-
-        let acls = ClientAcls::new(global_config(), global_webif_hosts());
-
-        match preflight_method(req.method().as_str(), &client, &acls) {
-            Ok(RequestKind::Connect) => {
-                return connect_response(global_config(), client, req.uri(), &upgrades).await;
-            }
-            Ok(RequestKind::Get) => {}
-            Err(reason) => return reject_response(reason),
-        }
-
-        let via_values = req
-            .headers()
-            .get_all(VIA)
-            .iter()
-            .filter_map(|v| v.to_str().ok());
-        if let Err(reason) = preflight_via(via_values, &client) {
-            return reject_response(reason);
-        }
-
-        let (requested_host, requested_port) = match preflight_target(
-            req.uri(),
-            || req.headers().get(HOST).map(HeaderValue::as_bytes),
-            &client,
-            &acls,
-        ) {
-            Ok(RequestTarget::Proxy { host, port }) => (host, port),
-            Ok(RequestTarget::WebUi) => {
-                return serve_web_interface(req.uri(), &appstate)
-                    .await
-                    .into_hyper_response();
-            }
-            Err(reason) => return reject_response(reason),
-        };
-
-        // Closing, like the sendfile backend: a client refused a mirror or
-        // port must not keep its connection to probe further ones.
-        let requested_host = match authorize_cache_access(&client, requested_host, requested_port) {
-            Ok(rh) => rh,
-            Err((status, msg)) => return quick_response_closing(status, msg),
-        };
-
+    if let Some(plan) = handoff {
         let req = strip_request_body(client, req);
-
-        let path_and_query = req
-            .uri()
-            .path_and_query()
-            .map_or_else(|| req.uri().path(), PathAndQuery::as_str);
-        match dispatch_request(path_and_query, requested_host, requested_port, &client) {
-            DispatchOutcome::Cache(conn_details) => {
-                return process_cache_request(conn_details, req, appstate).await;
+        return match plan {
+            #[cfg(not(feature = "splice"))]
+            HandoffPlan::CacheMiss {
+                conn_details,
+                cache_path,
+                miss,
+            } => serve_cache_miss(conn_details, req, cache_path, miss, appstate).await,
+            HandoffPlan::JoinDownload {
+                conn_details,
+                status,
+            } => {
+                debug!(
+                    "Serving file {} already in download from mirror {} for client {}...",
+                    conn_details.debname, conn_details.mirror, conn_details.client
+                );
+                serve_downloading_file(conn_details, &req, status, Role::LateJoiner).await
             }
-            DispatchOutcome::Reject(reason) => return reject_response(reason),
-            DispatchOutcome::Passthrough(passthrough) => (req, passthrough),
+            #[cfg(not(feature = "splice"))]
+            HandoffPlan::Passthrough(passthrough) => {
+                serve_passthrough(client, req, passthrough, &appstate.https_client).await
+            }
+        };
+    }
+
+    metrics::REQUESTS_TOTAL.increment();
+
+    let acls = ClientAcls::new(global_config(), global_webif_hosts());
+
+    match preflight_method(req.method().as_str(), &client, &acls) {
+        Ok(RequestKind::Connect) => {
+            return connect_response(global_config(), client, req.uri(), &upgrades).await;
         }
+        Ok(RequestKind::Get) => {}
+        Err(reason) => return reject_response(reason),
+    }
+
+    let via_values = req
+        .headers()
+        .get_all(VIA)
+        .iter()
+        .filter_map(|v| v.to_str().ok());
+    if let Err(reason) = preflight_via(via_values, &client) {
+        return reject_response(reason);
+    }
+
+    let (requested_host, requested_port) = match preflight_target(
+        req.uri(),
+        || req.headers().get(HOST).map(HeaderValue::as_bytes),
+        &client,
+        &acls,
+    ) {
+        Ok(RequestTarget::Proxy { host, port }) => (host, port),
+        Ok(RequestTarget::WebUi) => {
+            return serve_web_interface(req.uri(), &appstate)
+                .await
+                .into_hyper_response();
+        }
+        Err(reason) => return reject_response(reason),
     };
 
+    // Closing, like the sendfile backend: a client refused a mirror or
+    // port must not keep its connection to probe further ones.
+    let requested_host = match authorize_cache_access(&client, requested_host, requested_port) {
+        Ok(rh) => rh,
+        Err((status, msg)) => return quick_response_closing(status, msg),
+    };
+
+    let req = strip_request_body(client, req);
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map_or_else(|| req.uri().path(), PathAndQuery::as_str);
+    match dispatch_request(path_and_query, requested_host, requested_port, &client) {
+        DispatchOutcome::Cache(conn_details) => {
+            process_cache_request(conn_details, req, appstate).await
+        }
+        DispatchOutcome::Reject(reason) => reject_response(reason),
+        DispatchOutcome::Passthrough(passthrough) => {
+            serve_passthrough(client, req, passthrough, &appstate.https_client).await
+        }
+    }
+}
+
+async fn serve_passthrough(
+    client: ClientInfo,
+    req: Request<Empty<()>>,
+    passthrough: PassthroughRequest,
+    upstream_client: &HttpClient,
+) -> Response<ProxyCacheBody> {
     let PassthroughRequest {
         reason: passthrough_reason,
         upstream_host,
@@ -2711,12 +2715,6 @@ async fn pre_process_client_request(
         requested_port,
         request_received_at: passthrough_request_received_at,
     } = passthrough;
-
-    assert_eq!(req.method(), Method::GET, "Filtered at function start");
-
-    //
-    // Simple proxy (without any caching)
-    //
 
     let Some(relay_slot) =
         passthrough_limiter::admit(global_config().max_passthrough_relays, req.uri(), &client)
@@ -2766,7 +2764,7 @@ async fn pre_process_client_request(
         response: mut fwd_response,
         request_parts: mut parts,
         ..
-    } = match request_with_retry(&appstate.https_client, fwd_request, Traffic::Proxied).await {
+    } = match request_with_retry(upstream_client, fwd_request, Traffic::Proxied).await {
         Ok(exchange) => exchange,
         Err(err) => return upstream_error_response(err),
     };
@@ -2805,16 +2803,13 @@ async fn pre_process_client_request(
             trace!("Redirected request: {redirected_request:?}");
 
             fwd_request_sent = PreciseInstant::now();
-            fwd_response = match request_with_retry(
-                &appstate.https_client,
-                redirected_request,
-                Traffic::Proxied,
-            )
-            .await
-            {
-                Ok(UpstreamExchange { response, .. }) => response,
-                Err(err) => return upstream_error_response(err),
-            };
+            fwd_response =
+                match request_with_retry(upstream_client, redirected_request, Traffic::Proxied)
+                    .await
+                {
+                    Ok(UpstreamExchange { response, .. }) => response,
+                    Err(err) => return upstream_error_response(err),
+                };
 
             trace!("Redirected response: {fwd_response:?}");
         }
@@ -2947,7 +2942,7 @@ pub(crate) async fn handle_hyper_connection<T>(
     let handoff = parking_lot::Mutex::new(handoff);
 
     serve_client_connection(stream, client, global_config(), move |req, upgrades| {
-        pre_process_client_request_wrapper(
+        serve_client_request(
             client,
             req,
             appstate.clone(),
@@ -3072,8 +3067,7 @@ where
             let appstate = appstate.clone();
             let upgrades = Arc::clone(&upgrades);
             Box::pin(async move {
-                let response =
-                    pre_process_client_request_wrapper(client, req, appstate, plan, upgrades).await;
+                let response = serve_client_request(client, req, appstate, plan, upgrades).await;
                 if let Ok(response) = &response {
                     // Ignored when already set: the gated stream admits one
                     // request, so there is no second invocation to record.
