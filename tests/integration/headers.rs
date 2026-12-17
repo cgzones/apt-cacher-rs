@@ -53,13 +53,12 @@ fn error_response_headers() {
         header_of(&resp, "content-type"),
         "text/plain; charset=utf-8"
     );
-    let content_length: usize = header_of(&resp, "content-length")
-        .parse()
-        .expect("failed to parse Content-Length");
-    assert!(
-        content_length > 0,
-        "error response should have non-zero Content-Length"
+    let message = "Method not supported";
+    assert_eq!(
+        header_of(&resp, "content-length"),
+        message.len().to_string()
     );
+    assert_eq!(resp.text().expect("error body"), message);
 }
 
 #[test]

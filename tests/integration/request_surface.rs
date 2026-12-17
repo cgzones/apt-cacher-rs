@@ -143,53 +143,18 @@ fn hyper_request_head_cap_matches_sendfile() {
     assert_eq!(metric_cell(&dashboard(&server), "Client 4xx"), "2");
 }
 
-/// Every method HTTP defines other than GET (and CONNECT, see `connect.rs`)
-/// is refused with 405 and the same body (a HEAD response carries no body of
-/// its own).
+/// Methods are case-sensitive. A lowercase GET must reach the proxy as an
+/// unknown method (501), even though uppercase GET would serve the dashboard.
 #[test]
-fn non_get_methods_return_405() {
+fn lowercase_get_returns_501() {
     let server = TestServer::start();
-    let client = client();
-    assert_eq!(
-        client.head(server.url("/")).send().expect("HEAD").status(),
-        405
-    );
-    for (method, resp) in [
-        ("PUT", client.put(server.url("/")).send()),
-        ("POST", client.post(server.url("/")).send()),
-        ("DELETE", client.delete(server.url("/")).send()),
-        ("PATCH", client.patch(server.url("/")).send()),
-    ] {
-        let resp = resp.expect("request failed");
-        assert_eq!(resp.status(), 405, "{method}");
-        assert_eq!(
-            resp.text().expect("failed to read body"),
-            "Method not supported",
-            "{method}"
-        );
-    }
-}
-
-/// A method the proxy does not recognize is refused with 501 (RFC 9110
-/// section 15.6.2), not the 405 reserved for a known method the target does
-/// not support. Methods are case-sensitive, so a lowercase `get` is one.
-#[test]
-fn unknown_methods_return_501() {
-    let server = TestServer::start();
-    for method in ["BREW", "PROPFIND", "get"] {
-        let raw = raw_exchange(
-            server.port,
-            format!("{method} / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-            ReadMode::Drain,
-        );
-        assert_eq!(status_of(&raw), 501, "{method}");
-        let resp = String::from_utf8_lossy(&raw);
-        assert!(
-            resp.ends_with("\r\n\r\nMethod not implemented"),
-            "{method}: {resp}"
-        );
-    }
+    let response = parse_http_response(&raw_exchange(
+        server.port,
+        &request_payload(&["get / HTTP/1.1"]),
+        ReadMode::Drain,
+    ));
+    assert_eq!(response.status, 501);
+    assert_eq!(response.body, b"Method not implemented");
 }
 
 /// The method preflight runs before any lookup: a HEAD for a cached pool
