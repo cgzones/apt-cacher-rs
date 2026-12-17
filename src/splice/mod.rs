@@ -740,20 +740,31 @@ async fn relay_passthrough(
     upstream: ResponseBody,
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
+    upstream_path: &str,
     upstream_resp: &UpstreamResponse,
     header_buf: &[u8],
     header_end: usize,
 ) -> Result<ConnectionAction, SpliceProxyError> {
-    debug!(
-        "splice proxy: upstream returned {}, forwarding directly",
-        upstream_resp.status_code
-    );
-
     let body_prefix = &header_buf[header_end..];
     if let Err(reason) = upstream_resp.check_relayable(body_prefix.len() as u64) {
         return reject_upstream_response(client, conn_details, reason)
             .await
             .map(|()| client.action);
+    }
+
+    // As in hyper, a 404 is routine: apt probes for optional files.
+    if upstream_resp.status_code == StatusCode::NOT_FOUND {
+        debug!(
+            "splice proxy: request for file {} from mirror {} with path `{upstream_path}` failed with status {}",
+            conn_details.debname, conn_details.mirror, upstream_resp.status_code
+        );
+    } else {
+        warn_once_or_info!(
+            "splice proxy: request for file {} from mirror {} with path `{upstream_path}` failed with status {}; forwarding the response to the client",
+            conn_details.debname,
+            conn_details.mirror,
+            upstream_resp.status_code
+        );
     }
 
     // Nothing has been written to the client yet, so a malformed-header
@@ -1239,6 +1250,7 @@ pub(crate) async fn splice_proxy(
                 upstream,
                 client,
                 conn_details,
+                upstream_path,
                 &upstream_resp,
                 &header_buf,
                 header_end,

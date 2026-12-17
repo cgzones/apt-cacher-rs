@@ -693,7 +693,7 @@ impl UpstreamReader {
             *total += n as u64;
             if *total > *max_bytes as u64 {
                 return Err(UpstreamError::body_limit(format!(
-                    "upstream error response body exceeded {max_bytes} byte cap (size={total} bytes)"
+                    "relayed close-delimited body exceeded {max_bytes} byte cap (size={total} bytes)"
                 )));
             }
         }

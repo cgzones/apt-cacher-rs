@@ -1253,7 +1253,7 @@ fn splice_stalled_client_timeout_does_not_abort_shared_download() {
 /// path claimed would download to a scratch file.
 #[test]
 fn splice_passthrough_relay_releases_the_partial_claim() {
-    const FORWARDED: &str = "splice proxy: upstream returned 404 Not Found, forwarding directly";
+    const FORWARDED: &str = "with path `/debian/pool/main/c/claim/claim_1.0_amd64.deb` failed with status 404 Not Found";
 
     let body = resume_test_body(20_000);
     // The first relay cannot end before the gate opens.

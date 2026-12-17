@@ -1652,6 +1652,28 @@ fn unrelayable_passthrough_head_counts_one_client_status() {
     assert_eq!(metric_cell(&page, "Client 503 Service Unavailable"), "0");
 }
 
+/// A mirror refusing or failing a cached path must be visible without debug
+/// logging; a 404 is routine.
+#[test]
+fn splice_logs_a_relayed_upstream_failure() {
+    const PATH: &str = "/debian/pool/main/g/gone/gone_1.0_amd64.deb";
+
+    for (status, forwarded) in [(403, true), (404, false)] {
+        let upstream = MockUpstream::fixed(ResponseSpec::new(status, &b"no"[..]));
+        let server = TestServer::for_mock("");
+        assert_served_status(&server, upstream.url(PATH), status, "no");
+        server.expect_log(
+            &format!("with path `{PATH}` failed with status {status}"),
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            server.log_has("; forwarding the response to the client"),
+            forwarded,
+            "{status}"
+        );
+    }
+}
+
 /// A cache-path request whose upstream status is relayed uncached ships its
 /// body through `relay_passthrough`, which counts as an active client
 /// download like every other body sent to a client.
