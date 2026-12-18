@@ -1,6 +1,14 @@
 await-holding-invalid-types = [
+    { path = "tokio::sync::watch::Ref", reason = "copy or clone the watched value before awaiting so senders can acquire the write lock" },
+    { path = "tokio::runtime::EnterGuard", reason = "leave the thread-local runtime context before awaiting" },
+    { path = "tracing::subscriber::DefaultGuard", reason = "use tracing::instrument::WithSubscriber to scope the subscriber to each poll" },
     { path = "tracing::span::Entered", reason = "use tracing::Instrument to enter the span only while the future is polled" },
     { path = "tracing::span::EnteredSpan", reason = "use tracing::Instrument to enter the span only while the future is polled" },
+    # Clippy needs the guard definitions in lock_api to match parking_lot's type aliases.
+    { path = "parking_lot::lock_api::MappedMutexGuard", reason = "release the synchronous lock before awaiting" },
+    { path = "parking_lot::lock_api::MappedRwLockReadGuard", reason = "release the synchronous lock before awaiting" },
+    { path = "parking_lot::lock_api::MappedRwLockWriteGuard", reason = "release the synchronous lock before awaiting" },
+    { path = "parking_lot::lock_api::RwLockUpgradableReadGuard", reason = "release the synchronous lock before awaiting" },
 ]
 disallowed-types = [
     { path = "std::collections::HashSet", reason = "prefer faster hash set", replacement = "hashbrown::HashSet" },
