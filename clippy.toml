@@ -18,6 +18,10 @@ disallowed-types = [
     { path = "std::time::Instant", reason = "prefer faster but less accurate coarse version", replacement = "coarsetime::Instant" },
 ]
 disallowed-methods = [
+    { path = "std::hint::unreachable_unchecked", reason = "use unreachable!() or handle the unexpected case" },
+    { path = "std::option::Option::unwrap_unchecked", reason = "handle None or document the invariant with expect" },
+    { path = "std::result::Result::unwrap_unchecked", reason = "handle Err or document the invariant with expect" },
+    { path = "std::result::Result::unwrap_err_unchecked", reason = "handle Ok or document the invariant with expect_err" },
     { path = "std::path::Path::display", reason = "format CachePath directly or use log_path() for borrowed filesystem paths" },
     { path = "std::fs::File::options", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "std::fs::OpenOptions::new", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
@@ -29,6 +33,10 @@ disallowed-methods = [
     { path = "http::Uri::port_u16", reason = "reads an overflowing port such as `:65536` as no port and accepts a signed one such as `:+443`", replacement = "crate::uri_authority::port" },
     { path = "http_body_util::BodyExt::map_frame", reason = "`MapFrame` drops `size_hint`, so hyper loses the relayed `Content-Length`; use a wrapper that forwards it, e.g. `inspect_frame`" },
 ]
+allow-large-stack-frames-in-tests = false
 allow-unwrap-in-tests = true
+enable-raw-pointer-heuristic-for-send = false
 semicolon-inside-block-ignore-singleline = true
 semicolon-outside-block-ignore-multiline = true
+stack-size-threshold = 131_072 # 128 KiB
+warn-unsafe-macro-metavars-in-private-macros = true
