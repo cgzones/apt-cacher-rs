@@ -1908,7 +1908,8 @@ async fn serve_new_file_worker(
                 relay_response(
                     fwd_response,
                     Subject::Relay {
-                        host: conn_details.mirror.format_authority().to_string(),
+                        // What was dialled: an alias, or a redirect's target.
+                        host: endpoint_of(req_uri),
                         path: req_uri.path().to_owned(),
                         client: conn_details.client,
                         request_received_at: conn_details.request_received_at,
@@ -2505,11 +2506,12 @@ async fn serve_passthrough(
         send_db_command(DatabaseCommand::Origin(origin, OriginSighting::Upstream)).await;
     }
 
+    let fetched = redirect.as_ref().unwrap_or(&uri);
     relay_response(
         exchange.response,
         Subject::Relay {
-            host: upstream_authority.into_owned(),
-            path: uri.path().to_owned(),
+            host: endpoint_of(fetched),
+            path: fetched.path().to_owned(),
             client,
             request_received_at: passthrough_request_received_at,
             request_sent: exchange.sent,
@@ -2540,24 +2542,28 @@ fn upstream_uri<'a>(uri: &'a Uri, upstream_authority: &str) -> Cow<'a, Uri> {
     Cow::Owned(Uri::from_parts(parts).expect("valid parts"))
 }
 
-/// Build a `Host` header value matching the authority of the absolute `uri`,
-/// in its canonical spelling (`scheme_cache::canonical_upstream_authority`),
-/// the one `request_with_retry` dials and the splice backend sends.
+/// The endpoint the absolute `uri` is fetched from, as `host[:port]` in its
+/// canonical spelling (`scheme_cache::canonical_upstream_authority`), the one
+/// `request_with_retry` dials and the splice backend sends.
 ///
 /// IPv6 hosts are kept bracketed per RFC 3986 §3.2.2, and any explicit
 /// port but an `http` URI's `:80` is appended.
-fn host_header_from_uri(uri: &Uri) -> HeaderValue {
+fn endpoint_of(uri: &Uri) -> String {
     let auth = uri
         .authority()
         .expect("an upstream URI names its authority");
     let canonical = canonical_upstream_authority(uri);
     let auth = canonical.as_ref().unwrap_or(auth);
     let host = auth.host();
-    let value = match uri_authority::port(auth).expect("validated upstream authority") {
+    match uri_authority::port(auth).expect("validated upstream authority") {
         Some(port) => format!("{host}:{port}"),
         None => host.to_owned(),
-    };
-    HeaderValue::try_from(value).expect("host value is valid")
+    }
+}
+
+/// The `Host` header value for a request to the absolute `uri`.
+fn host_header_from_uri(uri: &Uri) -> HeaderValue {
+    HeaderValue::try_from(endpoint_of(uri)).expect("host value is valid")
 }
 
 /// The body failure hyper erased into `err`'s source chain, if any. Hyper

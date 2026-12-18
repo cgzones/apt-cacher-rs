@@ -921,6 +921,11 @@ fn hyper_passthrough_follows_one_redirect_with_the_target_host() {
     let host = format!("127.0.0.1:{}", target.port());
     assert_eq!(requests[0].header("host"), Some(host.as_str()));
     assert_eq!(last.connection_count(), 0);
+    // The completion line names where the relayed answer came from.
+    server.expect_log(
+        &format!("relay: relayed /next from endpoint {host} for client"),
+        Duration::from_secs(5),
+    );
 }
 
 /// A query makes both index requests passthroughs. Only the direct 200

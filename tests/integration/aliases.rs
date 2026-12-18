@@ -109,6 +109,25 @@ fn failed_alias_reports_dial_target_and_main_host_mirror() {
     );
 }
 
+/// A cached route's relayed 404 names the endpoint dialled: the alias, not
+/// the mirror's main host.
+#[cfg(not(feature = "splice"))]
+#[test]
+fn a_relay_through_an_alias_names_the_dialled_endpoint() {
+    const PATH: &str = "/debian/pool/main/a/alias/alias_1.0_amd64.deb";
+    let upstream = MockUpstream::status(404, b"gone");
+    let server = TestServer::start_with_config(&alias_config(""));
+    let url = format!("http://localhost:{}{PATH}", upstream.port());
+    assert_served_status(&server, &url, 404, b"gone");
+    server.expect_log(
+        &format!(
+            "relay: relayed {PATH} from endpoint localhost:{} for client",
+            upstream.port()
+        ),
+        Duration::from_secs(5),
+    );
+}
+
 /// Two clients fetching the same uncached deb through the two host names
 /// of one alias group share one upstream download: the request via the
 /// alias joins the one via the main host instead of starting a second
