@@ -1,3 +1,7 @@
+await-holding-invalid-types = [
+    { path = "tracing::span::Entered", reason = "use tracing::Instrument to enter the span only while the future is polled" },
+    { path = "tracing::span::EnteredSpan", reason = "use tracing::Instrument to enter the span only while the future is polled" },
+]
 disallowed-types = [
     { path = "std::collections::HashSet", reason = "prefer faster hash set", replacement = "hashbrown::HashSet" },
     { path = "std::collections::HashMap", reason = "prefer faster hash map", replacement = "hashbrown::HashMap" },
