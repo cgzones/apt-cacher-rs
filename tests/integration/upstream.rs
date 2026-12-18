@@ -923,6 +923,41 @@ fn hyper_passthrough_follows_one_redirect_with_the_target_host() {
     assert_eq!(last.connection_count(), 0);
 }
 
+/// A query makes both index requests passthroughs. Only the direct 200
+/// proves that the requested mirror serves the index for that distribution.
+#[cfg(not(feature = "splice"))]
+#[test]
+fn hyper_passthrough_registers_only_direct_index_successes() {
+    let target = MockUpstream::status(200, b"redirected index");
+    let location = target.url("/index");
+    let upstream = MockUpstream::routing(move |req| {
+        if req.path().contains("/redirected/") {
+            ResponseSpec::new(302, b"").header(format!("Location: {location}"))
+        } else {
+            ResponseSpec::new(200, b"direct index")
+        }
+    });
+    let server = TestServer::for_mock("db_batch_flush_interval_secs = 1");
+    let index = |dist: &str| {
+        upstream.url(&format!(
+            "/debian/dists/{dist}/main/binary-amd64/Packages?x=1"
+        ))
+    };
+    assert_served(&server, index("redirected"), b"redirected index");
+    assert_served(&server, index("direct"), b"direct index");
+    server.expect_next_db_flush(Duration::from_secs(10));
+
+    // Both paths also appear in the dashboard's uncached requests.
+    let page = dashboard(&server);
+    let origins = page
+        .split_once("id=\"origins-head\"")
+        .and_then(|(_, rest)| rest.split_once("id=\"clients-head\""))
+        .map(|(section, _)| section)
+        .expect("Origins section");
+    assert!(origins.contains(">direct<"), "{origins}");
+    assert!(!origins.contains(">redirected<"), "{origins}");
+}
+
 #[test]
 fn uncacheable_passthrough_listed_on_dashboard() {
     // An unrecognized resource path is proxied uncached and recorded in the

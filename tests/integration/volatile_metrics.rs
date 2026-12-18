@@ -142,8 +142,12 @@ fn volatile_revalidation_redirect_counts_only_final_response() {
         upstream.url("/debian/dists/sid/Release"),
         b"old index",
     );
-    assert_eq!(upstream.recorded_paths().len(), 1);
-    assert_eq!(target.recorded_paths().len(), 1);
+    for mirror in [&upstream, &target] {
+        assert_eq!(
+            mirror.only_request().header("if-modified-since"),
+            Some(MOCK_LAST_MODIFIED)
+        );
+    }
     let page = dashboard(&server);
     assert_eq!(
         metric_cell(&page, "Revalidations (Last-Modified only)"),
