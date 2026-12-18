@@ -61,6 +61,7 @@ deny = [
 ]
 
 [advisories]
+yanked = "deny"
 ignore = [
     # Keep in sync with .cargo/audit.toml.
 ]
