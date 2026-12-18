@@ -229,8 +229,8 @@ fn a_connect_to_an_ipv6_target_is_tunneled() {
     );
 }
 
-/// An uncached passthrough from an IPv6 mirror is logged with the host in
-/// authority form, port included, in both backends' completion line.
+/// An uncached passthrough from an IPv6 mirror is logged with its endpoint
+/// in authority form, port included, in both backends' completion line.
 #[test]
 fn a_passthrough_names_the_ipv6_host_as_an_authority() {
     let Some(upstream) = ipv6_mock() else {
@@ -240,7 +240,7 @@ fn a_passthrough_names_the_ipv6_host_as_an_authority() {
     assert_served(&server, upstream.url("/debian/README"), DEB_BODY);
     server.expect_log(
         &format!(
-            "relay: relayed /debian/README from host [::1]:{} for client",
+            "relay: relayed /debian/README from endpoint [::1]:{} for client",
             upstream.port()
         ),
         Duration::from_secs(5),

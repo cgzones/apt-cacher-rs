@@ -1061,7 +1061,7 @@ pub(super) fn build_uncacheable_table() -> Section {
     }
 
     let rows = uncacheables.len();
-    let mut table = Table::new("uncacheables", &["Requested Host", "Requested Path"]);
+    let mut table = Table::new("uncacheables", &["Endpoint", "Requested Path"]);
 
     for entry in uncacheables.iter() {
         tr!(

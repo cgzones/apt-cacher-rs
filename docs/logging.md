@@ -103,3 +103,8 @@ standard path. [`Quoted`](../src/log_value.rs) adds delimiters only. Escape
 decoded path segments and raw host header text with `.escape_debug()` so
 control characters cannot create extra log lines. For parsed hosts, use
 the authority form to keep IPv6 addresses and ports unambiguous.
+
+Label a value by what the [glossary](glossary.md) calls it. `host` is a bare
+host. A host printed with its port is an `endpoint` when the line is about
+dialling it, and part of a `mirror` (`host[:port]/path`) when the line is
+about cached content.

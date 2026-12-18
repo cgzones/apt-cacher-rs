@@ -318,7 +318,7 @@ pub(crate) async fn request_with_retry(
     {
         let decision = scheme_cache::resolve(auth.into(), global_config());
         let scheme = decision.fixed_scheme().unwrap_or(Scheme::Https);
-        debug!("Using {scheme} for host {auth} ({decision:?})");
+        debug!("Using {scheme} for endpoint {auth} ({decision:?})");
         parts.uri = with_scheme(parts.uri, scheme)
             .map_err(|err| RequestFailure::invalid_uri(err, original.clone()))?;
         Some(decision)
@@ -338,7 +338,7 @@ pub(crate) async fn request_with_retry(
         let result = send_with_retry(&client, parts, original, decision, traffic, sent).await;
         if let Err(err) = &result {
             debug!(
-                "Failed to initialize scheme cache for host {} in background task:  {}",
+                "Failed to initialize scheme cache for endpoint {} in background task:  {}",
                 err.uri()
                     .authority()
                     .expect("an upgrade probe has an authority"),
@@ -439,12 +439,12 @@ async fn send_with_retry(
         {
             if certificate_rejected {
                 warn_once_or_info!(
-                    "HTTPS certificate of host {auth} failed verification; falling back to plain HTTP (list the host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
+                    "HTTPS certificate of endpoint {auth} failed verification; falling back to plain HTTP (list its host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
                     ErrorReport(&err)
                 );
             } else {
                 debug!(
-                    "Https upgrade failed for host {auth} after {attempt} connection attempts, re-trying with original scheme {orig_scheme:?}..."
+                    "Https upgrade failed for endpoint {auth} after {attempt} connection attempts, re-trying with original scheme {orig_scheme:?}..."
                 );
             }
             parts.uri = original.clone();
@@ -498,14 +498,14 @@ async fn send_with_retry(
                 // Keep a remembered HTTPS scheme so the next request also
                 // refuses to fall back.
                 warn_once_or_info!(
-                    "HTTPS certificate of host {auth} failed verification; not falling back to plain HTTP since {} (list the host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
+                    "HTTPS certificate of endpoint {auth} failed verification; not falling back to plain HTTP since {} (list its host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
                     scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
                 );
             } else if decision == SchemeDecision::CachedHttp
                 && scheme_cache::forget_http(auth.into())
             {
                 warn_once_or_info!(
-                    "Evicted cached HTTP fallback for host {auth} after {attempt} connection attempts. The next request will probe HTTPS"
+                    "Evicted cached HTTP fallback for endpoint {auth} after {attempt} connection attempts. The next request will probe HTTPS"
                 );
             }
         }
@@ -526,7 +526,9 @@ async fn send_with_retry(
         && let Some(scheme) = parts.uri.scheme().and_then(Scheme::from_uri_scheme)
         && scheme_cache::record_success(auth.into(), scheme)
     {
-        debug!("Added cached {scheme} scheme for host {auth}, original scheme was {orig_scheme:?}");
+        debug!(
+            "Added cached {scheme} scheme for endpoint {auth}, original scheme was {orig_scheme:?}"
+        );
     }
 
     // Hyper accepts some Transfer-Encoding lists splice refuses. Apply
@@ -1391,7 +1393,7 @@ fn followed_redirect_location<B>(
     }
     let Some(location) = response.headers().get(LOCATION) else {
         warn_once_or_debug!(
-            "Upstream mirror {source} answered {status} for {what} without a Location header; forwarding the response to the client"
+            "Upstream {source} answered {status} for {what} without a Location header; forwarding the response to the client"
         );
         return None;
     };
@@ -1401,14 +1403,14 @@ fn followed_redirect_location<B>(
         .and_then(|lc_str| lc_str.parse::<Uri>().ok());
     if parsed.is_none() {
         warn_once_or_debug!(
-            "Upstream mirror {source} sent an unparsable Location header {location:?} on {status} for {what}; forwarding the response to the client"
+            "Upstream {source} sent an unparsable Location header {location:?} on {status} for {what}; forwarding the response to the client"
         );
     }
     if let Some(authority) = parsed.as_ref().and_then(Uri::authority)
         && let Err(err) = uri_authority::port(authority)
     {
         warn_once_or_info!(
-            "Upstream mirror {source} sent an invalid redirect port in `{authority}` ({err}) on {status} for {what}; not following the redirect"
+            "Upstream {source} sent an invalid redirect port in `{authority}` ({err}) on {status} for {what}; not following the redirect"
         );
         return None;
     }

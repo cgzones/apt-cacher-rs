@@ -1048,7 +1048,7 @@ async fn try_sendfile_request(
                         err,
                         &client,
                         "relay",
-                        format_args!("{uri_path} from host {}", endpoint.format_authority()),
+                        format_args!("{uri_path} from endpoint {}", endpoint.format_authority()),
                     ),
                 };
             }

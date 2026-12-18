@@ -374,7 +374,7 @@ pub(crate) async fn main_loop(
             Err(err) => {
                 metrics::DB_OPERATION_FAILED.increment();
                 error!(
-                    "Failed to read the mirror list for the scheme-cache warm-up; the scheme cache starts empty and every host's scheme is decided on first use:  {}",
+                    "Failed to read the mirror list for the scheme-cache warm-up; the scheme cache starts empty and every endpoint's scheme is decided on first use:  {}",
                     SqlxErrorReport(&err)
                 );
                 Vec::new()
@@ -419,18 +419,18 @@ pub(crate) async fn main_loop(
                             Ok(UpstreamExchange { response, .. }) => {
                                 if response.status().is_server_error() {
                                     warn!(
-                                        "Scheme-cache warm-up request to host {authority} returned server error {}; ignoring the response, only the connection outcome seeds the scheme cache",
+                                        "Scheme-cache warm-up request to endpoint {authority} returned server error {}; ignoring the response, only the connection outcome seeds the scheme cache",
                                         response.status()
                                     );
                                 } else {
                                     // ignore response, we just care about connection success
                                     trace!(
-                                        "Response for host {authority} of initial scheme cache request:  {response:?}"
+                                        "Response for endpoint {authority} of initial scheme cache request:  {response:?}"
                                     );
                                 }
                             }
                             Err(err) => {
-                                warn!("Failed to query host {authority} to initialize scheme cache; leaving the scheme unresolved:  {}", ErrorReport(&err));
+                                warn!("Failed to query endpoint {authority} to initialize scheme cache; leaving the scheme unresolved:  {}", ErrorReport(&err));
                             }
                         }
                     }

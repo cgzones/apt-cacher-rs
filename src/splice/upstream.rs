@@ -663,7 +663,7 @@ pub(super) async fn connect_upstream(
         }
         if err.certificate_rejected {
             warn_once_or_info!(
-                "splice proxy: HTTPS certificate of host {} failed verification; falling back to plain HTTP (list the host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
+                "splice proxy: HTTPS certificate of endpoint {} failed verification; falling back to plain HTTP (list its host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
                 endpoint.format_authority(),
                 ErrorReport(&err.err)
             );

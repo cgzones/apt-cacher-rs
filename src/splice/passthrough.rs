@@ -234,7 +234,7 @@ pub(crate) async fn splice_passthrough(
     let t_done = PreciseInstant::now();
     let in_time = request_received_at.elapsed();
     info!(
-        "relay: relayed {upstream_path} from host {host_authority} for client {client} in {} ({}, {})",
+        "relay: relayed {upstream_path} from endpoint {host_authority} for client {client} in {} ({}, {})",
         HumanFmt::Time(in_time),
         rate_log::upstream_segment(forwarded, t_done.duration_since(resp.request_sent_at)),
         rate_log::client_segment(forwarded, t_done.duration_since(t_client_first)),

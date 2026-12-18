@@ -224,14 +224,14 @@ impl<B: Body<Error = DeliveryFailure>> Drop for AccountedBody<B> {
                     metrics::SERVED_RELAY.increment();
                     metrics::SERVED_TOTAL.increment();
                     info!(
-                        "relay: relayed {path} from host {host} for client {client} in {} ({}, {})",
+                        "relay: relayed {path} from endpoint {host} for client {client} in {} ({}, {})",
                         HumanFmt::Time(in_time),
                         rate_log::upstream_segment(transferred, request_sent.elapsed()),
                         rate_log::client_segment(transferred, elapsed),
                     );
                 } else {
                     let _reported = error.unwrap_or(DeliveryFailure::Cancelled).conclude(Some(&client), format_args!(
-                        "relay: aborted relay of {path} from host {host} for client {client} in {} ({})",
+                        "relay: aborted relay of {path} from endpoint {host} for client {client} in {} ({})",
                         HumanFmt::Time(in_time),
                         rate_log::client_abort_segment(transferred, elapsed),
                     ));

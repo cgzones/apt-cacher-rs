@@ -158,7 +158,7 @@ fn webif_refuses_a_rebound_host_with_421() {
     }
     // the refusal must be logged
     server.expect_log(
-        "names the unrecognized host `attacker.example`; returning 421",
+        "has the unrecognized Host header `attacker.example`; returning 421",
         Duration::from_secs(2),
     );
     // Only the first refusal warns; the counter keeps every one visible,

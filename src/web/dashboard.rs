@@ -697,9 +697,9 @@ fn build_memory_html(
     store(
         &mut t,
         "Scheme Cache",
-        "The scheme (HTTP or HTTPS) last known good for each upstream host, which https_upgrade_mode consults.",
+        "The scheme (HTTP or HTTPS) last known good for each upstream endpoint, which https_upgrade_mode consults.",
         scheme_cache::footprint(),
-        Some(scheme_cache::SCHEME_CACHE_MAX_HOSTS),
+        Some(scheme_cache::SCHEME_CACHE_MAX_ENDPOINTS),
     );
     store(
         &mut t,

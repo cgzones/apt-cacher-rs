@@ -176,7 +176,7 @@ fn schedule_ingest(
         IngestAdmission::Refused => {
             metrics::INGEST_SKIPPED_QUEUE_FULL.increment();
             warn_once_or_debug!(
-                "Skipping registry ingest of index {} for host {authority} mirror {mirror_path} (ingest queue full); retrying on its next request",
+                "Skipping registry ingest of index {} for mirror {authority}/{mirror_path} (ingest queue full); retrying on its next request",
                 path.log_path(),
             );
             return false;
@@ -368,14 +368,14 @@ fn report_ingest(result: &Result<(), IngestError>, mirror: &Mirror, dest: &Path)
         }
         Err(IngestError::ChangedSinceVerify) => {
             debug!(
-                "Not registering index {} for host {authority} mirror {mirror_path}; it changed or vanished since the startup pass verified it",
+                "Not registering index {} for mirror {authority}/{mirror_path}; it changed or vanished since the startup pass verified it",
                 dest.log_path(),
             );
             Outcome::Retry
         }
         Err(IngestError::Superseded) => {
             debug!(
-                "Not registering the rest of index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of its distribution is registered, or an eviction dropped the distribution's registered dates",
+                "Not registering the rest of index {} for mirror {authority}/{mirror_path}; a newer Release/InRelease of its distribution is registered, or an eviction dropped the distribution's registered dates",
                 dest.log_path(),
             );
             Outcome::Retry
@@ -383,7 +383,7 @@ fn report_ingest(result: &Result<(), IngestError>, mirror: &Mirror, dest: &Path)
         Err(IngestError::Io(err)) if retryable_io(err) => {
             count_index_read_failure(err);
             warn_once_or_debug!(
-                "Failed to ingest index {} for host {authority} mirror {mirror_path}; retrying on its next request:  {}",
+                "Failed to ingest index {} for mirror {authority}/{mirror_path}; retrying on its next request:  {}",
                 dest.log_path(),
                 ErrorReport(err),
             );
@@ -392,7 +392,7 @@ fn report_ingest(result: &Result<(), IngestError>, mirror: &Mirror, dest: &Path)
         Err(IngestError::Io(err)) => {
             metrics::INGEST_FAILED_MARKED.increment();
             warn_once_or_debug!(
-                "Failed to ingest index {} for host {authority} mirror {mirror_path}; not retried until the file changes:  {}",
+                "Failed to ingest index {} for mirror {authority}/{mirror_path}; not retried until the file changes:  {}",
                 dest.log_path(),
                 ErrorReport(err),
             );
@@ -646,7 +646,7 @@ fn package_slot(stanza: &index_parser::Stanza, authority: &str, mirror_path: &st
     let Some(key) = stanza.registry_key() else {
         // Stanza already rejected unsafe names. Only the length gate remains.
         warn_once_or_debug!(
-            "Not registering the digest of a {} byte Filename value from host {authority} mirror {mirror_path}; no cache file can have that name",
+            "Not registering the digest of a {} byte Filename value from mirror {authority}/{mirror_path}; no cache file can have that name",
             filename.len(),
         );
         return None;
@@ -759,7 +759,7 @@ async fn ingest_release_file(
     .collect();
     if !registry.insert_release(authority, mirror_path, release_dir, header.date, &slots) {
         debug!(
-            "Not registering index {} for host {authority} mirror {mirror_path}; a newer Release/InRelease of `{release_dir}` is already registered",
+            "Not registering index {} for mirror {authority}/{mirror_path}; a newer Release/InRelease of `{release_dir}` is already registered",
             path.log_path(),
         );
     }

@@ -17,7 +17,7 @@ fn alias_config(extra: &str) -> String {
     )
 }
 
-/// The client name cannot resolve. Only the main host can reach the mock.
+/// The requested host cannot resolve. Only the main host can reach the mock.
 fn remap_server() -> TestServer {
     TestServer::start_with_config(
         "allowed_mirrors = ['127.0.0.1', 'retired.invalid', 'localhost']\n\

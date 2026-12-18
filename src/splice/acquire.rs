@@ -289,7 +289,7 @@ pub(super) async fn standard_upstream_connect(
                         // scheme stays, as it is what keeps the next request from
                         // falling back (mirroring the hyper backend).
                         warn_once_or_info!(
-                            "splice proxy: HTTPS certificate of host {} failed verification; not falling back to plain HTTP since {} (list the host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
+                            "splice proxy: HTTPS certificate of endpoint {} failed verification; not falling back to plain HTTP since {} (list its host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
                             endpoint.format_authority(),
                             scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
                         );
@@ -297,7 +297,7 @@ pub(super) async fn standard_upstream_connect(
                         && scheme_cache::forget_http(endpoint.into())
                     {
                         warn_once_or_info!(
-                            "splice proxy: evicted cached HTTP fallback for host {} after connect failure. The next request will probe HTTPS",
+                            "splice proxy: evicted cached HTTP fallback for endpoint {} after connect failure. The next request will probe HTTPS",
                             endpoint.format_authority()
                         );
                     }

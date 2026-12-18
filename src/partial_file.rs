@@ -1418,7 +1418,7 @@ mod tests {
             events.seen().iter().any(|(level, message)| {
                 *level == tracing::Level::WARN
                     && message.starts_with("Checksum mismatch for ")
-                    && message.contains(" from host fixture.test:8080 mirror debian;")
+                    && message.contains(" from mirror fixture.test:8080/debian;")
             }),
             "the job reports the verdict its cancelled commit cannot"
         );

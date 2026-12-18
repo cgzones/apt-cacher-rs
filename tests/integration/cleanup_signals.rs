@@ -62,7 +62,7 @@ fn sigusr2_cleanup_with_registered_mirror_skips_empty_dir() {
 /// With one upstream slot, the second mirror used to get a local 503
 /// while the first was probing for its Packages index.
 #[test]
-fn cleanup_fetches_both_mirrors_with_one_download_slot() {
+fn cleanup_fetches_both_mirrors_with_one_upstream_slot() {
     let upstream = MockUpstream::routing(|req| {
         if req.is_get_of("/Packages") {
             ResponseSpec::new(200, b"Package: foo\nFilename: foo_1.0_amd64.deb\n\n")

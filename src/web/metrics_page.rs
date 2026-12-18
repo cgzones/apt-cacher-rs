@@ -1255,7 +1255,7 @@ fn build_pool_group(g: &mut Groups) {
                 );
                 p.count_tip(
                     "Pool Miss (no scheme)",
-                    "No cached scheme for the host, so the pool was bypassed.",
+                    "No cached scheme for the endpoint, so the pool was bypassed.",
                     miss_no_scheme,
                 );
             })

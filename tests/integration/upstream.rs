@@ -1556,7 +1556,7 @@ fn auto_upgrade_redirect_target_falls_back_after_rejecting_an_unproven_certifica
     assert_served(&server, mirror.url(path), b"package");
     server.expect_log(
         &format!(
-            "certificate of host 127.0.0.1:{} failed verification; falling back to plain HTTP",
+            "certificate of endpoint 127.0.0.1:{} failed verification; falling back to plain HTTP",
             target.port()
         ),
         Duration::from_secs(5),

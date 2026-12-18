@@ -441,7 +441,7 @@ pub(crate) fn preflight_target<'a, 'h>(
             && !acls.webif_hosts.permits(host)
         {
             warn_once_or_info!(
-                "Web-interface request from client {client} names the unrecognized host `{}`; returning 421",
+                "Web-interface request from client {client} has the unrecognized Host header `{}`; returning 421",
                 host.escape_ascii()
             );
             metrics::AUTHZ_REJECTED_WEBIF_HOST.increment();

@@ -211,7 +211,7 @@ async fn ingest_cached_distribution(
             break;
         }
         debug!(
-            "{} the startup registration of `{release_dir}` for host {} mirror {mirror_path}; a newer Release/InRelease is registered, or an eviction dropped the distribution's registered dates",
+            "{} the startup registration of `{release_dir}` for mirror {}/{mirror_path}; a newer Release/InRelease is registered, or an eviction dropped the distribution's registered dates",
             if attempt < DISTRIBUTION_RESTARTS {
                 "Restarting"
             } else {

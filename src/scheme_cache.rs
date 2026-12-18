@@ -7,7 +7,7 @@
 //! [`HTTP_SCHEME_TTL`]. A host that could not do TLS once (a transient
 //! outage, an on-path attacker blocking the handshake) must not be dialled in
 //! cleartext for the rest of the process lifetime. At most
-//! [`SCHEME_CACHE_MAX_HOSTS`] hosts are remembered ([`record_in`]).
+//! [`SCHEME_CACHE_MAX_ENDPOINTS`] endpoints are remembered ([`record_in`]).
 
 use std::fmt::Display;
 use std::num::NonZero;
@@ -191,9 +191,9 @@ impl CachedScheme {
 /// `allowed_mirrors`, far below this; the cap only keeps a wildcard entry
 /// whose DNS answers for any name from turning client requests into
 /// unbounded memory.
-pub(crate) const SCHEME_CACHE_MAX_HOSTS: usize = 1024;
+pub(crate) const SCHEME_CACHE_MAX_ENDPOINTS: usize = 1024;
 
-/// The scheme last known good for each upstream host.
+/// The scheme last known good for each upstream endpoint.
 static SCHEME_CACHE: LazyLock<RwLock<HashMap<SchemeKey, CachedScheme>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -452,7 +452,7 @@ fn record_success_at(key: SchemeKeyRef<'_>, scheme: Scheme, now: Instant) -> boo
         key,
         scheme,
         now,
-        SCHEME_CACHE_MAX_HOSTS,
+        SCHEME_CACHE_MAX_ENDPOINTS,
     );
     match recorded {
         Recorded::Inserted => true,
@@ -466,7 +466,7 @@ fn record_success_at(key: SchemeKeyRef<'_>, scheme: Scheme, now: Instant) -> boo
                 },
             );
             warn_once_or_debug!(
-                "Scheme cache holds the {SCHEME_CACHE_MAX_HOSTS} hosts it keeps at most, all of them learned HTTPS; not remembering the {scheme} scheme of host {authority}, which decides its scheme anew on each request"
+                "Scheme cache holds the {SCHEME_CACHE_MAX_ENDPOINTS} endpoints it keeps at most, all of them learned HTTPS; not remembering the {scheme} scheme of endpoint {authority}, which decides its scheme anew on each request"
             );
             false
         }
@@ -779,16 +779,16 @@ mod tests {
     #[test]
     fn the_cache_holds_at_most_its_cap() {
         let t0 = Instant::now();
-        let hosts: Vec<String> = (0..=SCHEME_CACHE_MAX_HOSTS)
+        let hosts: Vec<String> = (0..=SCHEME_CACHE_MAX_ENDPOINTS)
             .map(|i| format!("h{i}.cap.test.invalid"))
             .collect();
-        for host in &hosts[..SCHEME_CACHE_MAX_HOSTS] {
+        for host in &hosts[..SCHEME_CACHE_MAX_ENDPOINTS] {
             assert!(record_success_at(key(host), Scheme::Https, t0));
         }
-        let last = key(&hosts[SCHEME_CACHE_MAX_HOSTS]);
+        let last = key(&hosts[SCHEME_CACHE_MAX_ENDPOINTS]);
         assert!(!record_success_at(last, Scheme::Https, t0));
         assert_eq!(cached_scheme_at(last, t0), None);
-        assert_eq!(footprint().entries, SCHEME_CACHE_MAX_HOSTS);
+        assert_eq!(footprint().entries, SCHEME_CACHE_MAX_ENDPOINTS);
     }
 
     fn map_with(entries: &[(&str, Scheme, Instant)]) -> HashMap<SchemeKey, CachedScheme> {
