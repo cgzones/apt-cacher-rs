@@ -585,8 +585,8 @@ pub(super) struct ConnectError {
     pub(super) transience: Transience,
     pub(super) err: std::io::Error,
     /// The TLS handshake failed because the upstream's certificate was
-    /// rejected (`error::is_tls_certificate_rejection`): permanent, and the
-    /// one TLS failure Auto mode must not answer with its HTTP fallback.
+    /// rejected (`error::is_tls_certificate_rejection`). A permanent failure
+    /// that gets its own warning when Auto or Always requires HTTPS.
     pub(super) certificate_rejected: bool,
 }
 
@@ -640,98 +640,48 @@ const fn classify_tls_error(kind: ErrorKind) -> Transience {
     }
 }
 
-/// Connect to the upstream mirror, optionally establishing TLS.
-///
-/// `scheme` is resolved by the caller: `Some(_)` connects with that scheme
-/// directly, `None` is the Auto-upgrade case -- try HTTPS first, fall back to HTTP.
-/// Only the error that escapes here is classified for the caller's retry loop;
-/// a permanent TLS failure inside the Auto branch still falls back to HTTP,
-/// a rejected certificate included -- unless HTTPS to the host verified
-/// before (`scheme_cache::https_verified_before`): then the rejection is what
-/// an interceptor presents, so it escapes as the terminal failure instead of
-/// downgrading the download.
-///
-/// Times out after the configured HTTP timeout.
+/// Dial the selected scheme, or probe HTTPS first under Auto (`None`).
+/// Return the scheme that actually failed so an Auto probe that refused
+/// to fall back reports the HTTPS target.
 pub(super) async fn connect_upstream(
     endpoint: UpstreamEndpoint<'_>,
     scheme: Option<Scheme>,
-) -> Result<UpstreamConn, ConnectError> {
+) -> Result<UpstreamConn, (Scheme, ConnectError)> {
     let host = endpoint.host;
-
-    match scheme {
-        Some(Scheme::Http) => {
-            let tcp = tcp_connect(host, endpoint_port(endpoint, false))
-                .await
-                .map_err(ConnectError::transient)?;
-            Ok(UpstreamConn::Tcp(tcp))
+    if scheme != Some(Scheme::Http) {
+        let tls = match tcp_connect(host, endpoint_port(endpoint, true)).await {
+            Ok(tcp) => tls_connect(tcp, host).await,
+            Err(err) => Err(ConnectError::transient(err)),
+        };
+        let err = match tls {
+            Ok(tls) => return Ok(UpstreamConn::Tls(tls)),
+            Err(err) => err,
+        };
+        // Another probe may have verified HTTPS during this dial or
+        // during backoff. Check again before each Auto fallback.
+        if scheme.is_some() || scheme_cache::https_verified_before(endpoint.into()) {
+            return Err((Scheme::Https, err));
         }
-        Some(Scheme::Https) => {
-            let tcp = tcp_connect(host, endpoint_port(endpoint, true))
-                .await
-                .map_err(ConnectError::transient)?;
-            let tls = tls_connect(tcp, host).await?;
-            Ok(UpstreamConn::Tls(tls))
+        if err.certificate_rejected {
+            warn_once_or_info!(
+                "splice proxy: HTTPS certificate of host {} failed verification; falling back to plain HTTP (list the host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
+                endpoint.format_authority(),
+                ErrorReport(&err.err)
+            );
+        } else {
+            debug!(
+                "splice proxy: HTTPS connect to {} failed, trying HTTP:  {}",
+                endpoint.format_authority(),
+                ErrorReport(&err.err)
+            );
         }
-        None => {
-            // The fallback is remembered for `HTTP_SCHEME_TTL` only, after
-            // which the next request probes HTTPS again.
-            match tcp_connect(host, endpoint_port(endpoint, true)).await {
-                Ok(tcp) => match tls_connect(tcp, host).await {
-                    Ok(tls) => {
-                        debug!(
-                            "splice proxy: HTTPS upgrade succeeded for {}",
-                            endpoint.format_authority()
-                        );
-                        return Ok(UpstreamConn::Tls(tls));
-                    }
-                    Err(err)
-                        if err.certificate_rejected
-                            && scheme_cache::https_verified_before(endpoint.into()) =>
-                    {
-                        debug!(
-                            "splice proxy: TLS certificate of {} rejected although HTTPS to it verified before; not falling back to HTTP",
-                            endpoint.format_authority()
-                        );
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        // Deliberately not propagated: the HTTP fallback below is
-                        // the point of Auto mode, so even a permanent TLS failure
-                        // (no TLS on the port, an unparsable server name, a
-                        // certificate for another host) must not abort it.
-                        if err.certificate_rejected {
-                            warn_once_or_info!(
-                                "splice proxy: HTTPS certificate of host {} failed verification; falling back to plain HTTP (list the host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
-                                endpoint.format_authority(),
-                                ErrorReport(&err.err)
-                            );
-                        } else {
-                            debug!(
-                                "splice proxy: TLS handshake failed for {}, trying HTTP:  {}",
-                                endpoint.format_authority(),
-                                ErrorReport(&err.err)
-                            );
-                        }
-                    }
-                },
-                Err(err) => {
-                    debug!(
-                        "splice proxy: HTTPS connect to {} failed, trying HTTP:  {}",
-                        endpoint.format_authority(),
-                        ErrorReport(&err)
-                    );
-                }
-            }
-
-            // The fallback dial is another connect attempt, counted like
-            // hyper's Auto-mode revert iteration.
-            metrics::UPSTREAM_RETRIES.increment();
-            let tcp = tcp_connect(host, endpoint_port(endpoint, false))
-                .await
-                .map_err(ConnectError::transient)?;
-            Ok(UpstreamConn::Tcp(tcp))
-        }
+        metrics::UPSTREAM_RETRIES.increment();
     }
+
+    tcp_connect(host, endpoint_port(endpoint, false))
+        .await
+        .map(UpstreamConn::Tcp)
+        .map_err(|err| (Scheme::Http, ConnectError::transient(err)))
 }
 
 /// Races the host's IPv6 and IPv4 addresses (`upstream_dial`).

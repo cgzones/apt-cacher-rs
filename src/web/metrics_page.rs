@@ -1163,7 +1163,7 @@ fn build_upstream_group(g: &mut Groups, shown: Shown) {
         }
         t.count_tip(
             "Scheme-Cache Removals",
-            "Entries dropped from the per-host scheme cache after the connect-retry budget (upstream_retry_budget) ran out, so the next request probes the scheme again.",
+            "Cached HTTP fallbacks removed after connection retries failed. The next request probes HTTPS again.",
             metrics::SCHEME_CACHE_REMOVED.get(),
         );
     });
@@ -1192,7 +1192,7 @@ fn build_https_upgrade_group(g: &mut Groups) {
                 );
                 p.count_tip(
                     "HTTPS Upgrade Failed",
-                    "Terminal upgrade failures: Always-mode exhaustion, or a non-connect transport error in any mode. The splice backend also counts an Auto-mode host where both schemes failed here, not as a revert.",
+                    "Upgrade attempts that ended without success or a counted fallback. This includes Auto probes that cannot fall back because another request verified HTTPS. Splice also counts attempts where both schemes failed.",
                     upgrade_failed,
                 );
             })

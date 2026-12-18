@@ -283,6 +283,16 @@ pub(crate) struct UpstreamExchange {
     framing: BodyFraming,
 }
 
+fn with_scheme(uri: Uri, scheme: Scheme) -> Result<Uri, http::uri::InvalidUriParts> {
+    let scheme = http::uri::Scheme::from(scheme);
+    if uri.scheme() == Some(&scheme) {
+        return Ok(uri);
+    }
+    let mut parts = uri.into_parts();
+    parts.scheme = Some(scheme);
+    Uri::from_parts(parts)
+}
+
 pub(crate) async fn request_with_retry(
     client: &HttpClient,
     request: Request<Empty<bytes::Bytes>>,
@@ -308,16 +318,10 @@ pub(crate) async fn request_with_retry(
             .is_none_or(|scheme| *scheme == http::uri::Scheme::HTTP)
     {
         let decision = scheme_cache::resolve(auth.into(), global_config());
-        let scheme = http::uri::Scheme::from(decision.fixed_scheme().unwrap_or(Scheme::Https));
+        let scheme = decision.fixed_scheme().unwrap_or(Scheme::Https);
         debug!("Using {scheme} for host {auth} ({decision:?})");
-        if original.scheme() != Some(&scheme) {
-            let mut uri = parts.uri.into_parts();
-            uri.scheme = Some(scheme);
-            parts.uri = match Uri::from_parts(uri) {
-                Ok(uri) => uri,
-                Err(err) => return Err(RequestFailure::invalid_uri(err, original)),
-            };
-        }
+        parts.uri = with_scheme(parts.uri, scheme)
+            .map_err(|err| RequestFailure::invalid_uri(err, original.clone()))?;
         Some(decision)
     } else {
         None
@@ -355,19 +359,16 @@ pub(crate) async fn request_with_retry(
     })
 }
 
-/// A certificate rejection is deterministic. Auto may revert at once
-/// unless another probe has already verified this host.
+/// Auto can revert immediately on a rejected certificate. For any failure,
+/// another probe may have verified HTTPS while this one was connecting.
 fn should_revert(auth: &Authority, certificate_rejected: bool, attempt: u32) -> bool {
     // Auto retries transient connect errors twice before reverting. The
     // wall-clock budget may still run out before the third attempt.
     const HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS: u32 = 2;
     static_assert!(upstream_retry::MAX_ATTEMPTS > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS);
 
-    if certificate_rejected {
-        !scheme_cache::https_verified_before(auth.into())
-    } else {
-        attempt > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS
-    }
+    (certificate_rejected || attempt > HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS)
+        && !scheme_cache::https_verified_before(auth.into())
 }
 
 async fn send_with_retry(
@@ -382,6 +383,7 @@ async fn send_with_retry(
     // but its upgrade outcome was already counted at the revert.
     let learns_scheme = decision.is_some_and(SchemeDecision::is_upgrade_attempt);
     let mut probing = learns_scheme;
+    let mut http_fallback = decision == Some(SchemeDecision::CachedHttp);
     let orig_scheme = original.scheme();
     let budget = global_config().upstream_retry_budget;
     let now = coarsetime::Instant::now();
@@ -447,6 +449,7 @@ async fn send_with_retry(
                 );
             }
             parts.uri = original.clone();
+            http_fallback = true;
             probing = false;
             backoff.reset_delay();
             // The fallback is an extra attempt outside the backoff budget.
@@ -469,6 +472,17 @@ async fn send_with_retry(
                         ErrorReport(&err)
                     );
                     tokio::time::sleep(delay).await;
+                    // A concurrent success supersedes both cached and fresh
+                    // HTTP fallbacks. Keep the remaining budget and the
+                    // original probe's outcome.
+                    if http_fallback
+                        && let Some(auth) = parts.uri.authority()
+                        && scheme_cache::https_verified_before(auth.into())
+                    {
+                        parts.uri = with_scheme(parts.uri, Scheme::Https)
+                            .map_err(|err| RequestFailure::invalid_uri(err, original.clone()))?;
+                        http_fallback = false;
+                    }
                     continue;
                 }
                 Err(limit) => limit.into(),
@@ -478,7 +492,7 @@ async fn send_with_retry(
         if probing {
             traffic.count(|| metrics::HTTPS_UPGRADE_FAILED.increment());
         }
-        if decision.is_some()
+        if let Some(decision) = decision
             && let Some(auth) = parts.uri.authority()
         {
             if certificate_rejected {
@@ -488,9 +502,11 @@ async fn send_with_retry(
                     "HTTPS certificate of host {auth} failed verification; not falling back to plain HTTP since {} (list the host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
                     scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
                 );
-            } else if let Some(scheme) = scheme_cache::record_failure(auth.into()) {
+            } else if decision == SchemeDecision::CachedHttp
+                && scheme_cache::forget_http(auth.into())
+            {
                 warn_once_or_info!(
-                    "Evicted cached {scheme} scheme for host {auth} after {attempt} connection attempts, original scheme was {orig_scheme:?}; the next request re-decides the scheme"
+                    "Evicted cached HTTP fallback for host {auth} after {attempt} connection attempts. The next request will probe HTTPS"
                 );
             }
         }
@@ -2890,31 +2906,15 @@ mod tests {
         cache_layout::CachedFlavor, upstream_head::FetchMode, xattr_helpers::XattrValue as _,
     };
 
-    /// Runtime shutdown cancels the spawned HTTPS-upgrade probe: that fails
-    /// the request instead of panicking (a release build aborts on a panic).
-    #[test]
-    fn an_upgrade_probe_cancelled_by_shutdown_fails_the_request() {
-        use futures_util::FutureExt as _;
-
-        use super::{
-            DownloadFailure, Empty, HttpClient, HttpConnector, Request, Traffic,
-            TransportConnector, request_with_retry,
-        };
+    fn probe_client() -> super::HttpClient {
+        use super::{HttpConnector, TransportConnector};
 
         crate::test_support::install_runtime_details();
         let mut tcp = HttpConnector::new();
         tcp.enforce_http(false);
         #[cfg(feature = "tls_rustls")]
         let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(
-                rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(rustls::RootCertStore::empty())
-                .with_no_client_auth(),
-            )
+            .with_tls_config(crate::test_support::probe_tls_config())
             .https_or_http()
             .enable_http1()
             .wrap_connector(tcp);
@@ -2925,11 +2925,57 @@ mod tests {
                 .unwrap()
                 .into(),
         ));
-        let client: HttpClient =
-            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-                .build(TransportConnector::new(
-                    hyper_timeout::TimeoutConnector::new(https),
-                ));
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(
+            TransportConnector::new(hyper_timeout::TimeoutConnector::new(https)),
+        )
+    }
+
+    async fn check_http_retry(cached: bool) {
+        use super::{Empty, Request, Scheme, Traffic, metrics, request_with_retry, scheme_cache};
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let client = probe_client();
+        let uri: Uri = format!("http://{addr}/").parse().unwrap();
+        let key = uri.authority().unwrap().into();
+        let retries = if cached {
+            assert!(scheme_cache::record_success(key, Scheme::Http));
+            1
+        } else {
+            // Two HTTPS retries, the fallback, then a scheduled HTTP retry.
+            4
+        };
+        let request = Request::get(&uri).body(Empty::new()).unwrap();
+        crate::test_support::assert_https_retry(
+            socket,
+            key,
+            retries,
+            request_with_retry(&client, request, Traffic::Proxied),
+        )
+        .await;
+        assert_eq!(metrics::HTTPS_UPGRADE_REVERTED.get(), u64::from(!cached));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_retry_uses_https_if_another_probe_verified_during_backoff() {
+        check_http_retry(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cached_http_retry_uses_https_after_concurrent_verification() {
+        check_http_retry(true).await;
+    }
+
+    /// Runtime shutdown cancels the spawned HTTPS-upgrade probe: that fails
+    /// the request instead of panicking (a release build aborts on a panic).
+    #[test]
+    fn an_upgrade_probe_cancelled_by_shutdown_fails_the_request() {
+        use futures_util::FutureExt as _;
+
+        use super::{DownloadFailure, Empty, Request, Traffic, request_with_retry};
+
+        let client = probe_client();
         let handle = crate::test_support::shut_down_runtime();
         let _context = handle.enter();
 

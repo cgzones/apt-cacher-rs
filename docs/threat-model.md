@@ -169,14 +169,16 @@ Only `https_upgrade_mode = 'Always'` is a guarantee: verified HTTPS without a
 fallback, also for a followed `http://` redirect, except for
 `http_only_mirrors`.
 
-`Auto` is best effort, its refusal to fall back on a rejected certificate
-included. A connection failure that ends the retries, other than a rejected
-certificate, makes the daemon forget that HTTPS worked, so an attacker who can
-block connections can force plain HTTP at any time wherever the mirror also
-answers it. The daemon remembers this for at most 1024 host-and-port pairs.
-To make room it forgets an HTTP fallback, never a learned HTTPS entry; once
-all 1024 are learned HTTPS, a new pair is not remembered at all, so for it a
-rejected certificate falls back to plain HTTP as on a first contact.
+`Auto` can fall back to plain HTTP on first contact, including when a
+certificate fails verification. An attacker who can block the initial HTTPS
+probe can force this fallback. The daemon retries HTTPS after at most one
+hour. Once it remembers verified HTTPS for a host and port, subsequent
+requests require HTTPS until restart. A failed connection or a late HTTP
+response from a concurrent probe cannot undo that decision.
+
+The cache holds at most 1024 host-and-port pairs. It makes room by evicting
+HTTP fallbacks. If all slots hold HTTPS, new pairs remain unremembered and
+each request to them carries the same risk as first contact.
 
 ### Names and addresses
 

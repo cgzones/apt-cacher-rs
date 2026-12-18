@@ -1,11 +1,10 @@
 //! Process-wide upstream-scheme cache and the shared HTTP-vs-HTTPS decision
 //! logic used by both the hyper and splice backends.
 //!
-//! A learned HTTPS scheme is kept until a terminal failure evicts it; a
-//! rejected certificate never does, as the entry is what makes that rejection
-//! terminal under `Auto` ([`https_verified_before`]). A learned
-//! HTTP scheme only lives for [`HTTP_SCHEME_TTL`]: under `Auto` it records a
-//! failed upgrade probe, and a host that could not do TLS once (a transient
+//! A learned HTTPS scheme lasts for the process lifetime. Connection
+//! failures cannot turn a verified mirror back into an HTTP fallback
+//! candidate under `Auto`. A learned HTTP scheme lasts at most
+//! [`HTTP_SCHEME_TTL`]. A host that could not do TLS once (a transient
 //! outage, an on-path attacker blocking the handshake) must not be dialled in
 //! cleartext for the rest of the process lifetime. At most
 //! [`SCHEME_CACHE_MAX_HOSTS`] hosts are remembered ([`record_in`]).
@@ -15,7 +14,7 @@ use std::num::NonZero;
 use std::sync::LazyLock;
 
 use coarsetime::Instant;
-use hashbrown::{Equivalent, HashMap};
+use hashbrown::{Equivalent, HashMap, hash_map::EntryRef};
 use http::uri::Authority;
 use parking_lot::RwLock;
 
@@ -219,8 +218,10 @@ pub(crate) fn debug_contents() -> String {
 /// `HTTPS_UPGRADE_ATTEMPTED` and may revert) apart from a fixed HTTPS scheme.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SchemeDecision {
-    /// Cached Http, `Never` mode, or an `http_only_mirrors` host.
+    /// Configuration requires HTTP.
     Http,
+    /// An Auto fallback. Another probe may verify HTTPS before a retry.
+    CachedHttp,
     /// Cached Https — a fixed scheme, not an upgrade attempt.
     Https,
     /// `Always` mode, uncached: HTTPS, non-revertible.
@@ -234,7 +235,7 @@ impl SchemeDecision {
     /// (try HTTPS, fall back to HTTP).
     pub(crate) fn fixed_scheme(self) -> Option<Scheme> {
         match self {
-            Self::Http => Some(Scheme::Http),
+            Self::Http | Self::CachedHttp => Some(Scheme::Http),
             Self::Https | Self::AlwaysUpgrade => Some(Scheme::Https),
             Self::AutoUpgrade => None,
         }
@@ -250,7 +251,7 @@ impl SchemeDecision {
 fn decide(cached: Option<Scheme>, is_http_only: bool, mode: HttpsUpgradeMode) -> SchemeDecision {
     if let Some(cached) = cached {
         return match cached {
-            Scheme::Http => SchemeDecision::Http,
+            Scheme::Http => SchemeDecision::CachedHttp,
             Scheme::Https => SchemeDecision::Https,
         };
     }
@@ -273,11 +274,8 @@ fn cached_scheme_at(key: SchemeKeyRef<'_>, now: Instant) -> Option<Scheme> {
         .and_then(|entry| entry.live_at(now))
 }
 
-/// Whether HTTPS to `key` has verified before: a remembered HTTPS scheme.
-/// Decides what a rejected certificate means under `Auto` (trust on first
-/// use): for a host never reached over verified TLS, likely a mirror answering
-/// on 443 with another host's certificate, so the probe falls back to HTTP;
-/// for one that has been, what an interceptor presents, so it is terminal.
+/// Recheck before falling back to HTTP or retrying a fallback. Another
+/// request may have verified HTTPS since the initial scheme decision.
 #[must_use]
 pub(crate) fn https_verified_before(key: SchemeKeyRef<'_>) -> bool {
     cached_scheme_at(key, Instant::now()) == Some(Scheme::Https)
@@ -327,8 +325,8 @@ struct LiveScheme {
     expires_in: Option<coarsetime::Duration>,
 }
 
-/// The live entry for `key`, `None` without one (never learned, evicted
-/// after a terminal failure, or an expired HTTP entry).
+/// The live entry for `key`, or `None` if no scheme was learned or the
+/// HTTP fallback expired or was evicted.
 #[must_use]
 fn live_entry(key: SchemeKeyRef<'_>) -> Option<LiveScheme> {
     live_entry_at(key, Instant::now())
@@ -442,19 +440,13 @@ fn is_http_only(key: SchemeKeyRef<'_>, config: &Config) -> bool {
             .is_ok_and(|host| config.http_only_mirrors.iter().any(|m| m.permits(&host)))
 }
 
-/// Cache the scheme a successful upstream connection used. Vacant-only: a
-/// live entry is left untouched, an expired HTTP entry is replaced (and dated
-/// afresh). A full cache makes room as [`record_in`] says, or records
-/// nothing. Returns `true` if newly inserted, so the caller can emit its own
-/// backend-flavored debug log.
+/// Record a successful probe. When initial probes race, verified HTTPS
+/// wins in either order. Returns whether the cache changed.
 pub(crate) fn record_success(key: SchemeKeyRef<'_>, scheme: Scheme) -> bool {
     record_success_at(key, scheme, Instant::now())
 }
 
 fn record_success_at(key: SchemeKeyRef<'_>, scheme: Scheme, now: Instant) -> bool {
-    if cached_scheme_at(key, now).is_some() {
-        return false;
-    }
     let recorded = record_in(
         &mut SCHEME_CACHE.write(),
         key,
@@ -485,7 +477,7 @@ fn record_success_at(key: SchemeKeyRef<'_>, scheme: Scheme, now: Instant) -> boo
 #[derive(Debug, Eq, PartialEq)]
 enum Recorded {
     Inserted,
-    /// A live entry was already there (a racing request learned it first).
+    /// HTTPS was already verified, or HTTP was still live and learned again.
     Known,
     /// The map held `cap` hosts and none could go.
     Full,
@@ -494,9 +486,9 @@ enum Recorded {
 /// Record `scheme` for `key` in `map`, which holds at most `cap` hosts. A
 /// new host finding it full makes room by dropping the expired HTTP entries,
 /// then the oldest live HTTP entry, which costs that host an early HTTPS
-/// re-probe. A learned HTTPS entry never goes: under `Auto` it is what makes
-/// a rejected certificate terminal ([`https_verified_before`]). Without
-/// room the host is not recorded and re-decides its scheme per request.
+/// re-probe. Verified HTTPS replaces even a live HTTP fallback and stays
+/// mandatory until restart ([`https_verified_before`]). Without room the
+/// host is not recorded and re-decides its scheme per request.
 fn record_in(
     map: &mut HashMap<SchemeKey, CachedScheme>,
     key: SchemeKeyRef<'_>,
@@ -509,7 +501,9 @@ fn record_in(
         learned: now,
     };
     if let Some(cached) = map.get_mut(&key) {
-        if cached.live_at(now).is_some() {
+        if cached.scheme == Scheme::Https
+            || (scheme == Scheme::Http && cached.live_at(now).is_some())
+        {
             return Recorded::Known;
         }
         *cached = entry;
@@ -544,23 +538,23 @@ fn record_in(
     Recorded::Inserted
 }
 
-/// Evict any cached scheme for `key` after a terminal upstream failure, so the
-/// next request re-resolves instead of retrying a dead scheme. Owns the
-/// `SCHEME_CACHE_REMOVED` metric bump. Returns the removed scheme for logging;
-/// an expired entry is dropped silently, as it no longer decided anything.
-pub(crate) fn record_failure(key: SchemeKeyRef<'_>) -> Option<Scheme> {
-    record_failure_at(key, Instant::now())
+/// A failed HTTP fallback warrants a fresh HTTPS probe. Check the current
+/// entry under the write lock in case another request has since verified TLS.
+pub(crate) fn forget_http(key: SchemeKeyRef<'_>) -> bool {
+    forget_http_at(key, Instant::now())
 }
 
-fn record_failure_at(key: SchemeKeyRef<'_>, now: Instant) -> Option<Scheme> {
-    let removed = SCHEME_CACHE
-        .write()
-        .remove(&key)
-        .and_then(|entry| entry.live_at(now));
-    if removed.is_some() {
-        metrics::SCHEME_CACHE_REMOVED.increment();
+fn forget_http_at(key: SchemeKeyRef<'_>, now: Instant) -> bool {
+    let removed = match SCHEME_CACHE.write().entry_ref(&key) {
+        EntryRef::Occupied(entry) if entry.get().scheme == Scheme::Http => entry.remove(),
+        EntryRef::Occupied(_) | EntryRef::Vacant(_) => return false,
+    };
+    // An expired entry no longer decided anything. Drop it silently.
+    if removed.live_at(now).is_none() {
+        return false;
     }
-    removed
+    metrics::SCHEME_CACHE_REMOVED.increment();
+    true
 }
 
 #[cfg(test)]
@@ -688,12 +682,17 @@ mod tests {
     }
 
     #[test]
-    fn record_success_inserts_once_and_is_vacant_only() {
-        let host = key("record-success.test.invalid");
-        assert!(record_success(host, Scheme::Https));
-        assert_eq!(cached_scheme_at(host, Instant::now()), Some(Scheme::Https));
-        assert!(!record_success(host, Scheme::Http));
-        assert_eq!(cached_scheme_at(host, Instant::now()), Some(Scheme::Https));
+    fn verified_https_wins_racing_probes_in_either_order() {
+        for (name, first, second) in [
+            ("http-first.test.invalid", Scheme::Http, Scheme::Https),
+            ("https-first.test.invalid", Scheme::Https, Scheme::Http),
+        ] {
+            let host = key(name);
+            assert!(record_success(host, first));
+            assert_eq!(record_success(host, second), second == Scheme::Https);
+            assert!(!forget_http(host), "a late failure cannot evict HTTPS");
+            assert!(https_verified_before(host));
+        }
     }
 
     #[test]
@@ -711,12 +710,12 @@ mod tests {
     }
 
     #[test]
-    fn record_failure_evicts_and_returns_scheme() {
+    fn a_failed_http_fallback_is_forgotten() {
         let host = key("record-failure.test.invalid");
-        record_success(host, Scheme::Https);
-        assert_eq!(record_failure(host), Some(Scheme::Https));
+        assert!(record_success(host, Scheme::Http));
+        assert!(forget_http(host));
         assert_eq!(cached_scheme_at(host, Instant::now()), None);
-        assert_eq!(record_failure(host), None);
+        assert!(!forget_http(host));
     }
 
     #[test]
@@ -760,8 +759,8 @@ mod tests {
         let second = coarsetime::Duration::from_secs(1);
         assert!(record_success_at(host, Scheme::Http, t0));
         assert!(
-            !record_success_at(host, Scheme::Https, t0 + second),
-            "a live entry is never overwritten"
+            !record_success_at(host, Scheme::Http, t0 + second),
+            "a second HTTP response does not refresh the fallback"
         );
         let expired = t0 + HTTP_SCHEME_TTL;
         assert!(record_success_at(host, Scheme::Http, expired));
@@ -878,11 +877,11 @@ mod tests {
     }
 
     #[test]
-    fn record_failure_ignores_expired_entry() {
+    fn forget_http_ignores_expired_entry() {
         let host = key("http-evict-expired.test.invalid");
         let t0 = Instant::now();
         assert!(record_success_at(host, Scheme::Http, t0));
-        assert_eq!(record_failure_at(host, t0 + HTTP_SCHEME_TTL), None);
+        assert!(!forget_http_at(host, t0 + HTTP_SCHEME_TTL));
         assert_eq!(cached_scheme_at(host, t0), None, "the entry is gone");
     }
 
@@ -1028,7 +1027,7 @@ mod tests {
             for http_only in [false, true] {
                 assert_eq!(
                     decide(Some(Scheme::Http), http_only, mode),
-                    SchemeDecision::Http
+                    SchemeDecision::CachedHttp
                 );
                 assert_eq!(
                     decide(Some(Scheme::Https), http_only, mode),
@@ -1041,6 +1040,10 @@ mod tests {
     #[test]
     fn fixed_scheme_projection_matches_splice_option_view() {
         assert_eq!(SchemeDecision::Http.fixed_scheme(), Some(Scheme::Http));
+        assert_eq!(
+            SchemeDecision::CachedHttp.fixed_scheme(),
+            Some(Scheme::Http)
+        );
         assert_eq!(SchemeDecision::Https.fixed_scheme(), Some(Scheme::Https));
         assert_eq!(
             SchemeDecision::AlwaysUpgrade.fixed_scheme(),

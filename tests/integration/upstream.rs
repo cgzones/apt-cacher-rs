@@ -1644,6 +1644,85 @@ fn auto_upgrade_never_falls_back_once_https_verified() {
     );
 }
 
+/// A mirror stops accepting TLS after one verified exchange but would
+/// still serve plain HTTP. Neither the failed request nor the next one
+/// may fall back, even after the connection retries run out.
+#[cfg(not(feature = "webpki-roots"))]
+#[test]
+fn auto_keeps_verified_https_across_connection_failures() {
+    let upstream = MockUpstream::tls_fixed(
+        TlsOpts {
+            also_plain: true,
+            accept_tls: Some(std::sync::Arc::new(|n| n == 1)),
+            ..TlsOpts::default()
+        },
+        ResponseSpec::deb(b"package"),
+    );
+    let server = TestServerBuilder::new()
+        .allowed_mirrors(&["127.0.0.1"])
+        .config("https_upgrade_mode = 'Auto'\nupstream_retry_budget = 1")
+        .trust_ca(upstream.ca_pem())
+        .start();
+
+    let url = |v| upstream.url(&format!("/debian/pool/main/f/foo/foo_{v}_amd64.deb"));
+    assert_served(&server, url(1), b"package");
+    for v in [2, 3] {
+        assert_served_status(&server, url(v), 502, "Upstream Error");
+    }
+    assert_eq!(upstream.recorded_paths().len(), 1);
+    let page = dashboard(&server);
+    assert_eq!(metric_cell(&page, "Scheme-Cache Removals"), "0");
+    assert_eq!(metric_cell(&page, "HTTPS Upgrade Attempted"), "1");
+}
+
+/// Hold the first handshake until a second request has verified HTTPS.
+/// Even though both requests started uncached, the first must no longer
+/// fall back when its handshake and all its retries fail.
+#[cfg(not(feature = "webpki-roots"))]
+#[test]
+fn auto_probe_rechecks_verified_https_before_falling_back() {
+    let gate = Gate::default();
+    let first = gate.clone();
+    let upstream = MockUpstream::tls_fixed(
+        TlsOpts {
+            also_plain: true,
+            accept_tls: Some(std::sync::Arc::new(move |n| {
+                if n == 1 {
+                    first.wait();
+                }
+                n == 2
+            })),
+            ..TlsOpts::default()
+        },
+        ResponseSpec::deb(b"package"),
+    );
+    let server = TestServerBuilder::new()
+        .allowed_mirrors(&["127.0.0.1"])
+        .config("https_upgrade_mode = 'Auto'\nupstream_retry_budget = 5")
+        .trust_ca(upstream.ca_pem())
+        .start();
+
+    let url = |v| upstream.url(&format!("/debian/pool/main/f/foo/foo_{v}_amd64.deb"));
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| server.get(url(1)));
+        assert!(wait_until(Duration::from_secs(5), || upstream
+            .connection_count()
+            == 1));
+        assert_served(&server, url(2), b"package");
+        gate.open();
+        assert_eq!(pending.join().unwrap().status(), 502);
+    });
+    // Hyper considers fallback only on the third failed attempt. Include
+    // the successful racing connection when checking we reached that point.
+    #[cfg(not(feature = "splice"))]
+    assert!(upstream.connection_count() >= 4);
+    assert_eq!(upstream.recorded_paths().len(), 1);
+    assert_eq!(
+        metric_cell(&dashboard(&server), "HTTPS Upgrade Reverted"),
+        "0"
+    );
+}
+
 /// A redirect to an `https://` target fixes that fetch's scheme without
 /// deciding anything for the host: it must not teach the scheme cache HTTPS
 /// for it, or a later plain request to an `http_only_mirrors` host under

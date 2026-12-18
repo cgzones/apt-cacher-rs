@@ -255,8 +255,17 @@ pub(super) async fn standard_upstream_connect(
     // attempt the exchange's time to first byte counts from.
     let mut attempt_started;
     let mut up = loop {
+        // A concurrent probe can supersede cached HTTP while we try a
+        // pooled connection or wait in backoff. Leave forced schemes alone.
+        let scheme = if decision == Some(SchemeDecision::CachedHttp)
+            && scheme_cache::https_verified_before(endpoint.into())
+        {
+            Some(Scheme::Https)
+        } else {
+            resolved_scheme
+        };
         attempt_started = PreciseInstant::now();
-        let err = match connect_upstream(endpoint, resolved_scheme).await {
+        let (failed_scheme, err) = match connect_upstream(endpoint, scheme).await {
             Ok(conn) => break conn,
             Err(err) => err,
         };
@@ -284,15 +293,11 @@ pub(super) async fn standard_upstream_connect(
                             endpoint.format_authority(),
                             scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
                         );
-                    } else if let Some(scheme) = scheme_cache::record_failure(endpoint.into()) {
-                        // The stale cached scheme is evicted so the next
-                        // request re-resolves, mirroring the hyper backend.
-                        // Warn: a learned scheme is sticky, so losing it
-                        // changes how every later request to this host is
-                        // dialled (an evicted https entry can hand the host
-                        // back to plain http under Auto mode).
+                    } else if decision == SchemeDecision::CachedHttp
+                        && scheme_cache::forget_http(endpoint.into())
+                    {
                         warn_once_or_info!(
-                            "splice proxy: evicted cached {scheme} scheme for host {} after connect failure; the next request re-decides the scheme",
+                            "splice proxy: evicted cached HTTP fallback for host {} after connect failure. The next request will probe HTTPS",
                             endpoint.format_authority()
                         );
                     }
@@ -305,16 +310,7 @@ pub(super) async fn standard_upstream_connect(
                 // once-gated.
                 return Err(
                     UpstreamError::connect("connect upstream", err.err, attempt, limit)
-                        .with_target(format!(
-                            "{}://{host_authority}{upstream_path}",
-                            // Auto mode fails on its HTTP fallback, or on the HTTPS
-                            // probe itself when it refused to fall back.
-                            resolved_scheme.unwrap_or(if err.certificate_rejected {
-                                Scheme::Https
-                            } else {
-                                Scheme::Http
-                            })
-                        )),
+                        .with_target(format!("{failed_scheme}://{host_authority}{upstream_path}")),
                 );
             }
         };
@@ -664,6 +660,34 @@ mod tests {
     use crate::test_support::{connected_tcp_pair, install_runtime_details};
 
     use super::*;
+
+    #[tokio::test]
+    async fn cached_http_retry_uses_https_after_concurrent_verification() {
+        install_runtime_details();
+        #[cfg(feature = "tls_rustls")]
+        crate::init_splice_tls_client_config(crate::test_support::probe_tls_config());
+        #[cfg(feature = "tls_hyper")]
+        crate::init_splice_native_tls_connector(crate::build_native_tls_connector().unwrap());
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let host = ClientHost::new("127.0.0.1").unwrap();
+        let endpoint = UpstreamEndpoint {
+            host: &host,
+            port: NonZero::new(socket.local_addr().unwrap().port()),
+        };
+        assert!(scheme_cache::record_success(endpoint.into(), Scheme::Http));
+        let authority = endpoint.format_authority();
+        let request = UpstreamRequest::plain(&authority, "/");
+        crate::test_support::assert_https_retry(
+            socket,
+            endpoint.into(),
+            1,
+            standard_upstream_connect(endpoint, request, None),
+        )
+        .await;
+        assert_eq!(metrics::HTTPS_UPGRADE_ATTEMPTED.get(), 0);
+    }
 
     #[test]
     fn redirect_target_has_a_path_and_preserves_the_query() {

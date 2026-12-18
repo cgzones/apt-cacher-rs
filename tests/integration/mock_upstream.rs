@@ -948,7 +948,7 @@ pub(crate) fn parse_range_start(req: &MockRequest) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// Options for [`MockUpstream::tls`].
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct TlsOpts<'a> {
     /// Protocol versions to offer; empty means the rustls defaults
     /// (TLS 1.2 + 1.3).
@@ -961,6 +961,9 @@ pub(crate) struct TlsOpts<'a> {
     /// self-signed certificate that [`MockUpstream::ca_pem`] does not cover --
     /// what an interceptor, or a mirror whose certificate broke, shows.
     pub(crate) impostor_from: Option<usize>,
+    /// Whether to accept a TLS handshake on this 1-based connection.
+    /// Plain HTTP bypasses the callback when `also_plain` is set.
+    pub(crate) accept_tls: Option<Arc<dyn Fn(usize) -> bool + Send + Sync>>,
 }
 
 /// Build a rustls server config with a fresh self-signed certificate for
@@ -1032,6 +1035,7 @@ impl MockUpstream {
             versions,
             also_plain,
             impostor_from,
+            accept_tls,
         } = opts;
         let (server_config, cert) = tls_server_config(versions);
         let impostor_config = impostor_from.map(|_| tls_server_config(versions).0);
@@ -1050,6 +1054,7 @@ impl MockUpstream {
                 let Ok(tcp_stream) = stream else { break };
                 let server_config = Arc::clone(&server_config);
                 let impostor_config = impostor_config.clone();
+                let accept_tls = accept_tls.clone();
                 let handle = handle.clone();
                 let reply = Arc::clone(&reply);
                 std::thread::spawn(move || {
@@ -1069,6 +1074,10 @@ impl MockUpstream {
                             }
                             Ok(_) | Err(_) => {}
                         }
+                    }
+
+                    if accept_tls.is_some_and(|accept| !accept(conn_num)) {
+                        return;
                     }
 
                     let server_config = match (impostor_from, impostor_config) {

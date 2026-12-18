@@ -72,7 +72,7 @@ Newer APT releases may drop that fallback, which is why caching is the default a
 
 To cache packages from a repository whose source URL uses *https://*, change that URL to *http://*.
 This leaves the connection from the client to the proxy unencrypted, but APT still rejects altered packages: it authenticates the signed repository metadata and checks each download against the hashes listed there (individual `.deb` packages normally carry no GPG signature).
-The proxy's default `https_upgrade_mode = 'Auto'` tries HTTPS to upstream mirrors but falls back to HTTP, which an attacker on the path can force.
+The proxy's default `https_upgrade_mode = 'Auto'` tries HTTPS first. An attacker can force an HTTP fallback on first contact. Once the proxy remembers verified HTTPS for a mirror host and port, subsequent requests require HTTPS until restart.
 `https_upgrade_mode = 'Always'` requires upstream HTTPS, except for hosts listed in `http_only_mirrors`.
 Either mode protects only the proxy-to-mirror connection.
 

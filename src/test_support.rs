@@ -296,6 +296,47 @@ pub(crate) fn gzip(raw: &[u8]) -> Vec<u8> {
     encoder.finish().expect("gzip finish")
 }
 
+#[cfg(feature = "tls_rustls")]
+pub(crate) fn probe_tls_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth()
+}
+
+/// Leave the port bound but refusing connections until the HTTP dial has
+/// failed. Nextest isolates the retry counter in this test's process.
+pub(crate) async fn assert_https_retry(
+    socket: tokio::net::TcpSocket,
+    key: crate::scheme_cache::SchemeKeyRef<'_>,
+    retries: u64,
+    request: impl Future,
+) {
+    use tokio::io::AsyncReadExt as _;
+
+    let observe_retry = async {
+        while crate::metrics::UPSTREAM_RETRIES.get() < retries {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(crate::scheme_cache::record_success(
+            key,
+            crate::Scheme::Https
+        ));
+        let listener = socket.listen(1).unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        peer.read_u8().await.unwrap()
+    };
+    let first_byte = tokio::select! {
+        _ = request => None,
+        byte = observe_retry => Some(byte),
+    }
+    .expect("request ended before observing the retry");
+    assert_eq!(first_byte, 0x16, "expected TLS handshake");
+}
+
 /// Returns (connecting socket, accepted socket).
 #[cfg(feature = "splice")]
 pub(crate) async fn connected_tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {

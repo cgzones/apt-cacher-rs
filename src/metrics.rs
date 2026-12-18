@@ -847,23 +847,18 @@ pub(crate) static HTTPS_UPGRADE_ATTEMPTED: Counter = Counter::new();
 /// success, so a later header-read failure is not re-counted as
 /// `HTTPS_UPGRADE_FAILED`.
 pub(crate) static HTTPS_UPGRADE_SUCCEEDED: Counter = Counter::new();
-/// HTTPS upgrade abandoned in favour of the original scheme; the request
-/// may still succeed via it. hyper: Auto-mode gave up after
-/// `HTTPS_UPGRADE_REVERT_AFTER_ATTEMPTS` connect failures. splice: the
-/// one-shot HTTPS-then-HTTP fallback connected via HTTP.
+/// Auto fell back to HTTP. Hyper counts the switch even if HTTP fails
+/// or a concurrent HTTPS success makes a later retry use HTTPS again.
+/// Splice counts the fallback only once HTTP connects.
 pub(crate) static HTTPS_UPGRADE_REVERTED: Counter = Counter::new();
-/// HTTPS upgrade failed terminally: the upgrade attempt resolved to neither
-/// success nor revert. hyper: Always-mode exhausts the connect-retry budget
-/// (attempt cap or `upstream_retry_budget`; Auto-mode would normally have
-/// reverted first, see `HTTPS_UPGRADE_REVERTED`, unless the wall-clock budget
-/// ran out before the third attempt), or any mode hits a non-connect transport
-/// error (e.g. read timeout, request framing) that terminates the request
-/// without retry. splice: the connect retry loop exhausts its budget with both
-/// schemes failing (including a both-schemes-dead Auto host, which splice
-/// counts here where hyper would count `HTTPS_UPGRADE_REVERTED`).
+/// The probe ended without a success or a counted fallback. This includes
+/// failed HTTPS probes when Always requires TLS or a concurrent probe has
+/// verified HTTPS under Auto. Hyper also counts errors before fallback
+/// (e.g. an exhausted retry budget or a response read failure). Splice
+/// counts a terminal failure to connect over either scheme here.
 pub(crate) static HTTPS_UPGRADE_FAILED: Counter = Counter::new();
 
-/// Scheme-cache entries purged after the connect-retry budget was exhausted.
+/// Cached HTTP fallbacks removed after their connection retries failed.
 pub(crate) static SCHEME_CACHE_REMOVED: Counter = Counter::new();
 
 /// Database operations that returned an error. Any non-zero value
