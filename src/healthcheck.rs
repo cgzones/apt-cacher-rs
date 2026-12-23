@@ -117,14 +117,6 @@ pub(crate) struct InodeSpace {
     pub(crate) total: NonZero<u64>,
 }
 
-impl InodeSpace {
-    /// Whether fewer than `1/divisor` of all inodes are still available.
-    #[must_use]
-    fn free_below_fraction(self, divisor: u64) -> bool {
-        self.free.saturating_mul(divisor) < self.total.get()
-    }
-}
-
 /// Remaining capacity of the filesystem holding `path`, via an unbounded
 /// `statvfs(3)` on the blocking pool. `None` when the probe fails.
 pub(crate) async fn filesystem_space(path: &Path) -> Option<FsSpace> {
@@ -324,14 +316,13 @@ fn check_inodes_free(inodes: Option<InodeSpace>) -> CheckResult {
 /// The operator-facing detail when either inode floor is breached.
 #[must_use]
 pub(crate) fn low_inodes_detail(inodes: Option<InodeSpace>) -> Option<String> {
-    let inodes = inodes?;
-    let InodeSpace { free, total } = inodes;
+    let InodeSpace { free, total } = inodes?;
     if free < MIN_FREE_INODES {
         return Some(format!(
             "low free inodes: {free} of {total} total, minimum {MIN_FREE_INODES}"
         ));
     }
-    if inodes.free_below_fraction(MIN_FREE_INODE_FRACTION) {
+    if free.saturating_mul(MIN_FREE_INODE_FRACTION) < total.get() {
         return Some(format!(
             "low free inodes: {free} of {total} total, minimum {}% of the inode table",
             100 / MIN_FREE_INODE_FRACTION

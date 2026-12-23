@@ -76,17 +76,9 @@ pub(crate) fn xattr_supported() -> bool {
 #[derive(Debug)]
 pub(crate) struct XattrIoError;
 
-/// Why an attribute is being removed; only picks the wording of the failure
-/// warn.
-#[derive(Clone, Copy, Debug)]
-enum Removal {
-    Malformed,
-    Stale,
-}
-
 /// Logs on failure but never propagates errors; an attribute that is not
-/// there (`ENODATA`) is silent.
-fn remove<V: XattrValue>(file: &impl FileExt, display_path: &Path, why: Removal) {
+/// there (`ENODATA`) is silent. `what` words the failure warn.
+fn remove<V: XattrValue>(file: &impl FileExt, display_path: &Path, what: &str) {
     if !xattr_supported() {
         return;
     }
@@ -94,10 +86,6 @@ fn remove<V: XattrValue>(file: &impl FileExt, display_path: &Path, why: Removal)
         && err.kind() != io::ErrorKind::Unsupported
         && err.raw_os_error() != Some(libc::ENODATA)
     {
-        let what = match why {
-            Removal::Malformed => "invalid",
-            Removal::Stale => "stale",
-        };
         warn!(
             "Failed to remove {what} xattr from {} for key `{}`; the {what} value stays on the file:  {}",
             display_path.log_path(),
@@ -111,7 +99,7 @@ fn remove<V: XattrValue>(file: &impl FileExt, display_path: &Path, why: Removal)
 /// by an earlier attempt on the same file (a resumed partial) cannot outlive
 /// the value it belonged to. An absent attribute is success and silent.
 pub(crate) fn remove_stale<V: XattrValue>(file: &impl FileExt, display_path: &Path) {
-    remove::<V>(file, display_path, Removal::Stale);
+    remove::<V>(file, display_path, "stale");
 }
 
 /// Read `V` from the file, distinguishing transient I/O errors from a
@@ -165,7 +153,7 @@ pub(crate) fn try_read<V: XattrValue>(
                 String::from_utf8_lossy(&raw).escape_debug()
             ),
         );
-        remove::<V>(file, display_path, Removal::Malformed);
+        remove::<V>(file, display_path, "invalid");
         return Ok(None);
     };
     Ok(Some(value))

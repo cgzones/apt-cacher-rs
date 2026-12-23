@@ -28,32 +28,15 @@ impl fmt::Display for Segment {
             bytes,
             window,
         } = *self;
-        let label = match kind {
-            SegmentKind::Upstream => "upstream",
-            SegmentKind::Client => "client",
-            SegmentKind::Disconnected => {
-                return write!(
-                    f,
-                    "client disconnected after {} ({})",
-                    HumanFmt::Time(window),
-                    HumanFmt::Size(bytes),
-                );
-            }
-            SegmentKind::Aborted => {
-                return write!(
-                    f,
-                    "delivery stopped after {} ({})",
-                    HumanFmt::Time(window),
-                    HumanFmt::Size(bytes)
-                );
-            }
-        };
-        write!(
-            f,
-            "{label} {} at {}",
-            HumanFmt::Size(bytes),
-            HumanFmt::Rate(bytes, window)
-        )
+        let size = HumanFmt::Size(bytes);
+        let time = HumanFmt::Time(window);
+        let rate = HumanFmt::Rate(bytes, window);
+        match kind {
+            SegmentKind::Upstream => write!(f, "upstream {size} at {rate}"),
+            SegmentKind::Client => write!(f, "client {size} at {rate}"),
+            SegmentKind::Disconnected => write!(f, "client disconnected after {time} ({size})"),
+            SegmentKind::Aborted => write!(f, "delivery stopped after {time} ({size})"),
+        }
     }
 }
 

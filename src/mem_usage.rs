@@ -202,15 +202,10 @@ impl AllocatorTuning {
 }
 
 #[cfg(target_env = "gnu")]
-const fn pinned_threshold(largest_buffer: usize) -> usize {
-    let threshold = largest_buffer.saturating_add(BUFFER_HEADROOM);
-    if threshold < MIN_MMAP_THRESHOLD {
-        MIN_MMAP_THRESHOLD
-    } else if threshold > MAX_MMAP_THRESHOLD {
-        MAX_MMAP_THRESHOLD
-    } else {
-        threshold
-    }
+fn pinned_threshold(largest_buffer: usize) -> usize {
+    largest_buffer
+        .saturating_add(BUFFER_HEADROOM)
+        .clamp(MIN_MMAP_THRESHOLD, MAX_MMAP_THRESHOLD)
 }
 
 /// Pin glibc's mmap threshold just above `largest_buffer`, the biggest block

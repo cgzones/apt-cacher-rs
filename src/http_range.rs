@@ -274,21 +274,19 @@ pub(crate) fn http_parse_range(
         return ParsedRange::Invalid;
     };
 
-    let start = if start.is_empty() {
-        None
-    } else {
-        let Some(s) = parse_digits(start) else {
-            return ParsedRange::Invalid;
-        };
-        Some(s)
+    // An absent position is `Some(None)`, a malformed one `None`.
+    let position = |s: &str| {
+        if s.is_empty() {
+            Some(None)
+        } else {
+            parse_digits(s).map(Some)
+        }
     };
-    let end = if end.is_empty() {
-        None
-    } else {
-        let Some(e) = parse_digits(end) else {
-            return ParsedRange::Invalid;
-        };
-        Some(e)
+    let Some(start) = position(start) else {
+        return ParsedRange::Invalid;
+    };
+    let Some(end) = position(end) else {
+        return ParsedRange::Invalid;
     };
 
     // Syntactic invalidity is checked first so a malformed range is ignored
