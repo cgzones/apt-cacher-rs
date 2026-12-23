@@ -7,6 +7,7 @@ use std::{borrow::Cow, io, str::Utf8Error};
 use tokio::io::AsyncBufRead;
 
 use crate::{
+    cache_layout::NAME_MAX,
     decimal::parse_digits,
     limits::{CappedLine, MAX_INDEX_LINE_LEN, read_line_capped},
     sticky, warn_once, warn_once_or_debug,
@@ -151,6 +152,7 @@ impl Digest {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_bytes(algo: HashAlgo, bytes: &[u8]) -> Option<Self> {
         match algo {
             HashAlgo::Sha256 => bytes
@@ -278,7 +280,7 @@ impl Stanza {
     /// have a longer name; this also bounds pending key storage.
     pub(crate) fn registry_key(&self) -> Option<&str> {
         let key = structured_lookup_key(self.filename()?);
-        (key.len() <= MAX_REGISTRY_KEY_COMPONENT_LEN).then_some(key)
+        (key.len() <= NAME_MAX).then_some(key)
     }
 
     fn reset(&mut self) {
@@ -312,7 +314,7 @@ impl Stanza {
                 }
             },
             TrackedField::Sha256 => self.sha256 = hex_decode_exact::<32>(value),
-            // `chosen` prefers SHA256, so once it is known a SHA512 would
+            // `chosen_digest` prefers SHA256, so once it is known a SHA512 would
             // never be read: skip its 128-digit decode (the field still
             // counts as seen, so a repeat still rejects the stanza).
             TrackedField::Sha512 => {
@@ -339,21 +341,11 @@ impl Stanza {
         }
     }
 
-    pub(crate) fn chosen_digest(&self) -> Option<Digest> {
-        let (algo, digest) = self.chosen()?;
-        Digest::from_bytes(algo, digest)
-    }
-
     /// SHA256 wins, SHA512 is the fallback.
-    pub(crate) fn chosen(&self) -> Option<(HashAlgo, &[u8])> {
+    pub(crate) fn chosen_digest(&self) -> Option<Digest> {
         self.sha256
-            .as_ref()
-            .map(|h| (HashAlgo::Sha256, h.as_slice()))
-            .or_else(|| {
-                self.sha512
-                    .as_ref()
-                    .map(|h| (HashAlgo::Sha512, h.as_slice()))
-            })
+            .map(|digest| Digest::Sha256(Box::new(digest)))
+            .or_else(|| self.sha512.map(|digest| Digest::Sha512(Box::new(digest))))
     }
 }
 
@@ -447,7 +439,7 @@ impl<R: AsyncBufRead + Unpin> StanzaStream<R> {
             );
             return false;
         }
-        if self.stanza.chosen().is_none() {
+        if self.stanza.sha256.is_none() && self.stanza.sha512.is_none() {
             // Fires per stanza on a digest-less index, so degrade after the
             // first.
             warn_once_or_debug!(
@@ -471,9 +463,6 @@ pub(crate) fn byhash_digest_for_algo(algo: HashAlgo, filename: &str) -> Option<D
         HashAlgo::Sha512 => hex_decode_exact::<64>(filename).map(|d| Digest::Sha512(Box::new(d))),
     }
 }
-
-/// Linux's `NAME_MAX`.
-const MAX_REGISTRY_KEY_COMPONENT_LEN: usize = 255;
 
 /// Iterate the `(section, hex, path)` triples of every indented
 /// `<hex> <size> <path>` entry inside a `SHA256:`/`SHA512:` section of a
@@ -880,16 +869,16 @@ mod tests {
     #[test]
     fn stanza_chosen_prefers_sha256_and_falls_back_to_sha512() {
         let mut s = Stanza::new();
-        assert_eq!(s.chosen(), None);
+        assert_eq!(s.chosen_digest(), None);
         s.sha512 = Some([0x22u8; 64]);
         assert_eq!(
-            s.chosen(),
-            Some((HashAlgo::Sha512, [0x22u8; 64].as_slice()))
+            s.chosen_digest(),
+            Some(Digest::Sha512(Box::new([0x22u8; 64])))
         );
         s.sha256 = Some([0x11u8; 32]);
         assert_eq!(
-            s.chosen(),
-            Some((HashAlgo::Sha256, [0x11u8; 32].as_slice()))
+            s.chosen_digest(),
+            Some(Digest::Sha256(Box::new([0x11u8; 32])))
         );
     }
 
@@ -900,7 +889,7 @@ mod tests {
         s.ingest_text("Description: a stub\n");
         s.ingest_text(" continued description text\n");
         assert_eq!(s.filename(), None);
-        assert_eq!(s.chosen(), None);
+        assert_eq!(s.chosen_digest(), None);
     }
 
     #[test]
@@ -941,7 +930,7 @@ mod tests {
     fn stanza_ingest_ignores_unrecognized_digest_fields() {
         let mut stanza = Stanza::new();
         stanza.ingest_text(&format!("MD5sum: {}\n", hex_encode(&[0u8; 32])));
-        assert_eq!(stanza.chosen(), None);
+        assert_eq!(stanza.chosen_digest(), None);
     }
 
     #[test]
@@ -957,7 +946,10 @@ mod tests {
         s.ingest_text("Filename: pool/main/a/abc/abc_1.0_amd64.deb\n");
         s.ingest_text(&format!("SHA256: {}\n", hex_encode(&[0xab; 32])));
         assert_eq!(s.filename(), Some("pool/main/a/abc/abc_1.0_amd64.deb"),);
-        assert_eq!(s.chosen(), Some((HashAlgo::Sha256, [0xab; 32].as_slice())));
+        assert_eq!(
+            s.chosen_digest(),
+            Some(Digest::Sha256(Box::new([0xab; 32])))
+        );
     }
 
     #[test]
@@ -994,15 +986,21 @@ mod tests {
         let mut s = Stanza::new();
         s.ingest_text(&format!("SHA256: {}", hex_encode(&[0x11; 32])));
         s.ingest_text(&sha512);
-        assert_eq!(s.sha512, None, "never read: `chosen` prefers SHA256");
-        assert_eq!(s.chosen(), Some((HashAlgo::Sha256, [0x11; 32].as_slice())));
+        assert_eq!(s.sha512, None, "never read: `chosen_digest` prefers SHA256");
+        assert_eq!(
+            s.chosen_digest(),
+            Some(Digest::Sha256(Box::new([0x11; 32])))
+        );
 
         // A SHA512 listed first is kept, and SHA256 still wins.
         let mut s = Stanza::new();
         s.ingest_text(&sha512);
         s.ingest_text(&format!("SHA256: {}", hex_encode(&[0x11; 32])));
         assert_eq!(s.sha512, Some([0x22; 64]));
-        assert_eq!(s.chosen(), Some((HashAlgo::Sha256, [0x11; 32].as_slice())));
+        assert_eq!(
+            s.chosen_digest(),
+            Some(Digest::Sha256(Box::new([0x11; 32])))
+        );
     }
 
     #[test]
@@ -1025,7 +1023,7 @@ mod tests {
                 s.filename()
                     .expect("only stanzas with a Filename are yielded")
                     .to_owned(),
-                s.chosen().map(|(algo, _)| algo),
+                s.chosen_digest().map(|digest| digest.algo()),
             ));
         }
         out
@@ -1119,7 +1117,7 @@ mod tests {
         s.ingest_text(&format!("\tSHA256: {}\n", hex_encode(&[0xee; 32])));
         s.ingest_text(&format!("  SHA512: {}\n", hex_encode(&[0xee; 64])));
         assert_eq!(s.filename(), None);
-        assert_eq!(s.chosen(), None);
+        assert_eq!(s.chosen_digest(), None);
     }
 
     #[tokio::test]
@@ -1134,8 +1132,8 @@ mod tests {
         let stanza = stream.next().await.expect("readable").expect("one stanza");
         assert_eq!(stanza.filename(), Some("pool/a.deb"));
         assert_eq!(
-            stanza.chosen(),
-            Some((HashAlgo::Sha256, [0x11u8; 32].as_slice()))
+            stanza.chosen_digest(),
+            Some(Digest::Sha256(Box::new([0x11u8; 32])))
         );
         assert!(stream.next().await.expect("readable").is_none());
     }
@@ -1503,8 +1501,8 @@ mod tests {
 
     #[test]
     fn registry_key_rejects_names_no_cache_file_can_have() {
-        let at_cap = "a".repeat(MAX_REGISTRY_KEY_COMPONENT_LEN);
-        let over_cap = "a".repeat(MAX_REGISTRY_KEY_COMPONENT_LEN + 1);
+        let at_cap = "a".repeat(NAME_MAX);
+        let over_cap = "a".repeat(NAME_MAX + 1);
         // Only the basename becomes a structured key, so a long directory
         // part does not matter...
         let long_dir = format!("pool/{}{at_cap}", "d/".repeat(1000));
