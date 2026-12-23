@@ -1454,13 +1454,11 @@ async fn serve_planned(
 }
 
 /// The readiness primitive is shared, but its public adapters identify the
-/// socket owner. No typed failure travels through an `io::Error`.
+/// socket owner: the client's is awaited for writes, the upstream's for reads.
+/// No typed failure travels through an `io::Error`.
 enum SocketWaitError {
     Io(std::io::Error),
-    Timeout {
-        operation: &'static str,
-        duration: std::time::Duration,
-    },
+    Timeout(std::time::Duration),
     Rate(InsufficientRate),
 }
 
@@ -1468,10 +1466,10 @@ impl SocketWaitError {
     fn client(self) -> ClientError {
         match self {
             Self::Io(error) => ClientError::io("client socket readiness", error),
-            Self::Timeout {
-                operation,
-                duration,
-            } => ClientError::timeout(operation, duration),
+            Self::Timeout(duration) => {
+                metrics::HTTP_TIMEOUT_CLIENT_BODY.increment();
+                ClientError::timeout("client write timed out", duration)
+            }
             Self::Rate(rate) => ClientError::rate(rate),
         }
     }
@@ -1480,20 +1478,13 @@ impl SocketWaitError {
     fn upstream(self) -> UpstreamError {
         match self {
             Self::Io(error) => UpstreamError::io("upstream socket readiness", error),
-            Self::Timeout {
-                operation,
-                duration,
-            } => UpstreamError::timeout(operation, duration),
+            Self::Timeout(duration) => {
+                metrics::HTTP_TIMEOUT_UPSTREAM_READ.increment();
+                UpstreamError::timeout("upstream read timed out", duration)
+            }
             Self::Rate(rate) => UpstreamError::rate(rate),
         }
     }
-}
-
-#[derive(Copy, Clone)]
-enum SocketReadiness {
-    #[cfg(feature = "splice")]
-    Readable,
-    Writable,
 }
 
 /// Cadence for the rate-check tick: roughly five samples per
@@ -1515,21 +1506,10 @@ fn rate_check_tick(rc: &RateChecker) -> std::time::Duration {
 /// iteration allocates a timer.
 async fn wait_socket_rated(
     socket: &TcpStream,
-    op: SocketReadiness,
+    interest: Interest,
     rate_checker: &mut Option<RateChecker>,
     http_timeout: std::time::Duration,
 ) -> Result<(), SocketWaitError> {
-    let timeout_msg = match op {
-        #[cfg(feature = "splice")]
-        SocketReadiness::Readable => "upstream read timed out",
-        SocketReadiness::Writable => "client write timed out",
-    };
-    let bump_timeout = || match op {
-        #[cfg(feature = "splice")]
-        SocketReadiness::Readable => metrics::HTTP_TIMEOUT_UPSTREAM_READ.increment(),
-        SocketReadiness::Writable => metrics::HTTP_TIMEOUT_CLIENT_BODY.increment(),
-    };
-
     let outer = tokio::time::sleep(http_timeout);
     tokio::pin!(outer);
 
@@ -1540,13 +1520,9 @@ async fn wait_socket_rated(
     loop {
         tokio::select! {
             biased;
-            result = async {
-                match op {
-                    #[cfg(feature = "splice")]
-                    SocketReadiness::Readable => socket.readable().await,
-                    SocketReadiness::Writable => socket.writable().await,
-                }
-            } => return result.map_err(SocketWaitError::Io),
+            result = socket.ready(interest) => {
+                return result.map(|_ready| ()).map_err(SocketWaitError::Io);
+            }
             () = &mut tick, if rate_checker.is_some() => {
                 if let Some(rc) = rate_checker {
                     rc.add(0);
@@ -1556,10 +1532,7 @@ async fn wait_socket_rated(
                 }
                 tick.as_mut().reset(tokio::time::Instant::now() + tick_period);
             }
-            () = &mut outer => {
-                bump_timeout();
-                return Err(SocketWaitError::Timeout { operation: timeout_msg, duration: http_timeout });
-            }
+            () = &mut outer => return Err(SocketWaitError::Timeout(http_timeout)),
         }
     }
 }
@@ -1609,14 +1582,9 @@ pub(crate) async fn wait_writable_rated(
     rate_checker: &mut Option<RateChecker>,
     http_timeout: std::time::Duration,
 ) -> Result<(), ClientError> {
-    wait_socket_rated(
-        socket,
-        SocketReadiness::Writable,
-        rate_checker,
-        http_timeout,
-    )
-    .await
-    .map_err(SocketWaitError::client)
+    wait_socket_rated(socket, Interest::WRITABLE, rate_checker, http_timeout)
+        .await
+        .map_err(SocketWaitError::client)
 }
 
 #[cfg(feature = "splice")]
@@ -1625,14 +1593,9 @@ pub(crate) async fn wait_readable_rated(
     rate_checker: &mut Option<RateChecker>,
     http_timeout: std::time::Duration,
 ) -> Result<(), UpstreamError> {
-    wait_socket_rated(
-        socket,
-        SocketReadiness::Readable,
-        rate_checker,
-        http_timeout,
-    )
-    .await
-    .map_err(SocketWaitError::upstream)
+    wait_socket_rated(socket, Interest::READABLE, rate_checker, http_timeout)
+        .await
+        .map_err(SocketWaitError::upstream)
 }
 
 /// Like [`crate::http_helpers::write_all_to_stream`], but additionally enforces
