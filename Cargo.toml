@@ -92,7 +92,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 ] }
 thiserror = "2"
 time = { version = "0.3.47", features = ["formatting", "macros", "parsing"] }
-tokio = { version = "1.52.0", features = ["fs", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "parking_lot", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.10", features = ["io"] }
 toml = { version = "1.0.3", default-features = false, features = ["std", "parse", "serde"] }
 tower-service = { version = "0.3.3", optional = true }
@@ -109,7 +109,7 @@ xattr = "1.6.1"
 mimalloc = "0.1.48"
 
 [dev-dependencies]
-tokio = { version = "1.52.0", features = ["test-util"] }
+tokio = { version = "1.55.0", features = ["test-util"] }
 nix = { version = "0.32", features = ["poll", "signal"] }
 # Use the same crypto provider for the mock certificates and TLS server.
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
