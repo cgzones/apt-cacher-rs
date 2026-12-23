@@ -396,15 +396,14 @@ mod via_hyper {
     /// shrink the reference set and over-evict.
     async fn body_to_file(
         body: &mut ProxyCacheBody,
-        file: std::fs::File,
+        file: tokio::fs::File,
         max_bytes: NonZero<u64>,
     ) -> Result<(std::fs::File, u64), PackagesBufferError> {
         // Through Tokio, so the writes run on the blocking pool: a memfd
         // write allocates pages and can enter direct reclaim under memory
         // pressure, which must not stall a runtime worker. The buffer makes
         // that one pool round trip per batch instead of one per frame.
-        let mut writer =
-            BufWriter::with_capacity(MEMFD_WRITE_BATCH, tokio::fs::File::from_std(file));
+        let mut writer = BufWriter::with_capacity(MEMFD_WRITE_BATCH, file);
 
         let mut written: u64 = 0;
         while let Some(next) = body.frame().await {
@@ -439,9 +438,8 @@ mod via_hyper {
 
     /// A close-on-exec in-memory file named `name` (the name only shows in
     /// `/proc/<pid>/fd`).
-    fn memfd_file(name: &str) -> nix::Result<std::fs::File> {
-        let fd = memfd_create(name, MFdFlags::MFD_CLOEXEC)?;
-        Ok(std::fs::File::from(fd))
+    fn memfd_file(name: &str) -> nix::Result<tokio::fs::File> {
+        memfd_create(name, MFdFlags::MFD_CLOEXEC).map(tokio::fs::File::from)
     }
 
     async fn packages_body_to_memfd(
