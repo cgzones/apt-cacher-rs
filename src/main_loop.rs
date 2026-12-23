@@ -207,7 +207,7 @@ pub(crate) async fn main_loop(
     flat_blocklist::init(&mirrors);
 
     let (db_task_tx, db_task_rx) = tokio::sync::mpsc::channel(config.db_channel_capacity.get());
-    let (db_shutdown_tx, db_shutdown_rx) = tokio::sync::watch::channel(false);
+    let (db_shutdown_tx, db_shutdown_rx) = tokio::sync::oneshot::channel();
     let db_join = {
         let database = database.clone();
         let flush_max_count = config.db_batch_flush_max_count.get();
@@ -482,7 +482,7 @@ pub(crate) async fn main_loop(
     info!("Ready and listening on http://{addr}");
 
     let drain_db_task = async move {
-        if db_shutdown_tx.send(true).is_err() {
+        if db_shutdown_tx.send(()).is_err() {
             warn!(
                 "Database task already exited before the shutdown signal was sent; continuing shutdown without draining it"
             );

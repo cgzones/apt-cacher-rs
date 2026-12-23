@@ -348,7 +348,7 @@ async fn stage(
 }
 
 // Commands are received in chunks of up to this many: one `select!` round
-// (shutdown watch, interval tick, channel) and one permit release per chunk
+// (shutdown signal, interval tick, channel) and one permit release per chunk
 // instead of per command. The `biased` order already keeps the tick and the
 // shutdown arm ahead of the channel, so the chunk size only amortises that
 // overhead; it is not what keeps a busy producer from starving them.
@@ -441,7 +441,7 @@ async fn flush_last_seen(db: &Database, cache: &mut HashMap<Mirror, CachedMirror
 pub(crate) async fn db_loop(
     database: Database,
     db_thread_rx: tokio::sync::mpsc::Receiver<DatabaseCommand>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
     flush_max_count: usize,
     flush_interval: StdDuration,
 ) {
@@ -475,11 +475,9 @@ pub(crate) async fn db_loop(
     metrics::DB_MIRROR_CACHE_ENTRIES.set(cache.len() as u64);
 
     let mut buf = BatchBuffers::default();
-    let mut interval = tokio::time::interval(flush_interval);
+    let first_flush = tokio::time::Instant::now() + flush_interval;
+    let mut interval = tokio::time::interval_at(first_flush, flush_interval);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    // First tick fires immediately; consume it so the first real flush waits
-    // a full interval after startup.
-    interval.tick().await;
 
     let mut at_cap = false;
     let max_capacity = db_thread_rx.max_capacity();
@@ -493,25 +491,24 @@ pub(crate) async fn db_loop(
             // starve it and `last_seen` flushes would never run), and only
             // then do we accept the next bounded chunk of commands.
             biased;
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    debug!("Database task shutdown requested, draining...");
-                    // Stop accepting new commands so any in-flight `send_db_command`
-                    // observes a closed channel and can drop the event with a
-                    // metric bump rather than queueing into a buffer we will
-                    // never drain.
-                    db_thread_rx.close();
-                    // Non-blocking drain: a `send` that was handed a slot
-                    // before `close()` fails on its next poll anyway, so
-                    // nothing is gained by parking on the channel, and a
-                    // parked drain could only end via the caller's timeout.
-                    // The whole backlog goes out in one shutdown flush;
-                    // `batch_insert_*` chunk to the bind-parameter limit.
-                    while let Ok(cmd) = db_thread_rx.try_recv() {
-                        stage(&database, &mut cache, &mut buf, cmd).await;
-                    }
-                    break;
+            // A dropped sender means shutdown too.
+            _ = &mut shutdown => {
+                debug!("Database task shutdown requested, draining...");
+                // Stop accepting new commands so any in-flight `send_db_command`
+                // observes a closed channel and can drop the event with a
+                // metric bump rather than queueing into a buffer we will
+                // never drain.
+                db_thread_rx.close();
+                // Non-blocking drain: a `send` that was handed a slot
+                // before `close()` fails on its next poll anyway, so
+                // nothing is gained by parking on the channel, and a
+                // parked drain could only end via the caller's timeout.
+                // The whole backlog goes out in one shutdown flush;
+                // `batch_insert_*` chunk to the bind-parameter limit.
+                while let Ok(cmd) = db_thread_rx.try_recv() {
+                    stage(&database, &mut cache, &mut buf, cmd).await;
                 }
+                break;
             }
             _ = interval.tick() => {
                 flush_batches(&database, &mut buf, FlushReason::ByTime).await;
@@ -558,7 +555,7 @@ pub(crate) async fn db_loop(
 mod tests {
     use std::net::Ipv4Addr;
 
-    use tokio::sync::{mpsc, oneshot, watch};
+    use tokio::sync::{mpsc, oneshot};
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
 
@@ -589,7 +586,7 @@ mod tests {
         fn spawn(
             &self,
             rx: mpsc::Receiver<DatabaseCommand>,
-            shutdown_rx: watch::Receiver<bool>,
+            shutdown_rx: oneshot::Receiver<()>,
             flush_max_count: usize,
             flush_interval: StdDuration,
         ) -> JoinHandle<()> {
@@ -666,7 +663,7 @@ mod tests {
     async fn a_cache_hit_sighting_never_creates_an_origin() {
         let fixture = Fixture::new().await;
         let (tx, rx) = mpsc::channel(128);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = fixture.spawn(rx, shutdown_rx, 2, StdDuration::from_secs(3600));
 
         tx.send(origin_cmd("binary-i386", OriginSighting::CacheHit))
@@ -686,7 +683,7 @@ mod tests {
             "only the upstream-verified scope may exist"
         );
 
-        shutdown_tx.send(true).expect("shutdown");
+        shutdown_tx.send(()).expect("shutdown");
         join(task).await;
     }
 
@@ -696,7 +693,7 @@ mod tests {
     async fn a_cache_hit_sighting_refreshes_an_existing_origin() {
         let fixture = Fixture::new().await;
         let (tx, rx) = mpsc::channel(128);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = fixture.spawn(rx, shutdown_rx, 1, StdDuration::from_secs(3600));
 
         tx.send(origin_cmd("binary-amd64", OriginSighting::Upstream))
@@ -723,7 +720,7 @@ mod tests {
 
         assert_eq!(fixture.origins().await, 1, "no second row was minted");
 
-        shutdown_tx.send(true).expect("shutdown");
+        shutdown_tx.send(()).expect("shutdown");
         join(task).await;
     }
 
@@ -731,7 +728,7 @@ mod tests {
     async fn deleted_mirror_rows_leave_the_mirror_id_cache() {
         let fixture = Fixture::new().await;
         let (tx, rx) = mpsc::channel(128);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         // Every row flushes at once, so nothing is staged at the delete.
         let task = fixture.spawn(rx, shutdown_rx, 1, StdDuration::from_secs(3600));
         let old_id = seeded_mirror_id(&fixture).await;
@@ -743,7 +740,7 @@ mod tests {
         tx.send(transfer(1))
             .await
             .expect("send transfer after delete");
-        shutdown_tx.send(true).expect("shutdown");
+        shutdown_tx.send(()).expect("shutdown");
         join(task).await;
 
         let ids = fixture.database.load_all_mirror_ids().await.expect("ids");
@@ -758,7 +755,7 @@ mod tests {
     async fn a_mirror_with_staged_rows_is_kept() {
         let fixture = Fixture::new().await;
         let (tx, rx) = mpsc::channel(128);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         // Staged, not flushed (the interval is an hour away).
         let task = fixture.spawn(rx, shutdown_rx, 4096, StdDuration::from_secs(3600));
         let old_id = seeded_mirror_id(&fixture).await;
@@ -766,7 +763,7 @@ mod tests {
         tx.send(transfer(0)).await.expect("send staged transfer");
         assert_eq!(delete(&tx, old_id).await, vec![old_id]);
 
-        shutdown_tx.send(true).expect("shutdown");
+        shutdown_tx.send(()).expect("shutdown");
         join(task).await;
 
         let ids = fixture.database.load_all_mirror_ids().await.expect("ids");
@@ -821,7 +818,7 @@ mod tests {
     async fn receive_chunks_preserve_size_flush_and_channel_close_tail() {
         let fixture = Fixture::new().await;
         let (tx, rx) = mpsc::channel(128);
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = fixture.spawn(rx, shutdown_rx, 7, StdDuration::from_secs(3600));
         // More than two receive chunks, with a row threshold that does not
         // divide the receive limit. Ping must not force an early row flush.
@@ -844,8 +841,8 @@ mod tests {
         }
         let (tail_reply, tail_received) = oneshot::channel();
         assert!(tx.send(DatabaseCommand::Ping(tail_reply)).await.is_ok());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        shutdown_tx.send(true).expect("shutdown");
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        shutdown_tx.send(()).expect("shutdown");
         let task = fixture.spawn(rx, shutdown_rx, 7, StdDuration::from_secs(3600));
         timeout(TEST_TIMEOUT, tx.closed())
             .await
@@ -864,7 +861,7 @@ mod tests {
     async fn busy_queue_still_flushes_by_time_and_observes_shutdown() {
         let fixture = Fixture::new().await;
         let (tx, rx) = mpsc::channel(128);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let task = fixture.spawn(rx, shutdown_rx, 4096, StdDuration::from_millis(10));
         ping(&tx).await;
         // Repeating one origin keeps the staged row count below the size
@@ -898,7 +895,7 @@ mod tests {
         .await
         .expect("periodic flush while producer is active");
         assert!(!producer.is_finished());
-        shutdown_tx.send(true).expect("shutdown");
+        shutdown_tx.send(()).expect("shutdown");
         join(task).await;
         join(producer).await;
     }

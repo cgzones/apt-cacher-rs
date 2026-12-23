@@ -319,10 +319,9 @@ fn reap_idle_pool() {
 /// One tick per [`POOL_IDLE_TIMEOUT`], so an entry lives at most twice the
 /// timeout on an otherwise idle proxy.
 pub(crate) async fn pool_reaper() {
-    let mut interval = tokio::time::interval(POOL_IDLE_TIMEOUT.into());
+    let period = Duration::from(POOL_IDLE_TIMEOUT);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first tick fires at once; nothing has idled out yet.
-    interval.tick().await;
     #[expect(
         clippy::infinite_loop,
         reason = "a runtime-lifetime task: the main loop's return drops the runtime and the task with it"
