@@ -2227,7 +2227,7 @@ async fn serve_unfinished_sendfile(
 /// pending.
 #[cfg(feature = "hyper")]
 struct MaybePrependedStream {
-    prepend: Option<BytesMut>,
+    prepend: BytesMut,
     stream: TcpStream,
     /// Reads past `prepend` never reach `stream`.
     gated: bool,
@@ -2236,7 +2236,11 @@ struct MaybePrependedStream {
 #[cfg(feature = "hyper")]
 impl MaybePrependedStream {
     fn new(prepend: BytesMut, stream: TcpStream) -> Self {
-        Self::with_gate(prepend, stream, false)
+        Self {
+            prepend,
+            stream,
+            gated: false,
+        }
     }
 
     /// A stream that yields `request` and then nothing: a read past it
@@ -2245,25 +2249,15 @@ impl MaybePrependedStream {
     /// (`hyper_conn::serve_handoff_request`). The pending read registers no
     /// wake-up; nothing but the hand-back ends it.
     fn single_request(request: BytesMut, stream: TcpStream) -> Self {
-        Self::with_gate(request, stream, true)
-    }
-
-    fn with_gate(prepend: BytesMut, stream: TcpStream, gated: bool) -> Self {
-        let prepend = if prepend.is_empty() {
-            None
-        } else {
-            Some(prepend)
-        };
-
         Self {
-            prepend,
+            prepend: request,
             stream,
-            gated,
+            gated: true,
         }
     }
 
     /// The socket back, with the prepended bytes nothing read.
-    fn into_parts(self) -> (TcpStream, Option<BytesMut>) {
+    fn into_parts(self) -> (TcpStream, BytesMut) {
         let Self {
             prepend,
             stream,
@@ -2278,14 +2272,12 @@ impl MaybePrependedStream {
 /// pipelined requests held back from it -- stream order. All but the last
 /// are empty unless hyper stopped short of the request it was given.
 #[cfg(feature = "hyper")]
-fn reassemble_unparsed(unparsed: &[u8], unread: Option<BytesMut>, pipelined: BytesMut) -> BytesMut {
-    if unparsed.is_empty() && unread.as_ref().is_none_or(BytesMut::is_empty) {
+fn reassemble_unparsed(unparsed: &[u8], unread: BytesMut, pipelined: BytesMut) -> BytesMut {
+    if unparsed.is_empty() && unread.is_empty() {
         return pipelined;
     }
     let mut buf = BytesMut::from(unparsed);
-    if let Some(unread) = unread {
-        buf.unsplit(unread);
-    }
+    buf.unsplit(unread);
     buf.unsplit(pipelined);
     buf
 }
@@ -2299,12 +2291,13 @@ impl AsyncRead for MaybePrependedStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if let Some(prepend) = &mut this.prepend {
-            let n = std::cmp::min(prepend.len(), buf.remaining());
-            buf.put_slice(&prepend[..n]);
-            prepend.advance(n);
-            if prepend.is_empty() {
-                this.prepend = None;
+        if !this.prepend.is_empty() {
+            let n = std::cmp::min(this.prepend.len(), buf.remaining());
+            buf.put_slice(&this.prepend[..n]);
+            this.prepend.advance(n);
+            if this.prepend.is_empty() {
+                // Free the allocation; the connection may live much longer.
+                this.prepend = BytesMut::new();
             }
             return Poll::Ready(Ok(()));
         }
