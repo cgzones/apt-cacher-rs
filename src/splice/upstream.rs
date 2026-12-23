@@ -11,7 +11,7 @@ use std::{
     num::NonZero,
     os::fd::{AsRawFd as _, RawFd},
     pin::Pin,
-    sync::OnceLock,
+    sync::{LazyLock, OnceLock},
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -171,12 +171,8 @@ struct PooledConn {
 /// building a key for a lookup does not allocate.
 type PoolKey = (WireHost, u16, bool);
 
-static UPSTREAM_POOL: OnceLock<parking_lot::Mutex<hashbrown::HashMap<PoolKey, Vec<PooledConn>>>> =
-    OnceLock::new();
-
-fn upstream_pool() -> &'static parking_lot::Mutex<hashbrown::HashMap<PoolKey, Vec<PooledConn>>> {
-    UPSTREAM_POOL.get_or_init(|| parking_lot::Mutex::new(hashbrown::HashMap::new()))
-}
+static UPSTREAM_POOL: LazyLock<parking_lot::Mutex<hashbrown::HashMap<PoolKey, Vec<PooledConn>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(hashbrown::HashMap::new()));
 
 /// Validated transport destination, independent of cache paths and identity.
 #[derive(Clone, Copy, Debug)]
@@ -242,7 +238,7 @@ pub(super) enum PoolCheckout {
 /// Pop one entry for the key, most recently returned first. The caller
 /// checks its age and liveness, and drops it outside the pool lock.
 fn pool_pop(host: &WireHost, port: u16, is_tls: bool) -> Option<PooledConn> {
-    let mut map = upstream_pool().lock();
+    let mut map = UPSTREAM_POOL.lock();
     let key = (host.clone(), port, is_tls);
     let conns = map.get_mut(&key)?;
 
@@ -306,7 +302,7 @@ fn pool_take_idle(
 /// from [`pool_evictor`], off the per-request path.
 fn evict_idle_pool() {
     let now = coarsetime::Instant::now();
-    let expired = pool_take_idle(&mut upstream_pool().lock(), now);
+    let expired = pool_take_idle(&mut UPSTREAM_POOL.lock(), now);
     if !expired.is_empty() {
         debug!(
             "splice proxy: evicted {} idle pooled upstream connection(s)",
@@ -336,7 +332,7 @@ pub(crate) async fn pool_evictor() {
 /// checkout and in [`pool_evictor`]; an evicted socket drops outside the lock.
 fn pool_return(host: &WireHost, port: u16, conn: UpstreamConn) {
     let is_tls = conn.is_tls();
-    let mut map = upstream_pool().lock();
+    let mut map = UPSTREAM_POOL.lock();
     let conns = map.entry((host.clone(), port, is_tls)).or_default();
     let evicted = (conns.len() >= UPSTREAM_POOL_MAX_IDLE_PER_HOST).then(|| {
         debug!("splice proxy: evicting oldest pooled connection for {host}:{port} (pool full)");
@@ -962,7 +958,7 @@ mod tests {
                 conn: UpstreamConn::Tcp(expired),
                 idle_since: now - (POOL_IDLE_TIMEOUT + coarsetime::Duration::from_secs(1)),
             });
-            upstream_pool()
+            UPSTREAM_POOL
                 .lock()
                 .insert((host.clone(), 80, false), entries);
 
@@ -991,7 +987,7 @@ mod tests {
         let fresh_host = test_host("pool-evict-idle-fresh.invalid");
 
         let now = coarsetime::Instant::now();
-        let mut map = upstream_pool().lock();
+        let mut map = UPSTREAM_POOL.lock();
         map.insert(
             (stale_host.clone(), 80, false),
             vec![PooledConn {
@@ -1010,7 +1006,7 @@ mod tests {
 
         evict_idle_pool();
 
-        let map = upstream_pool().lock();
+        let map = UPSTREAM_POOL.lock();
         let stale_present = map.contains_key(&(stale_host, 80, false));
         let fresh_present = map.contains_key(&(fresh_host, 80, false));
         drop(map);

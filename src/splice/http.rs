@@ -38,7 +38,7 @@ use crate::limits::{MAX_UPSTREAM_HEADER_SIZE, MAX_UPSTREAM_HEADERS};
 use crate::precise_instant::PreciseInstant;
 use crate::rate_checker::RateChecker;
 use crate::sendfile_conn::write_all_to_stream_rated;
-use crate::transfer_error::{ClientError, DeliveryFailure, UpstreamError};
+use crate::transfer_error::{DeliveryFailure, UpstreamError};
 use crate::upstream_head::{
     BodyFraming, ResponseRejection, UpstreamHead, is_followed_redirect, resolve_body_framing,
     well_formed_etag,
@@ -297,37 +297,8 @@ impl BodyFraming {
         body_prefix: &[u8],
         max_bytes: usize,
     ) -> Result<u64, DeliveryFailure> {
-        async fn write_prefix(
-            client_stream: &TcpStream,
-            body_prefix: &[u8],
-        ) -> Result<(), ClientError> {
-            if body_prefix.is_empty() {
-                return Ok(());
-            }
-            let config = global_config();
-            let mut rate_checker = RateChecker::from_config(config);
-            write_all_to_stream_rated(
-                client_stream,
-                body_prefix,
-                &mut rate_checker,
-                config.http_timeout,
-            )
-            .await?;
-            metrics::BYTES_SERVED_RELAY.increment_by(body_prefix.len() as u64);
-            Ok(())
-        }
-
         let prefix_len = body_prefix.len() as u64;
-        match self {
-            Self::ContentLength(cl) => {
-                write_prefix(client_stream, body_prefix).await?;
-                let remaining = cl.saturating_sub(prefix_len);
-                let forwarded =
-                    forward_upstream_body(&mut upstream, client_stream, Some(remaining), max_bytes)
-                        .await?;
-                upstream.complete();
-                Ok(prefix_len + forwarded)
-            }
+        let remaining = match self {
             Self::Chunked => {
                 // The helper consumes and strips trailers so the upstream
                 // connection stays reusable on success.
@@ -340,21 +311,34 @@ impl BodyFraming {
                 )
                 .await?;
                 upstream.complete();
-                Ok(forwarded)
+                return Ok(forwarded);
             }
-            Self::CloseDelimited => {
-                // Unlike the chunked arm, `max_bytes` caps only what follows
-                // `body_prefix`, so the relay may forward up to the prefix's
-                // length past it. Accepted: the prefix is what the head read
-                // pulled in behind the head (a few KiB, never more than one
-                // read), and the body streams through a fixed buffer, so the
-                // cap bounds how long a relay runs, not what it holds.
-                write_prefix(client_stream, body_prefix).await?;
-                let forwarded =
-                    forward_upstream_body(&mut upstream, client_stream, None, max_bytes).await?;
-                Ok(prefix_len + forwarded)
-            }
+            Self::ContentLength(cl) => Some(cl.saturating_sub(prefix_len)),
+            // Unlike the chunked arm, `max_bytes` caps only what follows
+            // `body_prefix`, so the relay may forward up to the prefix's
+            // length past it. Accepted: the prefix is what the head read
+            // pulled in behind the head (a few KiB, never more than one
+            // read), and the body streams through a fixed buffer, so the
+            // cap bounds how long a relay runs, not what it holds.
+            Self::CloseDelimited => None,
+        };
+        if !body_prefix.is_empty() {
+            let config = global_config();
+            write_all_to_stream_rated(
+                client_stream,
+                body_prefix,
+                &mut RateChecker::from_config(config),
+                config.http_timeout,
+            )
+            .await?;
+            metrics::BYTES_SERVED_RELAY.increment_by(prefix_len);
         }
+        let forwarded =
+            forward_upstream_body(&mut upstream, client_stream, remaining, max_bytes).await?;
+        if remaining.is_some() {
+            upstream.complete();
+        }
+        Ok(prefix_len + forwarded)
     }
 
     /// Read the whole response body into memory, framed per `self`, up to

@@ -320,21 +320,19 @@ pub(super) async fn standard_upstream_connect(
         tokio::time::sleep(delay).await;
     };
     let scheme = up.scheme();
-    if let Some(decision) = decision {
-        // Only an upgrade attempt learns a scheme: a configured or remembered
-        // one has nothing to teach, and in a full cache its entry would take
-        // a learned fallback's slot.
-        if decision.is_upgrade_attempt() && scheme_cache::record_success(endpoint.into(), scheme) {
+    // Only an upgrade attempt learns a scheme: a configured or remembered
+    // one has nothing to teach, and in a full cache its entry would take
+    // a learned fallback's slot.
+    if decision.is_some_and(SchemeDecision::is_upgrade_attempt) {
+        if scheme_cache::record_success(endpoint.into(), scheme) {
             debug!(
                 "splice proxy: cached {scheme} scheme for {}",
                 endpoint.format_authority()
             );
         }
-        if decision.is_upgrade_attempt() {
-            match scheme {
-                Scheme::Https => metrics::HTTPS_UPGRADE_SUCCEEDED.increment(),
-                Scheme::Http => metrics::HTTPS_UPGRADE_REVERTED.increment(),
-            }
+        match scheme {
+            Scheme::Https => metrics::HTTPS_UPGRADE_SUCCEEDED.increment(),
+            Scheme::Http => metrics::HTTPS_UPGRADE_REVERTED.increment(),
         }
     }
 
