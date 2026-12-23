@@ -612,14 +612,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     // written by then can be lost when the process exits. If the queue stays
     // full for the 100 ms, the appender instead reports that with a
     // `println!` that can block.
+    let log_writer = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .lossy(false)
+        .buffered_lines_limit(LOG_QUEUE_LINES);
     let ((writer, _log_guard), ansi) = match output_log_file {
-        config::LogDestination::Console => (
-            tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .lossy(false)
-                .buffered_lines_limit(LOG_QUEUE_LINES)
-                .finish(std::io::stderr()),
-            stderr_is_tty,
-        ),
+        config::LogDestination::Console => (log_writer.finish(std::io::stderr()), stderr_is_tty),
 
         config::LogDestination::File(path) => {
             #[expect(
@@ -649,13 +646,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
                 .set(Arc::clone(&log_file_handle.control))
                 .expect("Initial set in main() should succeed");
 
-            (
-                tracing_appender::non_blocking::NonBlockingBuilder::default()
-                    .lossy(false)
-                    .buffered_lines_limit(LOG_QUEUE_LINES)
-                    .finish(log_file_handle),
-                false,
-            )
+            (log_writer.finish(log_file_handle), false)
         }
     };
 

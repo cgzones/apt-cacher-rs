@@ -481,27 +481,7 @@ pub(crate) async fn main_loop(
     ClientAcls::new(config, global_webif_hosts()).warn_if_unreachable(addr);
     info!("Ready and listening on http://{addr}");
 
-    let drain_db_task = async move {
-        if db_shutdown_tx.send(()).is_err() {
-            warn!(
-                "Database task already exited before the shutdown signal was sent; continuing shutdown without draining it"
-            );
-        }
-        match tokio::time::timeout(DB_DRAIN_TIMEOUT, db_join).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => error!(
-                "Database task did not exit cleanly; buffered download/delivery/origin rows are lost:  {}",
-                ErrorReport(&err)
-            ),
-            Err(_) => error!(
-                "Database task did not drain within {}; abandoning it and losing the buffered download/delivery/origin rows",
-                HumanFmt::Time(DB_DRAIN_TIMEOUT)
-            ),
-        }
-    };
-    tokio::pin!(drain_db_task);
-
-    loop {
+    let signal = loop {
         trace!(
             "Active downloads ({}):  {:?}",
             appstate.active_downloads.len(),
@@ -509,18 +489,8 @@ pub(crate) async fn main_loop(
         );
 
         let next = tokio::select! {
-            _ = int_signal.recv() => {
-                info!("SIGINT received, stopping...");
-                log_shutdown_summary("SIGINT", &appstate.active_downloads);
-                drain_db_task.as_mut().await;
-                return Ok(());
-            },
-            _ = term_signal.recv() => {
-                info!("SIGTERM received, stopping...");
-                log_shutdown_summary("SIGTERM", &appstate.active_downloads);
-                drain_db_task.as_mut().await;
-                return Ok(());
-            },
+            _ = int_signal.recv() => break "SIGINT",
+            _ = term_signal.recv() => break "SIGTERM",
             _ = cleanup_interval.tick() => {
                 info!("Daily cleanup issued...");
                 spawn_cleanup(&appstate, &cleanup_interval);
@@ -655,7 +625,27 @@ pub(crate) async fn main_loop(
 
             drop(client_counter);
         });
+    };
+
+    info!("{signal} received, stopping...");
+    log_shutdown_summary(signal, &appstate.active_downloads);
+    if db_shutdown_tx.send(()).is_err() {
+        warn!(
+            "Database task already exited before the shutdown signal was sent; continuing shutdown without draining it"
+        );
     }
+    match tokio::time::timeout(DB_DRAIN_TIMEOUT, db_join).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => error!(
+            "Database task did not exit cleanly; buffered download/delivery/origin rows are lost:  {}",
+            ErrorReport(&err)
+        ),
+        Err(_) => error!(
+            "Database task did not drain within {}; abandoning it and losing the buffered download/delivery/origin rows",
+            HumanFmt::Time(DB_DRAIN_TIMEOUT)
+        ),
+    }
+    Ok(())
 }
 
 /// The address the proxy listener is bound to, for the dashboard and the
