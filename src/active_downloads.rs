@@ -540,8 +540,20 @@ pub(crate) async fn await_serveable(
                 return Ok(Serveable::Complete { file, path, meta });
             }
             ActiveDownloadStatus::Aborted(reason) => {
-                let failure = match reason {
-                    AbortReason::Failed(failure) => JoinFailure::Aborted(failure),
+                return Err(match reason {
+                    AbortReason::Failed(cause) => {
+                        let failure = JoinFailure::Aborted(Arc::clone(&cause));
+                        info!(
+                            "Download of {} from mirror {}{} was aborted; returning {} to joining client {}:  {}",
+                            conn_details.cache_name,
+                            conn_details.mirror,
+                            conn_details.alias_suffix(),
+                            failure.response_parts().0.as_u16(),
+                            conn_details.client,
+                            ErrorReport(cause.as_ref()),
+                        );
+                        failure
+                    }
                     AbortReason::Declined(why) => {
                         let failure = JoinFailure::Declined(why);
                         if failure.exempts(&conn_details.client) {
@@ -561,36 +573,20 @@ pub(crate) async fn await_serveable(
                         if let Declined::VerifyThrottled { remaining: _ } = why {
                             metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.increment();
                         }
+                        debug!(
+                            "Download of {} from mirror {}{} was declined ({why}); returning {} to joining client {}",
+                            conn_details.cache_name,
+                            conn_details.mirror,
+                            conn_details.alias_suffix(),
+                            failure.response_parts().0.as_u16(),
+                            conn_details.client,
+                        );
                         failure
                     }
                     AbortReason::Discarded { checksum_mismatch } => {
-                        return Err(discarded_join(checksum_mismatch, conn_details));
+                        discarded_join(checksum_mismatch, conn_details)
                     }
-                };
-                let (status, _) = failure.response_parts();
-                match &failure {
-                    JoinFailure::Aborted(cause) => info!(
-                        "Download of {} from mirror {}{} was aborted; returning {} to joining client {}:  {}",
-                        conn_details.cache_name,
-                        conn_details.mirror,
-                        conn_details.alias_suffix(),
-                        status.as_u16(),
-                        conn_details.client,
-                        ErrorReport(cause.as_ref()),
-                    ),
-                    JoinFailure::Declined(why) => debug!(
-                        "Download of {} from mirror {}{} was declined ({why}); returning {} to joining client {}",
-                        conn_details.cache_name,
-                        conn_details.mirror,
-                        conn_details.alias_suffix(),
-                        status.as_u16(),
-                        conn_details.client,
-                    ),
-                    JoinFailure::Discarded
-                    | JoinFailure::StateCorrupted
-                    | JoinFailure::CacheAccess => {}
-                }
-                return Err(failure);
+                });
             }
         }
     }
