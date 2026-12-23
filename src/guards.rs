@@ -847,7 +847,9 @@ mod tests {
         config::ClientHost,
         deb_mirror::MirrorKind,
         partial_claim::{PartialClaim, is_claimed},
-        test_support::{levels_during, probed_events_during, shared_cache_file},
+        test_support::{
+            assert_progress_closed, levels_during, probed_events_during, shared_cache_file,
+        },
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -876,7 +878,7 @@ mod tests {
         let barrier = downloading(&active, &key).await;
         let data = barrier.data.as_ref().expect("live barrier");
         let status = Arc::clone(&data.status);
-        let mut progress = data.tx.subscribe();
+        let progress = data.tx.subscribe();
         let (failed, observed) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let result = barrier
@@ -903,10 +905,7 @@ mod tests {
         let expected = observed.await.expect("worker reached cleanup");
         task.abort();
         assert!(task.await.expect_err("cancelled task").is_cancelled());
-        assert!(
-            progress.changed().await.is_err(),
-            "terminal publication closes sender"
-        );
+        assert_progress_closed(&progress);
         let state = status.snapshot();
         let actual = match &state {
             ActiveDownloadStatus::Aborted(AbortReason::Failed(failure)) => Some(failure),
@@ -1032,7 +1031,7 @@ mod tests {
             file.write_all(appended).unwrap();
             let data = barrier.data.as_ref().unwrap();
             let status = Arc::clone(&data.status);
-            let mut progress = data.tx.subscribe();
+            let progress = data.tx.subscribe();
             let failed = barrier
                 .run(Consequence::Abandon, async |_barrier| {
                     Err::<(), DownloadFailure>(UpstreamError::protocol("short body").into())
@@ -1046,7 +1045,7 @@ mod tests {
                 .now_or_never()
                 .expect("the download ends while the sync is queued");
             assert_eq!(active.upstream_slots(), 0);
-            assert!(progress.changed().now_or_never().unwrap().is_err());
+            assert_progress_closed(&progress);
             assert!(matches!(&status.snapshot(),
                 ActiveDownloadStatus::Aborted(AbortReason::Failed(published))
                     if Arc::ptr_eq(published, &reported.shared())));
@@ -1338,12 +1337,12 @@ mod tests {
         let key = key("salvaging.deb");
         let barrier = downloading(&active, &key).await;
         let status = Arc::clone(barrier.status());
-        let mut progress = barrier.subscribe();
+        let progress = barrier.subscribe();
         let writer = barrier.write_lease();
         let blocking_write = Arc::clone(&writer);
 
         drop(barrier);
-        assert!(progress.changed().await.is_err(), "readers wake on failure");
+        assert_progress_closed(&progress);
         assert!(matches!(
             status.snapshot(),
             ActiveDownloadStatus::Aborted(_)
@@ -1367,11 +1366,11 @@ mod tests {
         let key = key("verifying.deb");
         let barrier = downloading(&active, &key).await;
         let status = Arc::clone(barrier.status());
-        let mut progress = barrier.subscribe();
+        let progress = barrier.subscribe();
         let writer = barrier.write_lease();
 
         let rename = barrier.begin_rename();
-        assert!(progress.changed().await.is_err());
+        assert_progress_closed(&progress);
         assert!(matches!(
             status.snapshot(),
             ActiveDownloadStatus::Verifying { .. }

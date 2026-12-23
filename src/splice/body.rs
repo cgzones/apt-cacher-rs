@@ -2344,7 +2344,7 @@ mod tests {
         let scratch = ScratchFile::new();
         let barrier = cache_barrier(&scratch.path).await;
         let status = Arc::clone(barrier.status());
-        let mut receiver = barrier.subscribe();
+        let receiver = barrier.subscribe();
         let lease = Arc::downgrade(&barrier.write_lease());
         let readonly = CacheFile::from(
             crate::fs_open::nofollow_options()
@@ -2365,10 +2365,7 @@ mod tests {
         assert!(writer.finish().await.is_err());
         let _reported = failure.into_reported();
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_write + 1);
-        assert!(
-            receiver.changed().await.is_err(),
-            "terminal publication closes progress"
-        );
+        crate::test_support::assert_progress_closed(&receiver);
         let observed = {
             let state = status.snapshot();
             let observed = match &state {
