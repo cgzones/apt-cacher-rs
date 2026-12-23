@@ -96,21 +96,13 @@ struct DashboardData {
 
 /// Every dashboard query that scans the whole `downloads` / `deliveries`
 /// history, fetched as one unit so the memo below can cover all of them.
+///
+/// The results are per query, so a partial failure still renders four good
+/// sections and one error notice.
 struct DashboardAggregates {
     /// Also feeds the Maintenance and Cache Statistics sections. A *failed*
     /// mirror query must not reach them as an empty list: "no mirror is
-    /// known" and "no mirror has ever been seen" lead to opposite pages, so
-    /// the failure stays an `Err` in [`AggregateResults`] instead.
-    mirrors: Vec<MirrorStatEntry>,
-    origins: Vec<OriginEntry>,
-    clients: Vec<ClientStatEntry>,
-    top_packages: TopPackages,
-    bandwidth: BandwidthWindows,
-}
-
-/// The same five results before the all-or-nothing check, so a partial
-/// failure still renders four good sections and one error notice.
-struct AggregateResults {
+    /// known" and "no mirror has ever been seen" lead to opposite pages.
     mirrors: Result<Vec<MirrorStatEntry>, sqlx::Error>,
     origins: Result<Vec<OriginEntry>, sqlx::Error>,
     clients: Result<Vec<ClientStatEntry>, sqlx::Error>,
@@ -132,58 +124,45 @@ static AGGREGATE_CACHE: tokio::sync::Mutex<Option<(Instant, Arc<DashboardAggrega
 /// serve a stale page.
 const AGGREGATES_TTL: coarsetime::Duration = coarsetime::Duration::from_secs(5);
 
-/// The slot is populated only when every query succeeded (`sqlx::Error` is
-/// not `Clone`). A partial failure returns the raw per-query results, so
-/// each section renders its own error notice and the next load retries at
-/// once.
-async fn cached_aggregates(
-    database: &Database,
-    now_epoch: i64,
-) -> Result<Arc<DashboardAggregates>, Box<AggregateResults>> {
+/// The slot is populated only when every query succeeded: after a partial
+/// failure the next load retries at once.
+async fn cached_aggregates(database: &Database, now_epoch: i64) -> Arc<DashboardAggregates> {
     let mut cache = AGGREGATE_CACHE.lock().await;
     if let Some((at, aggregates)) = cache.as_ref()
         && at.elapsed() < AGGREGATES_TTL
     {
-        return Ok(Arc::clone(aggregates));
+        return Arc::clone(aggregates);
     }
 
     let day_cutoff = now_epoch.saturating_sub(24 * 60 * 60);
     let week_cutoff = now_epoch.saturating_sub(7 * 24 * 60 * 60);
 
-    let results = tokio::join!(
+    let (mirrors, origins, clients, top_packages, bandwidth) = tokio::join!(
         database.get_mirrors_with_stats(),
         database.get_origins(),
         database.get_clients_with_stats(),
         database.get_top_packages(TOP_PACKAGES_LIMIT),
         database.get_bandwidth_windows(day_cutoff, week_cutoff),
     );
-
-    match results {
-        (Ok(mirrors), Ok(origins), Ok(clients), Ok(top_packages), Ok(bandwidth)) => {
-            let aggregates = Arc::new(DashboardAggregates {
-                mirrors,
-                origins,
-                clients,
-                top_packages,
-                bandwidth,
-            });
-            // Timestamp taken after the queries complete, not before, so a
-            // slow pass does not pre-expire its own entry.
-            *cache = Some((Instant::now(), Arc::clone(&aggregates)));
-            drop(cache);
-            Ok(aggregates)
-        }
-        (mirrors, origins, clients, top_packages, bandwidth) => {
-            drop(cache);
-            Err(Box::new(AggregateResults {
-                mirrors,
-                origins,
-                clients,
-                top_packages,
-                bandwidth,
-            }))
-        }
+    let complete = mirrors.is_ok()
+        && origins.is_ok()
+        && clients.is_ok()
+        && top_packages.is_ok()
+        && bandwidth.is_ok();
+    let aggregates = Arc::new(DashboardAggregates {
+        mirrors,
+        origins,
+        clients,
+        top_packages,
+        bandwidth,
+    });
+    if complete {
+        // Timestamp taken after the queries complete, not before, so a
+        // slow pass does not pre-expire its own entry.
+        *cache = Some((Instant::now(), Arc::clone(&aggregates)));
     }
+    drop(cache);
+    aggregates
 }
 
 /// For the cleanup task, the only thing that *removes* rows: an operator who
@@ -267,24 +246,11 @@ async fn gather_dashboard_data(appstate: &AppState) -> DashboardData {
     let aggregates = cached_aggregates(&appstate.database, now_epoch).await;
     let db_elapsed: std::time::Duration = db_start.elapsed().into();
 
-    // Normalize the memo hit and the partial-failure path into one set of
-    // per-section results, so each section below is rendered exactly once.
-    let (mirrors, origins, clients, top_packages, bandwidth) = match &aggregates {
-        Ok(agg) => (
-            Ok(agg.mirrors.as_slice()),
-            Ok(agg.origins.as_slice()),
-            Ok(agg.clients.as_slice()),
-            Ok(&agg.top_packages),
-            Ok(agg.bandwidth),
-        ),
-        Err(results) => (
-            results.mirrors.as_deref(),
-            results.origins.as_deref(),
-            results.clients.as_deref(),
-            results.top_packages.as_ref(),
-            results.bandwidth.as_ref().copied(),
-        ),
-    };
+    let mirrors = aggregates.mirrors.as_deref();
+    let origins = aggregates.origins.as_deref();
+    let clients = aggregates.clients.as_deref();
+    let top_packages = aggregates.top_packages.as_ref();
+    let bandwidth = aggregates.bandwidth.as_ref().copied();
 
     // One snapshot of the in-memory per-mirror figures for both tables.
     let snapshots = MirrorSnapshots {
@@ -639,27 +605,22 @@ fn build_memory_html(
         .value(HumanFmt::Size(sqlite.used));
 
     let mut total = Footprint::default();
-    let mut store = |t: &mut DetailsList,
-                     label: &'static str,
-                     tip: &'static str,
-                     footprint: Footprint,
-                     cap: Option<usize>| {
-        total += footprint;
-        t.entry(label)
-            .kind(Kind::Live)
-            .tip(tip)
-            .value(StoreUsage { footprint, cap });
-    };
+    let mut store =
+        |label: &'static str, tip: &'static str, footprint: Footprint, cap: Option<usize>| {
+            total += footprint;
+            t.entry(label)
+                .kind(Kind::Live)
+                .tip(tip)
+                .value(StoreUsage { footprint, cap });
+        };
 
     store(
-        &mut t,
         "Checksum Registry",
         "Expected SHA-256 digests parsed from Packages and Release indexes, against verify_checksums_max_entries: each file's digest, keyed by its name, in eviction order. The largest store by far once a few indexes are ingested; lower the cap to trade memory for re-ingests (Metrics: Integrity, Re-ingests).",
         global_checksum_registry().footprint(),
         Some(config.verify_checksums_max_entries.get()),
     );
     store(
-        &mut t,
         "Metadata Cache",
         "Per-file ETag and Last-Modified validators read from xattrs once, so a conditional request on a cached file costs no fgetxattr(2); the entries of one mirror share a single copy of it. Cleared and refilled past its cap; rebuilt lazily after a restart.",
         cache_metadata::store().footprint(),
@@ -667,49 +628,42 @@ fn build_memory_html(
     );
     let (ledger, ledger_cap) = integrity::ingest_ledger_footprint();
     store(
-        &mut t,
         "Ingest Ledger",
         "The cached index files whose digests the registry holds, by path, so an index served from cache is only re-decoded when its digests are missing.",
         ledger,
         Some(ledger_cap),
     );
     store(
-        &mut t,
         "Active Downloads",
         "Downloads in flight, one entry per resource, shared by every client waiting on it; gone once the file is committed.",
         active_downloads.footprint(),
         None,
     );
     store(
-        &mut t,
         "Verify Throttle",
         "Resources in checksum-failure backoff (Metrics: Integrity, Mismatch); empty unless a mirror serves content its own index disagrees with.",
         global_verify_throttle().footprint(),
         Some(verify_throttle::MAX_THROTTLE_ENTRIES),
     );
     store(
-        &mut t,
         "Permitted Hosts",
         "Host headers and redirect targets already checked against allowed_mirrors, by their raw spelling, so a repeat costs no re-validation.",
         permitted_host_cache::footprint(),
         Some(permitted_host_cache::PERMITTED_HOST_CACHE_MAX_ENTRIES),
     );
     store(
-        &mut t,
         "Scheme Cache",
         "The scheme (HTTP or HTTPS) last known good for each upstream endpoint, which https_upgrade_mode consults.",
         scheme_cache::footprint(),
         Some(scheme_cache::SCHEME_CACHE_MAX_ENDPOINTS),
     );
     store(
-        &mut t,
         "Mirror Tables",
         "Per-mirror performance, health and index-age records behind the Mirrors table, one of each per mirror seen.",
         mirror_perf::footprint() + mirror_health::footprint() + mirror_indexes::footprint(),
         None,
     );
     store(
-        &mut t,
         "Log Store",
         "The warnings and errors the Logs page shows: logstore_capacity entries of up to 4 KiB each, the ring reserved up front.",
         LOGSTORE.get().expect("initialized in main()").footprint(),
