@@ -97,7 +97,7 @@ use crate::{
         ClientAcls, DispatchOutcome, PassthroughRequest, RequestKind, RequestRejection,
         RequestTarget, dispatch_request, preflight_method, preflight_target, preflight_via,
     },
-    response_head::{ResponseHead, retry_after_secs},
+    response_head::ResponseHead,
     scheme_cache::{self, SchemeDecision, canonical_upstream_authority},
     static_assert,
     transfer_error::{CacheError, DeliveryFailure, DownloadFailure, InternalError, UpstreamError},
@@ -1008,10 +1008,7 @@ fn serve_joined(
         Err(failure) => {
             drop(status);
             let (status_code, msg) = failure.response_parts();
-            let head = ResponseHead::error_with_retry(
-                status_code,
-                failure.retry_after().map(retry_after_secs),
-            );
+            let head = ResponseHead::error_with_retry(status_code, failure.retry_after());
             head.into_hyper(full_body(msg))
         }
     }
@@ -1480,7 +1477,7 @@ fn decline_with_response(
 ) -> (Settled, Response<ProxyCacheBody>) {
     let settled = ibarrier.decline(why);
     let (status, msg) = why.response_parts();
-    let head = ResponseHead::error_with_retry(status, why.retry_after().map(retry_after_secs));
+    let head = ResponseHead::error_with_retry(status, why.retry_after());
     (settled, head.into_hyper(full_body(msg)))
 }
 

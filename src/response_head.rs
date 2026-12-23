@@ -144,15 +144,22 @@ impl<'a> ResponseHead<'a> {
         }
     }
 
-    pub(crate) fn error_with_retry(status: StatusCode, retry_after: Option<u32>) -> Self {
+    pub(crate) fn error_with_retry(
+        status: StatusCode,
+        retry_after: Option<std::time::Duration>,
+    ) -> Self {
         Self {
-            retry_after,
+            retry_after: retry_after.map(retry_after_secs),
             ..Self::error(status)
         }
     }
 
     #[cfg(feature = "sendfile")]
-    pub(crate) fn error_body(status: StatusCode, length: u64, retry_after: Option<u32>) -> Self {
+    pub(crate) fn error_body(
+        status: StatusCode,
+        length: u64,
+        retry_after: Option<std::time::Duration>,
+    ) -> Self {
         Self {
             content_length: Some(length),
             ..Self::error_with_retry(status, retry_after)
@@ -278,7 +285,7 @@ impl<'a> ResponseHead<'a> {
 /// window rounded up to whole seconds, so a client retrying exactly on time
 /// never lands inside it.
 #[must_use]
-pub(crate) fn retry_after_secs(remaining: std::time::Duration) -> u32 {
+fn retry_after_secs(remaining: std::time::Duration) -> u32 {
     u32::try_from(remaining.as_secs().saturating_add(1)).unwrap_or(u32::MAX)
 }
 
@@ -497,7 +504,7 @@ impl ResponseHead<'_> {
         use tracing::trace;
 
         use crate::{
-            http_helpers::{WritePhase, write_all_to_stream, write_all_to_stream_msg_more},
+            http_helpers::{WritePhase, write_all_to_stream},
             metrics,
         };
 
@@ -512,14 +519,13 @@ impl ResponseHead<'_> {
             response.push_str(body);
         }
         metrics::record_client_status(self.status);
-        match body {
+        let phase = match body {
             WireBody::Follows if self.content_length.is_some_and(|len| len > 0) => {
-                write_all_to_stream_msg_more(stream, response.as_bytes()).await
+                WritePhase::HeaderBeforeBody
             }
-            WireBody::None | WireBody::Inline(_) | WireBody::Follows => {
-                write_all_to_stream(stream, response.as_bytes(), WritePhase::Header).await
-            }
-        }
+            WireBody::None | WireBody::Inline(_) | WireBody::Follows => WritePhase::Header,
+        };
+        write_all_to_stream(stream, response.as_bytes(), phase).await
     }
 }
 
