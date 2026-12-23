@@ -85,13 +85,14 @@ use crate::{
     info_or_warn,
     integrity::note_cached_index_touch,
     lingering_close::{DRAIN_BUDGET, DRAIN_TIMEOUT},
+    log_value::WithoutUserinfo,
     metrics,
     permitted_host_cache::authorize_cache_access,
     precise_instant::PreciseInstant,
     rate_checker::{InsufficientRate, RateChecker},
     request_dispatch::{
         ClientAcls, DispatchOutcome, RequestKind, RequestRejection, RequestTarget,
-        dispatch_request, preflight_method, preflight_target, preflight_via,
+        dispatch_request, drop_userinfo, preflight_method, preflight_target, preflight_via,
     },
     response_head::{ResponseHead, WireBody},
     static_assert,
@@ -739,7 +740,7 @@ fn handle_connect(client: ClientInfo, target: &str) -> ZeroCopyResult {
         Err(err) => {
             warn_once_or_info!(
                 "Invalid CONNECT address `{}` from client {client}; rejecting the tunnel request with 400:  {}",
-                target.escape_debug(),
+                WithoutUserinfo(target.escape_debug()),
                 ErrorReport(&err)
             );
             return ZeroCopyResult::Rejection {
@@ -917,7 +918,16 @@ async fn try_sendfile_request(
     }
     let req = req; // mark immutable
 
-    trace!("Parsed client request:\n{req:?}");
+    trace!(
+        "Parsed client request:  {} `{}`, version: {:?}, headers: {:?}",
+        req.method.unwrap_or_default(),
+        WithoutUserinfo(req.path.unwrap_or_default()),
+        req.version,
+        req.headers
+            .iter()
+            .map(|h| (h.name, WithoutUserinfo(h.value.escape_ascii()).to_string()))
+            .collect::<Vec<_>>()
+    );
 
     let acls = ClientAcls::new(global_config(), global_webif_hosts());
 
@@ -955,6 +965,12 @@ async fn try_sendfile_request(
                 status: StatusCode::BAD_REQUEST,
                 msg: "Invalid URI",
             };
+        }
+    };
+    let uri = match drop_userinfo(uri, &client) {
+        Ok(uri) => uri,
+        Err(reason) => {
+            return reject_result(reason, || compute_conn_action(&req, *conn_version, &client));
         }
     };
 

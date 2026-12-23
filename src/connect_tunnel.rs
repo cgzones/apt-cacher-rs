@@ -282,9 +282,17 @@ fn validate_connect_target(
     client: &ClientInfo,
     uri: &Uri,
 ) -> Result<TunnelTarget, ConnectReject> {
+    let authority_len = uri.authority().map_or(0, |auth| auth.as_str().len());
+    let uri = uri_authority::without_userinfo(uri.clone());
+    let address = uri.as_ref().and_then(Uri::authority).and_then(|auth| {
+        let port = uri_authority::port(auth).ok().flatten()?;
+        Some((auth, port))
+    });
+
     if !config.https_tunnel_enabled {
         info!(
-            "Rejecting https tunnel request for client {client} to {uri}: https tunneling is disabled (`https_tunnel_enabled`)"
+            "Rejecting https tunnel request for client {client} to {}: https tunneling is disabled (`https_tunnel_enabled`)",
+            address.map_or("an invalid address", |(auth, _port)| auth.as_str())
         );
         metrics::TUNNEL_REJECTED_POLICY.increment();
         return Err(ConnectReject {
@@ -293,36 +301,31 @@ fn validate_connect_target(
         });
     }
 
-    // Bound the authority length before any further work. hyper already
+    // Bound the authority length, userinfo included. hyper already
     // bounds the request line, but defending here keeps the CONNECT path
     // self-contained against any future relaxation of those limits.
-    if let Some(auth) = uri.authority()
-        && auth.as_str().len() > limits::MAX_AUTHORITY_LEN
-    {
+    if authority_len > limits::MAX_AUTHORITY_LEN {
         warn_once_or_info!(
-            "Oversized CONNECT authority from client {client} ({} bytes); rejecting the tunnel request with 400",
-            auth.as_str().len()
+            "Oversized CONNECT authority from client {client} ({authority_len} bytes); rejecting the tunnel request with 400"
         );
         return Err(INVALID_ADDRESS);
     }
 
-    let Some((raw_host, port)) = uri
-        .authority()
-        .and_then(|a| uri_authority::port(a).ok().flatten().map(|p| (a.host(), p)))
-    else {
+    // Not quoted: an unescaped `#` in a password hides that it is userinfo.
+    let Some((auth, port)) = address else {
         warn_once_or_info!(
-            "Invalid CONNECT address `{uri}` from client {client}; rejecting the tunnel request with 400"
+            "Invalid CONNECT address from client {client}, expected `host:port`; rejecting the tunnel request with 400"
         );
         return Err(INVALID_ADDRESS);
     };
     // The same parser as a proxied request's host: an IPv6 target is
     // bracketed in the authority, and matches the list entry it names in
     // any spelling.
-    let host = match DomainName::new(raw_host) {
+    let host = match DomainName::new(auth.host()) {
         Ok(host) => host,
         Err(err) => {
             warn_once_or_info!(
-                "Invalid CONNECT address `{uri}` from client {client} ({err}); rejecting the tunnel request with 400"
+                "Invalid CONNECT address `{auth}` from client {client} ({err}); rejecting the tunnel request with 400"
             );
             return Err(INVALID_ADDRESS);
         }
@@ -727,6 +730,29 @@ mod tests {
             validate(&config, "[2001:db8::2]:443").err(),
             Some(StatusCode::FORBIDDEN)
         );
+    }
+
+    /// Userinfo is ignored, but counts towards the length limit.
+    #[test]
+    fn connect_userinfo_is_dropped_but_counts_as_length() {
+        let config = tunnel_config(&["deb.debian.org"]);
+        assert_eq!(
+            validate(&config, "user:pw@deb.debian.org:443")
+                .expect("permitted")
+                .to_string(),
+            "deb.debian.org:443"
+        );
+        let long = "u".repeat(limits::MAX_AUTHORITY_LEN);
+        for target in [
+            format!("{long}@deb.debian.org:443"),
+            "[user@]deb.debian.org:443".to_owned(),
+        ] {
+            assert_eq!(
+                validate(&config, &target).err(),
+                Some(StatusCode::BAD_REQUEST),
+                "{target}"
+            );
+        }
     }
 
     #[test]

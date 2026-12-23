@@ -11,7 +11,7 @@
 //! pipeline here (see [`HandoffPlan`] for the pairing invariant and the
 //! pipeline stage each variant enters).
 
-use crate::log_value::Quoted;
+use crate::log_value::{Quoted, WithoutUserinfo};
 use std::{
     borrow::Cow,
     convert::Infallible,
@@ -95,7 +95,8 @@ use crate::{
     rate_log, relay_limiter,
     request_dispatch::{
         ClientAcls, DispatchOutcome, PassthroughRequest, RequestKind, RequestRejection,
-        RequestTarget, dispatch_request, preflight_method, preflight_target, preflight_via,
+        RequestTarget, dispatch_request, drop_userinfo, preflight_method, preflight_target,
+        preflight_via,
     },
     response_head::ResponseHead,
     scheme_cache::{self, SchemeDecision, canonical_upstream_authority},
@@ -391,7 +392,7 @@ async fn send_with_retry(
         Traffic::WarmUp => upstream_retry::Backoff::uncounted(budget, now),
     };
 
-    let (response, timing) = loop {
+    let (mut response, timing) = loop {
         let attempt = backoff.attempt();
         let request = Request::from_parts(parts.clone(), Empty::new());
         let attempt_started = PreciseInstant::now();
@@ -530,6 +531,8 @@ async fn send_with_retry(
             "Added cached {scheme} scheme for endpoint {auth}, original scheme was {orig_scheme:?}"
         );
     }
+
+    withhold_userinfo(response.headers_mut());
 
     // Hyper accepts some Transfer-Encoding lists splice refuses. Apply
     // the shared framing rules before any consumer can read the body.
@@ -1397,17 +1400,19 @@ fn followed_redirect_location<B>(
     let parsed = location
         .to_str()
         .ok()
-        .and_then(|lc_str| lc_str.parse::<Uri>().ok());
+        .and_then(|lc_str| lc_str.parse::<Uri>().ok())
+        .and_then(uri_authority::without_userinfo);
     if parsed.is_none() {
         warn_once_or_debug!(
-            "Upstream {source} sent an unparsable Location header {location:?} on {status} for {what}; forwarding the response to the client"
+            "Upstream {source} sent an unusable Location header `{}` on {status} for {what}; forwarding the response to the client",
+            WithoutUserinfo(location.as_bytes().escape_ascii())
         );
     }
     if let Some(authority) = parsed.as_ref().and_then(Uri::authority)
         && let Err(err) = uri_authority::port(authority)
     {
         warn_once_or_info!(
-            "Upstream {source} sent an invalid redirect port in `{authority}` ({err}) on {status} for {what}; not following the redirect"
+            "Upstream {source} sent an invalid redirect port ({err}) on {status} for {what}; not following the redirect"
         );
         return None;
     }
@@ -1422,7 +1427,7 @@ fn redirect_permitted(moved_uri: &Uri) -> bool {
         return false;
     };
     if *scheme != http::uri::Scheme::HTTP && *scheme != http::uri::Scheme::HTTPS {
-        debug!("Scheme of moved URI `{moved_uri}` not supported");
+        debug!("Scheme `{scheme}` of moved URI not supported");
         return false;
     }
     let Some(authority) = moved_uri.authority() else {
@@ -1508,11 +1513,21 @@ impl fmt::Display for LoggedHeaderValue<'_> {
             Quoted("<redacted>").fmt(f)
         } else {
             match value.to_str() {
-                Ok(text) => Quoted(text.escape_debug()).fmt(f),
+                Ok(text) => Quoted(WithoutUserinfo(text.escape_debug())).fmt(f),
                 // Not visible ASCII: `Debug` escapes the bytes and supplies
                 // its own double quotes.
-                Err(_err @ ToStrError { .. }) => fmt::Debug::fmt(value, f),
+                Err(_err @ ToStrError { .. }) => WithoutUserinfo(format_args!("{value:?}")).fmt(f),
             }
+        }
+    }
+}
+
+/// Mark header values that may hold a URL with userinfo (`Location`,
+/// `Referer`), so `Debug` prints them as `Sensitive`.
+fn withhold_userinfo(headers: &mut http::HeaderMap) {
+    for value in headers.values_mut() {
+        if value.as_bytes().contains(&b'@') {
+            value.set_sensitive(true);
         }
     }
 }
@@ -2356,12 +2371,26 @@ fn strip_request_body(client: ClientInfo, req: Request<Incoming>) -> Request<Emp
 #[must_use]
 async fn dispatch_client_request(
     client: ClientInfo,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     appstate: AppState,
     handoff: Option<HandoffPlan>,
     upgrades: Arc<Upgrades>,
 ) -> Response<ProxyCacheBody> {
-    trace!("Incoming request: {req:?}");
+    withhold_userinfo(req.headers_mut());
+    // The target is logged once it is validated and has lost its userinfo.
+    trace!(
+        "Incoming request: {}, version: {:?}, headers: {:?}",
+        req.method(),
+        req.version(),
+        req.headers()
+    );
+    if handoff.is_some() {
+        match drop_userinfo(std::mem::take(req.uri_mut()), &client) {
+            Ok(uri) => *req.uri_mut() = uri,
+            // Unreachable: sendfile refuses these before a handoff.
+            Err(reason) => return reject_response(reason),
+        }
+    }
 
     match handoff {
         #[cfg(all(feature = "sendfile", not(feature = "splice")))]
@@ -2414,6 +2443,10 @@ async fn dispatch_client_request(
         return reject_response(reason);
     }
 
+    match drop_userinfo(std::mem::take(req.uri_mut()), &client) {
+        Ok(uri) => *req.uri_mut() = uri,
+        Err(reason) => return reject_response(reason),
+    }
     let (requested_host, requested_port, path_and_query) = match preflight_target(
         req.uri(),
         || req.headers().get(HOST).map(HeaderValue::as_bytes),

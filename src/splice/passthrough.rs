@@ -18,6 +18,7 @@ use crate::http_helpers::{
 };
 use crate::humanfmt::HumanFmt;
 use crate::limits::MAX_UPSTREAM_HEADERS;
+use crate::log_value::WithoutUserinfo;
 use crate::precise_instant::PreciseInstant;
 use crate::rate_log;
 use crate::request_dispatch::split_query;
@@ -194,7 +195,13 @@ pub(crate) async fn splice_passthrough(
         }
     };
 
-    trace!("Outgoing rewritten headers:\n{rewritten_headers:?}");
+    trace!(
+        "Outgoing rewritten headers:  {:?}",
+        rewritten_headers
+            .split(|&byte| byte == b'\n')
+            .map(|line| WithoutUserinfo(line.trim_ascii_end().escape_ascii()).to_string())
+            .collect::<Vec<_>>()
+    );
 
     metrics::record_client_status(resp.status_code);
     metrics::REQUESTS_RELAY.increment();

@@ -13,6 +13,7 @@ use tracing::debug;
 use crate::cache_layout::ConnectionDetails;
 use crate::config::WireHost;
 use crate::error::ErrorReport;
+use crate::log_value::WithoutUserinfo;
 use crate::mirror_perf::HeadTiming;
 use crate::partial_file;
 use crate::precise_instant::PreciseInstant;
@@ -440,10 +441,14 @@ pub(super) async fn follow_redirect(
         );
         return Ok((exchange, None));
     };
-    let Ok(moved_uri) = location.parse::<http::Uri>() else {
+    let Some(moved_uri) = location
+        .parse::<http::Uri>()
+        .ok()
+        .and_then(uri_authority::without_userinfo)
+    else {
         debug!(
-            "{prefix} {status} with unparsable Location `{}`, not following",
-            location.escape_debug()
+            "{prefix} {status} with unusable Location `{}`, not following",
+            WithoutUserinfo(location.escape_debug())
         );
         return Ok((exchange, None));
     };
@@ -461,7 +466,10 @@ pub(super) async fn follow_redirect(
         return Ok((exchange, None));
     }
     let Some(redirect_scheme) = moved_uri.scheme().and_then(Scheme::from_uri_scheme) else {
-        debug!("{prefix} {status} redirect to non-HTTP scheme `{moved_uri}`, not following");
+        debug!(
+            "{prefix} {status} redirect to non-HTTP scheme `{}`, not following",
+            moved_uri.scheme_str().unwrap_or_default()
+        );
         return Ok((exchange, None));
     };
     let Some(moved_authority) = moved_uri.authority() else {
@@ -472,9 +480,8 @@ pub(super) async fn follow_redirect(
         Ok(port) => port,
         Err(err) => {
             warn_once_or_info!(
-                "{prefix} upstream {} sent an invalid redirect port for host `{}` ({err}) on {status} for {}; not following the redirect",
+                "{prefix} upstream {} sent an invalid redirect port ({err}) on {status} for {}; not following the redirect",
                 conn_details.mirror,
-                moved_authority.host().escape_debug(),
                 conn_details.cache_name
             );
             return Ok((exchange, None));

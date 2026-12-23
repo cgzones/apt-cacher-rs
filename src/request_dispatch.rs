@@ -84,7 +84,7 @@ pub(crate) enum RequestRejection {
     InvalidPort,
     /// A `GET` whose request target carries no absolute path: the
     /// authority-form (`host:port`, the shape of a `CONNECT` target) or the
-    /// asterisk-form.
+    /// asterisk-form. Also one [`drop_userinfo`] cannot clean.
     InvalidTarget,
     /// URL-decoding a request field produced invalid UTF-8.
     BadEncoding,
@@ -387,6 +387,14 @@ pub(crate) enum RequestTarget<'a> {
     },
 }
 
+/// Clean a request target of its userinfo before anything can log it.
+pub(crate) fn drop_userinfo(uri: Uri, client: &ClientInfo) -> Result<Uri, RequestRejection> {
+    uri_authority::without_userinfo(uri).ok_or_else(|| {
+        warn_once_or_info!("Invalid request target from client {client}; returning 400");
+        RequestRejection::InvalidTarget
+    })
+}
+
 /// Target gate for a `GET`.  For an absolute-form request the proxy-client
 /// ACL runs before the port sanity check, so a refused client gets its 403
 /// whatever port it named.  [`preflight_headers`] has already checked
@@ -462,8 +470,9 @@ pub(crate) fn preflight_target<'a, 'h>(
         // HTTPS upgrade dials 443 instead of TLS on port 80.
         Ok(port) => uri_authority::normalize_http_port(port, Some(&http::uri::Scheme::HTTP)),
         Err(err) => {
+            // Not quoted: an unescaped `/` or `#` in a password makes it the port.
             warn_once_or_info!(
-                "Unsupported request port in `{authority}` from client {client} ({err}); returning 400"
+                "Unsupported request port from client {client} ({err}); returning 400"
             );
             return Err(RequestRejection::InvalidPort);
         }

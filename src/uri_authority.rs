@@ -1,8 +1,8 @@
-//! Port validation shared by request targets, CONNECT and redirects.
+//! Port and userinfo handling shared by request targets, CONNECT and redirects.
 
 use std::num::NonZero;
 
-use http::uri::Authority;
+use http::uri::{Authority, Uri};
 
 use crate::decimal::parse_digits;
 
@@ -46,9 +46,48 @@ pub(crate) fn port(authority: &Authority) -> Result<Option<NonZero<u16>>, Invali
     parse_digits(port).map(Some).ok_or(InvalidPort)
 }
 
+/// Drop the userinfo of a request or redirect target, so that it is safe to
+/// log once its port is validated, hyper-util's connection pool keys included.
+/// Nothing sends it. `None` if the rest is no authority (`[user@]host`), and
+/// for `//user@host/`, which `http` parses as a path.
+pub(crate) fn without_userinfo(uri: Uri) -> Option<Uri> {
+    let Some(authority) = uri.authority() else {
+        return (!uri.path().starts_with("//")).then_some(uri);
+    };
+    let Some((_, host_port)) = authority.as_str().rsplit_once('@') else {
+        return Some(uri);
+    };
+    let authority = Authority::try_from(host_port).ok()?;
+    let mut parts = uri.into_parts();
+    parts.authority = Some(authority);
+    Uri::from_parts(parts).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn userinfo_is_dropped() {
+        for (text, expected) in [
+            ("http://u:p@h:8080/a@b?c@d", Some("http://h:8080/a@b?c@d")),
+            ("http://u@[::1]/", Some("http://[::1]/")),
+            ("u:p@h:443", Some("h:443")),
+            ("http://h/a@b", Some("http://h/a@b")),
+            ("/a@b", Some("/a@b")),
+            ("http://h//a", Some("http://h//a")),
+            ("http://[u@]h/", None),
+            ("//u:p@h/", None),
+            ("//u:p#x@h/", None),
+        ] {
+            let uri = without_userinfo(text.parse().expect("URI syntax"));
+            assert_eq!(
+                uri.map(|uri| uri.to_string()).as_deref(),
+                expected,
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn default_port_normalization_preserves_https_and_nondefault_ports() {

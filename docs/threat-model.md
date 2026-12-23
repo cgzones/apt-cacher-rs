@@ -47,7 +47,13 @@ Whatever they send, they must not be able to:
   credentials (`auth`, `token`, `key`, `cookie`, `secret`, `passw`,
   `session`, `-api` in them); the value of a credential header named
   otherwise is logged. Other lines quote only headers that carry no
-  credentials, such as a malformed `Range` or `If-Modified-Since`.
+  credentials, such as a malformed `Range` or `If-Modified-Since`;
+- have the userinfo of a URL (`http://user:password@host/`) logged at any
+  level, be it from a request target, a `Referer` or a redirect's
+  `Location`. An unescaped `/`, `?` or `#` in a password ends the authority:
+  in `http://user:1234/x@host/` the host is `user`, and `1234` and `/x@host/`
+  are logged as its port and path. A URL in a header that holds none, such as a malformed `Range`
+  or an `ETag`, is logged like any other text.
 
 Not guaranteed:
 
@@ -59,8 +65,8 @@ Not guaranteed:
   features, not defences;
 - privacy between clients. Any admitted client that knows the URL of a cached
   file can fetch it, so a secret URL is no access control;
-- secrecy of credentials in URLs, in `debug` and `trace` logs, or inside a
-  CONNECT tunnel, which is relayed unread;
+- secrecy of credentials in the path or query of a URL, in header values in
+  `trace` logs, or inside a CONNECT tunnel, which is relayed unread;
 - that a mirror learns nothing about a client: it sees request paths and
   timing;
 - a fixed bound on two structures of the database task: its cache of mirror
@@ -89,7 +95,7 @@ Not guaranteed:
 - secrecy among those admitted. There is no login and no TLS; the client list
   is the only access control, and everyone it admits sees the logs, the other
   clients' addresses and traffic, and the mirror URLs, with any credentials in
-  them;
+  their paths;
 - recognising a tunnel to a port forwarded to the daemon through NAT or
   container port mapping as one to the daemon; keep such addresses out of the
   tunnel lists;

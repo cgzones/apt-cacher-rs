@@ -31,6 +31,7 @@ mod headers;
 mod index_age;
 mod integrity;
 mod ipv6;
+mod log_credentials;
 mod parallel_hack;
 mod per_ip_limit;
 mod range;

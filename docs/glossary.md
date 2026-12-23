@@ -44,6 +44,7 @@ A new concept gets its entry here in the change that introduces it; a plan adds 
 - **uncacheable**: the resource (host, port and path) a passthrough was decided for; the web interface lists the recent ones. `Uncacheable`.
 - **relay**: forwarding an upstream response to the client without storing it. It answers a passthrough, and also a request on a cached route whose upstream answer is not cached (a 404, a redirect). `RelaySlot`. Legacy: `max_passthrough_relays` caps relays.
 - **tunnel**: a CONNECT forwarded opaquely to an allowed host and port; it takes no relay slot.
+- **userinfo**: the optional part of a URL's authority before the `@`, commonly `user` or `user:password` (RFC 3986). Never sent upstream or part of a mirror's identity; the [threat model](threat-model.md#clients) says where logs withhold it. `WithoutUserinfo`. Not: user info.
 - **requester**: who a cached request is served for: a client, or cleanup fetching an index (a cleanup-synthetic request). `ClientInfo` carries either.
 - **client**: an apt client making a request, identified by IP. Other senses: web interface client, upstream HTTP client. Cleanup is a requester, never a client.
 
