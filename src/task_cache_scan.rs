@@ -24,9 +24,7 @@ use crate::{
     cache_paths::{CachePath, CachePaths, SUBDIR_SCRATCH},
     cache_quota::accounted_size,
     cache_tree::{DirRole, Level, classify_dir, is_unexpected_file},
-    cache_walk::{
-        AnomalyLevel, DirFailure, Entry, EntryKind, OnMissing, WalkContext, WalkOutcome, Walker,
-    },
+    cache_walk::{AnomalyLevel, DirFailure, Entry, EntryKind, WalkContext, WalkOutcome, Walker},
     config::{CacheHost, Config},
     database::{Database, MirrorEntry},
     deb_mirror::{
@@ -202,7 +200,7 @@ async fn scan_cache_for_mirrors(
 
     let mut totals = ScanTotals::default();
 
-    let mut walker = Walker::new(cache_dir, &CACHE_DIR_WALK, OnMissing::Fail, ());
+    let mut walker = Walker::new(cache_dir, &CACHE_DIR_WALK, ());
     while let Some(entry) = walker.next().await {
         match entry.kind() {
             EntryKind::NonRegular => continue,

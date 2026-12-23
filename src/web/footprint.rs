@@ -22,7 +22,7 @@
 //!   and walked with the flat rules, which enter every directory the mirror
 //!   rules do, so neither row's files drop out of the figures.
 //! - A root is walked confined to its host directory
-//!   (`Walker::confined_to`): a symlinked root would let two rows count one
+//!   (`Walker::below`): a symlinked root would let two rows count one
 //!   tree, or a row count a tree outside the cache.
 //!
 //! So every regular file the layout rules reach from some root is counted by

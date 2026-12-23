@@ -10,8 +10,8 @@
 //! - A symlink / FIFO / socket / device is reported on sight (at the walk's
 //!   [`AnomalyLevel`] + `CACHE_NON_REGULAR`) and still handed to the caller
 //!   as [`EntryKind::NonRegular`] so cleanup can unlink it. The root is
-//!   opened by path, so a walk whose root could be reached through one opts
-//!   into [`Walker::confined_to`], which reports it the same way, with the
+//!   opened by path, so a walk whose root could be reached through one starts
+//!   with [`Walker::below`], which reports it the same way, with the
 //!   walker's own consequence clause: no caller acts on it.
 //! - A directory or regular file is *classified* by the caller: what is a
 //!   stray entry depends on where the walk is (a `dists/` directory is fine
@@ -122,18 +122,6 @@ impl DirFailure {
     }
 }
 
-/// Policy for a root directory that does not exist.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum OnMissing {
-    /// An absent root is an empty tree: nothing is logged, and
-    /// [`Walker::finish`] reports [`WalkOutcome::RootMissing`] so a caller
-    /// can add its own line.
-    Tolerate,
-    /// An absent root is a read failure like any other, handled per
-    /// [`WalkContext::dir_failure`].
-    Fail,
-}
-
 /// How a walk ended, from [`Walker::finish`].
 #[derive(Debug)]
 pub(crate) enum WalkOutcome {
@@ -141,7 +129,8 @@ pub(crate) enum WalkOutcome {
     /// still counts as complete - it was logged where it happened, and
     /// counted in [`Walker::io_failures`]).
     Complete,
-    /// The root does not exist and the walk was [`OnMissing::Tolerate`].
+    /// The root of a [`Walker::below`] walk does not exist: an empty tree,
+    /// not logged so the caller can add its own line.
     RootMissing,
     /// A [`DirFailure::Abort`] fired.  `logged` proves the failure was
     /// logged and counted where it happened; `err` is for a caller that has
@@ -248,8 +237,8 @@ struct Open<T> {
 #[derive(Debug)]
 pub(crate) struct Walker<T> {
     ctx: &'static WalkContext,
-    missing: OnMissing,
     stat_files: bool,
+    /// Set by [`Walker::below`] until the root is opened.
     confined_to: Option<PathBuf>,
     pending: Vec<Frame<T>>,
     current: Option<Open<T>>,
@@ -263,24 +252,32 @@ pub(crate) struct Walker<T> {
 
 impl<T: Copy + Send> Walker<T> {
     /// Prepare a walk of `root`, a directory below the trusted `base` (the
-    /// cache directory, a host directory) that may be absent and is refused when
-    /// reached through anything but directories ([`Walker::confined_to`]).
+    /// cache directory, a host directory) that may be absent
+    /// ([`WalkOutcome::RootMissing`]) and is refused when reached from `base`
+    /// through anything but directories.
+    ///
+    /// The walker never follows a symlink it lists, but the root itself is
+    /// opened by path, so a symlink at it or at any component between `base`
+    /// and it would be followed: two walks rooted at different paths could
+    /// then read the same directory, or one outside the cache. Here a
+    /// symlink / FIFO / socket / device among those components is reported
+    /// like a listed one and the walk yields nothing. The `lstat`s narrow a
+    /// concurrent swap to the window before the root's `opendir` without
+    /// closing it.
     #[must_use]
     pub(crate) fn below(base: &Path, root: &Path, ctx: &'static WalkContext, root_tag: T) -> Self {
-        Self::new(root, ctx, OnMissing::Tolerate, root_tag).confined_to(base)
+        Self {
+            confined_to: Some(base.to_path_buf()),
+            ..Self::new(root, ctx, root_tag)
+        }
     }
 
-    /// Prepare a walk of `root`, the cache directory itself.
+    /// Prepare a walk of `root`, the cache directory itself: an absent one is a
+    /// read failure like any other, handled per [`WalkContext::dir_failure`].
     #[must_use]
-    pub(crate) fn new(
-        root: &Path,
-        ctx: &'static WalkContext,
-        missing: OnMissing,
-        root_tag: T,
-    ) -> Self {
+    pub(crate) fn new(root: &Path, ctx: &'static WalkContext, root_tag: T) -> Self {
         Self {
             ctx,
-            missing,
             stat_files: false,
             confined_to: None,
             pending: vec![Frame {
@@ -303,23 +300,6 @@ impl<T: Copy + Send> Walker<T> {
     #[must_use]
     pub(crate) const fn stat_files(mut self) -> Self {
         self.stat_files = true;
-        self
-    }
-
-    /// Refuse a root reached from `base` through anything but directories.
-    ///
-    /// The walker never follows a symlink it lists, but the root itself is
-    /// opened by path, so a symlink at it or at any component between `base`
-    /// and it would be followed: two walks rooted at different paths could
-    /// then read the same directory, or one outside the cache. With this
-    /// set, a symlink / FIFO / socket / device among those components is
-    /// reported like a listed one and the walk yields nothing. The `lstat`s
-    /// narrow a concurrent swap to the window before the root's `opendir`
-    /// without closing it. `root` must lie below `base`, which the caller
-    /// trusts.
-    #[must_use]
-    fn confined_to(mut self, base: &Path) -> Self {
-        self.confined_to = Some(base.to_path_buf());
         self
     }
 
@@ -418,7 +398,9 @@ impl<T: Copy + Send> Walker<T> {
         let is_root = frame.rel.as_os_str().is_empty();
         let path = frame.path.clone();
         let stat_files = self.stat_files;
-        let confined_to = self.confined_to.take().filter(|_| is_root);
+        // The root is the first frame opened, so only it finds this set.
+        let confined_to = self.confined_to.take();
+        let may_be_absent = confined_to.is_some();
         let opened = tokio::task::spawn_blocking(move || {
             if let Some(base) = confined_to
                 && let Some(refused) = non_regular_component(&base, &path)?
@@ -434,11 +416,10 @@ impl<T: Copy + Send> Walker<T> {
             Ok(Err((component, file_type))) => {
                 report_non_regular(self.ctx, &component, file_type, ROOT_REFUSED);
             }
-            Err(err) if err.kind() == ErrorKind::NotFound && is_root => match self.missing {
-                OnMissing::Tolerate => self.root_missing = true,
-                OnMissing::Fail => self.dir_failed("read", &frame.path, err),
-            },
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) if err.kind() == ErrorKind::NotFound && may_be_absent => {
+                self.root_missing = true;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound && !is_root => {
                 debug!(
                     "Directory {} vanished before it could be read; skipping it",
                     frame.path
@@ -713,11 +694,10 @@ mod tests {
     async fn collect(
         root: &Path,
         ctx: &'static WalkContext,
-        missing: OnMissing,
         descend_into: &[&str],
     ) -> (Vec<(PathBuf, EntryKind, u8)>, WalkOutcome) {
         let mut events = Vec::new();
-        let mut walker = Walker::new(root, ctx, missing, 0u8);
+        let mut walker = Walker::new(root, ctx, 0u8);
         while let Some(mut entry) = walker.next().await {
             events.push((entry.rel_path(), entry.kind(), entry.tag()));
             assert_eq!(root.join(entry.rel_path()), entry.path().as_ref());
@@ -737,7 +717,7 @@ mod tests {
 
     async fn confined_names(base: &Path, root: &Path) -> (Vec<PathBuf>, WalkOutcome) {
         let mut names = Vec::new();
-        let mut walker = Walker::new(root, &CONTINUE, OnMissing::Tolerate, ()).confined_to(base);
+        let mut walker = Walker::below(base, root, &CONTINUE, ());
         while let Some(entry) = walker.next().await {
             names.push(entry.rel_path());
         }
@@ -784,7 +764,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("e")).expect("e");
         std::fs::write(dir.path().join("e/c"), b"x").expect("e/c");
 
-        let (events, outcome) = collect(dir.path(), &CONTINUE, OnMissing::Fail, &["d"]).await;
+        let (events, outcome) = collect(dir.path(), &CONTINUE, &["d"]).await;
         assert!(matches!(outcome, WalkOutcome::Complete), "{outcome:?}");
         assert_eq!(
             events,
@@ -833,7 +813,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("a"), b"abcde").expect("a");
 
-        let mut walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, ());
+        let mut walker = Walker::new(dir.path(), &CONTINUE, ());
         {
             let mut entry = walker.next().await.expect("one entry");
             assert_eq!(entry.kind(), EntryKind::File);
@@ -854,7 +834,7 @@ mod tests {
         std::fs::write(dir.path().join("a/shallow"), b"x").expect("shallow");
         std::fs::write(dir.path().join("a/b/deep"), b"x").expect("deep");
 
-        let (events, outcome) = collect(dir.path(), &CONTINUE, OnMissing::Fail, &["a", "b"]).await;
+        let (events, outcome) = collect(dir.path(), &CONTINUE, &["a", "b"]).await;
         assert!(matches!(outcome, WalkOutcome::Complete), "{outcome:?}");
         assert_eq!(
             events,
@@ -874,7 +854,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("sub")).expect("sub");
         std::fs::write(dir.path().join("sub/f"), b"x").expect("f");
 
-        let mut walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, 0u8);
+        let mut walker = Walker::new(dir.path(), &CONTINUE, 0u8);
         {
             let mut entry = walker.next().await.expect("sub");
             assert_eq!(entry.kind(), EntryKind::Dir);
@@ -905,7 +885,7 @@ mod tests {
         expected_names.sort_unstable();
 
         for stat_files in [false, true] {
-            let walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, ());
+            let walker = Walker::new(dir.path(), &CONTINUE, ());
             let mut walker = if stat_files {
                 walker.stat_files()
             } else {
@@ -931,7 +911,7 @@ mod tests {
         std::fs::write(dir.path().join("a"), b"abcde").expect("a");
         std::fs::create_dir(dir.path().join("d")).expect("d");
 
-        let mut walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, ()).stat_files();
+        let mut walker = Walker::new(dir.path(), &CONTINUE, ()).stat_files();
         let mut seen = 0;
         while let Some(mut entry) = walker.next().await {
             seen += 1;
@@ -960,7 +940,7 @@ mod tests {
         let gone_dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(gone_dir.path().join("gone"), b"x").expect("gone");
         {
-            let mut walker = Walker::new(gone_dir.path(), &CONTINUE, OnMissing::Fail, ());
+            let mut walker = Walker::new(gone_dir.path(), &CONTINUE, ());
             let mut entry = walker.next().await.expect("one entry");
             std::fs::remove_file(entry.path()).expect("unlink");
             assert!(
@@ -972,7 +952,7 @@ mod tests {
 
         let swapped_dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(swapped_dir.path().join("swapped"), b"x").expect("swapped");
-        let mut walker = Walker::new(swapped_dir.path(), &CONTINUE, OnMissing::Fail, ());
+        let mut walker = Walker::new(swapped_dir.path(), &CONTINUE, ());
         let mut entry = walker.next().await.expect("one entry");
         assert_eq!(entry.kind(), EntryKind::File);
         std::fs::remove_file(entry.path()).expect("unlink");
@@ -990,7 +970,7 @@ mod tests {
         std::fs::create_dir(root.path().join("sub")).expect("sub");
         std::fs::write(root.path().join("sub").join("f"), b"abc").expect("f");
 
-        let mut walker = Walker::new(root.path(), &CONTINUE, OnMissing::Fail, ());
+        let mut walker = Walker::new(root.path(), &CONTINUE, ());
         {
             let mut entry = walker.next().await.expect("sub");
             assert_eq!(entry.kind(), EntryKind::Dir);
@@ -1019,7 +999,7 @@ mod tests {
         // The counter is process-global and other unit tests in this binary
         // bump it concurrently, so assert the delta as a lower bound.
         let before = metrics::CACHE_NON_REGULAR.get();
-        let (events, outcome) = collect(dir.path(), &CONTINUE, OnMissing::Fail, &[]).await;
+        let (events, outcome) = collect(dir.path(), &CONTINUE, &[]).await;
         assert!(matches!(outcome, WalkOutcome::Complete), "{outcome:?}");
         assert_eq!(
             events,
@@ -1040,7 +1020,7 @@ mod tests {
 
         let dirs_before = metrics::CACHE_DIRECTORY_UNEXPECTED.get();
         let files_before = metrics::CACHE_UNEXPECTED_REGULAR.get();
-        let mut walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, ());
+        let mut walker = Walker::new(dir.path(), &CONTINUE, ());
         let mut seen = 0;
         while let Some(entry) = walker.next().await {
             entry.report_unexpected("noting it");
@@ -1057,7 +1037,7 @@ mod tests {
         let name = OsStr::from_bytes(b"bad\xffname");
         std::fs::write(dir.path().join(name), b"x").expect("file");
 
-        let mut walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, ());
+        let mut walker = Walker::new(dir.path(), &CONTINUE, ());
         let entry = walker.next().await.expect("one entry");
         assert_eq!(entry.name(), name);
         assert!(entry.name().to_str().is_none());
@@ -1066,16 +1046,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_root_is_tolerated_or_failed_per_policy() {
+    async fn missing_root_is_tolerated_only_below_a_base() {
         let dir = tempfile::tempdir().expect("tempdir");
         let absent = dir.path().join("absent");
 
-        let (events, outcome) = collect(&absent, &ABORT, OnMissing::Tolerate, &[]).await;
-        assert_eq!(events, Vec::new());
+        let mut walker = Walker::below(dir.path(), &absent, &ABORT, ());
+        assert!(walker.next().await.is_none());
+        let outcome = walker.finish();
         assert!(matches!(outcome, WalkOutcome::RootMissing), "{outcome:?}");
 
         let before = metrics::CACHE_IO_FAILURE.get();
-        let (events, outcome) = collect(&absent, &ABORT, OnMissing::Fail, &[]).await;
+        let (events, outcome) = collect(&absent, &ABORT, &[]).await;
         assert_eq!(events, Vec::new());
         assert!(
             matches!(outcome, WalkOutcome::Aborted { .. }),
@@ -1090,7 +1071,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(metrics::CACHE_IO_FAILURE.get() > before);
 
-        let (events, outcome) = collect(&absent, &CONTINUE, OnMissing::Fail, &[]).await;
+        let (events, outcome) = collect(&absent, &CONTINUE, &[]).await;
         assert_eq!(events, Vec::new());
         assert!(matches!(outcome, WalkOutcome::Complete), "{outcome:?}");
     }
@@ -1109,7 +1090,7 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
 
         let before = metrics::CACHE_IO_FAILURE.get();
-        let (events, outcome) = collect(dir.path(), &CONTINUE, OnMissing::Fail, &["locked"]).await;
+        let (events, outcome) = collect(dir.path(), &CONTINUE, &["locked"]).await;
         assert!(matches!(outcome, WalkOutcome::Complete), "{outcome:?}");
         assert_eq!(
             events,
@@ -1120,7 +1101,7 @@ mod tests {
         );
         assert!(metrics::CACHE_IO_FAILURE.get() > before);
 
-        let mut walker = Walker::new(dir.path(), &CONTINUE, OnMissing::Fail, ());
+        let mut walker = Walker::new(dir.path(), &CONTINUE, ());
         while let Some(mut entry) = walker.next().await {
             if entry.kind() == EntryKind::Dir {
                 entry.descend(());
@@ -1132,7 +1113,7 @@ mod tests {
             "the skipped directory is the walk's one failure"
         );
 
-        let (events, outcome) = collect(dir.path(), &ABORT, OnMissing::Fail, &["locked"]).await;
+        let (events, outcome) = collect(dir.path(), &ABORT, &["locked"]).await;
         assert!(
             matches!(outcome, WalkOutcome::Aborted { .. }),
             "{outcome:?}"
