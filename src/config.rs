@@ -445,7 +445,8 @@ impl<'r> sqlx::Decode<'r, sqlx::Sqlite> for DomainName {
 
 /// Host name in wire form (post-validation): what is dialled and sent in
 /// `Host:`; also the host of an alias-resolved `Mirror`.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, sqlx::Type)]
+#[derive(Clone, Debug, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord, sqlx::Type)]
+#[serde(transparent)]
 #[sqlx(transparent)]
 pub(crate) struct WireHost(DomainName);
 
@@ -524,15 +525,6 @@ impl std::fmt::Display for CacheHost {
 impl From<DomainName> for WireHost {
     fn from(value: DomainName) -> Self {
         Self(value)
-    }
-}
-
-impl<'de> Deserialize<'de> for WireHost {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        DomainName::deserialize(deserializer).map(Self)
     }
 }
 
@@ -719,13 +711,16 @@ pub(crate) struct BindOverride {
     port: Option<NonZero<u16>>,
 }
 
-/// Parses a bracketed IPv6 address, e.g. `[::1]`.  Brackets enclose an IPv6
-/// address only (RFC 3986 §3.2.2), so `[1.2.3.4]` stays rejected.
-fn parse_bracketed_addr(s: &str) -> Option<IpAddr> {
-    s.strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
-        .map(IpAddr::V6)
+/// Parses an address, optionally bracketed if it is IPv6, e.g. `[::1]`.
+/// Brackets enclose an IPv6 address only (RFC 3986 §3.2.2), so `[1.2.3.4]`
+/// stays rejected.
+fn parse_bind_addr(s: &str) -> Option<IpAddr> {
+    s.parse().ok().or_else(|| {
+        s.strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .map(IpAddr::V6)
+    })
 }
 
 /// `input` is the whole `--bind` value, quoted in the error.
@@ -748,14 +743,7 @@ impl FromStr for BindOverride {
         // value as a bare address before the `:PORT` and `ADDR:PORT` forms.
         // `::3143` is a valid IPv6 address and lands here; `:3143` is not
         // (RFC 4291 elision needs `::`) and falls through to the port form.
-        if let Ok(addr) = s.parse::<IpAddr>() {
-            return Ok(Self {
-                addr: Some(addr),
-                port: None,
-            });
-        }
-
-        if let Some(addr) = parse_bracketed_addr(s) {
+        if let Some(addr) = parse_bind_addr(s) {
             return Ok(Self {
                 addr: Some(addr),
                 port: None,
@@ -772,9 +760,7 @@ impl FromStr for BindOverride {
 
         let addr = if addr.is_empty() {
             None
-        } else if let Ok(addr) = addr.parse::<IpAddr>() {
-            Some(addr)
-        } else if let Some(addr) = parse_bracketed_addr(addr) {
+        } else if let Some(addr) = parse_bind_addr(addr) {
             Some(addr)
         } else {
             return Err(format!("invalid bind value `{s}`: {EXPECTED}"));
@@ -1166,10 +1152,7 @@ where
     use serde::de::Error as _;
     let s: String = Deserialize::deserialize(deserializer)?;
 
-    s.parse::<IpAddr>()
-        .ok()
-        .or_else(|| parse_bracketed_addr(&s))
-        .ok_or_else(|| D::Error::custom(format!("invalid IP address `{s}`")))
+    parse_bind_addr(&s).ok_or_else(|| D::Error::custom(format!("invalid IP address `{s}`")))
 }
 
 fn from_secs_f64<'de, D>(deserializer: D) -> Result<Duration, D::Error>
@@ -1751,6 +1734,16 @@ impl Config {
             }
         }
 
+        let group_hosts = |remap: bool| {
+            self.aliases
+                .iter()
+                .filter(|alias| alias.remap == remap)
+                .flat_map(|alias| {
+                    std::iter::once::<&DomainName>(&alias.main)
+                        .chain(alias.aliases.iter().map(|a| &**a))
+                })
+                .collect::<Vec<_>>()
+        };
         // A link-local address is only reachable through a zone identifier,
         // which the host parser refuses (a zone names an interface of this
         // machine, not a mirror). The entry parses, so say why every dial
@@ -1770,28 +1763,8 @@ impl Config {
                     .filter_map(ConfigDomainName::host)
                     .collect(),
             ),
-            (
-                "aliases",
-                self.aliases
-                    .iter()
-                    .filter(|alias| !alias.remap)
-                    .flat_map(|alias| {
-                        std::iter::once::<&DomainName>(&alias.main)
-                            .chain(alias.aliases.iter().map(|a| &**a))
-                    })
-                    .collect(),
-            ),
-            (
-                "remaps",
-                self.aliases
-                    .iter()
-                    .filter(|alias| alias.remap)
-                    .flat_map(|alias| {
-                        std::iter::once::<&DomainName>(&alias.main)
-                            .chain(alias.aliases.iter().map(|a| &**a))
-                    })
-                    .collect(),
-            ),
+            ("aliases", group_hosts(false)),
+            ("remaps", group_hosts(true)),
             (
                 "https_tunnel_allowed_mirrors",
                 self.https_tunnel_allowed_mirrors.iter().collect(),
