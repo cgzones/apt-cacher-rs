@@ -46,10 +46,6 @@ const SUBDIR_DISTS_BYHASH: &str = "dists/by-hash";
 
 pub(crate) const SUBDIR_FLAT: &str = "flat";
 
-/// A mirror path starting with this collides with the host-level flat
-/// layout.
-pub(crate) const SUBDIR_FLAT_PREFIX: &str = "flat/";
-
 pub(crate) const SUBDIR_FLAT_BYHASH: &str = "by-hash";
 
 /// Per-mirror partial-download directory.  Kept partials count towards
@@ -64,34 +60,6 @@ pub(crate) const SUBDIR_SCRATCH: &str = ".apt-cacher-rs.tmp";
 /// scan warns about anything else.  `tmp/` is not listed: `task_cache_scan`
 /// handles it separately.
 pub(crate) const KNOWN_MIRROR_SUBDIRS: &[&str] = &[SUBDIR_DISTS];
-
-/// The host-level anchor a path hangs off: the mirror directory itself, or
-/// the host's `flat/` sibling.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum Anchor {
-    /// `{root}/{host}/{mirror_path}/`
-    Structured,
-    /// `{root}/{host}/flat/{mirror_path}/`
-    Flat,
-}
-
-impl Anchor {
-    const fn for_layout(layout: CacheLayout) -> Self {
-        if layout.is_flat() {
-            Self::Flat
-        } else {
-            Self::Structured
-        }
-    }
-
-    /// The host-level segment this anchor inserts before the mirror path.
-    const fn subdir(self) -> Option<&'static str> {
-        match self {
-            Self::Structured => None,
-            Self::Flat => Some(SUBDIR_FLAT),
-        }
-    }
-}
 
 /// The subdirectory below the layout's anchor, `None` when the file lives
 /// directly under it.
@@ -236,7 +204,7 @@ impl<'a> CachePaths<'a> {
     /// mirror - where its pool lives and what `dists/` and `tmp/` hang off.
     #[must_use]
     pub(crate) fn mirror_dir(self, site: MirrorSite<'_>) -> CachePath {
-        self.below_anchor(Anchor::Structured, site, None, None)
+        self.entry_dir(CacheLayout::StructuredPool, site)
     }
 
     /// `{root}/{host[:port]}/{mirror_path}/flat/`: where the pre-fix layout
@@ -246,19 +214,19 @@ impl<'a> CachePaths<'a> {
     pub(crate) fn legacy_flat_dir(self, site: MirrorSite<'_>) -> CachePath {
         // The legacy `flat/` sits *below* the mirror path, not at the host
         // level, so the anchor stays structured.
-        self.below_anchor(Anchor::Structured, site, Some(Path::new(SUBDIR_FLAT)), None)
+        self.below_anchor(
+            CacheLayout::StructuredPool,
+            site,
+            Some(Path::new(SUBDIR_FLAT)),
+            None,
+        )
     }
 
     /// The directory a `layout`'s cache entries live in directly (see the
     /// module-level table).
     #[must_use]
     pub(crate) fn entry_dir(self, layout: CacheLayout, site: MirrorSite<'_>) -> CachePath {
-        self.below_anchor(
-            Anchor::for_layout(layout),
-            site,
-            layout_subdir(layout).map(Path::new),
-            None,
-        )
+        self.below_anchor(layout, site, layout_subdir(layout).map(Path::new), None)
     }
 
     /// [`Self::entry_dir`] plus the `leaf` file name.
@@ -270,7 +238,7 @@ impl<'a> CachePaths<'a> {
         leaf: &Path,
     ) -> CachePath {
         self.below_anchor(
-            Anchor::for_layout(layout),
+            layout,
             site,
             layout_subdir(layout).map(Path::new),
             Some(leaf),
@@ -282,12 +250,7 @@ impl<'a> CachePaths<'a> {
     /// stays on one filesystem.
     #[must_use]
     pub(crate) fn tmp_dir(self, layout: CacheLayout, site: MirrorSite<'_>) -> CachePath {
-        self.below_anchor(
-            Anchor::for_layout(layout),
-            site,
-            Some(Path::new(SUBDIR_TMP)),
-            None,
-        )
+        self.below_anchor(layout, site, Some(Path::new(SUBDIR_TMP)), None)
     }
 
     /// [`Self::tmp_dir`] plus the `leaf` file name (`{cache_name}.partial`).
@@ -298,18 +261,13 @@ impl<'a> CachePaths<'a> {
         site: MirrorSite<'_>,
         leaf: &Path,
     ) -> CachePath {
-        self.below_anchor(
-            Anchor::for_layout(layout),
-            site,
-            Some(Path::new(SUBDIR_TMP)),
-            Some(leaf),
-        )
+        self.below_anchor(layout, site, Some(Path::new(SUBDIR_TMP)), Some(leaf))
     }
 
     /// `{root}/{host}/{flat/?}{mirror_path}/{tail?}/{leaf?}`.
     fn below_anchor(
         self,
-        anchor: Anchor,
+        layout: CacheLayout,
         site: MirrorSite<'_>,
         tail: Option<&Path>,
         leaf: Option<&Path>,
@@ -318,7 +276,7 @@ impl<'a> CachePaths<'a> {
         let host_dir = host.format_authority(port);
         self.assemble([
             Some(Path::new(host_dir.as_ref())),
-            anchor.subdir().map(Path::new),
+            layout.is_flat().then_some(Path::new(SUBDIR_FLAT)),
             Some(Path::new(path)),
             tail,
             leaf,

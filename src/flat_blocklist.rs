@@ -19,10 +19,7 @@ use parking_lot::RwLock;
 use tracing::warn;
 
 use crate::{
-    cache_paths::{SUBDIR_FLAT, SUBDIR_FLAT_PREFIX},
-    config::CacheHost,
-    database::MirrorEntry,
-    deb_mirror::MirrorKind,
+    cache_paths::SUBDIR_FLAT, config::CacheHost, database::MirrorEntry, deb_mirror::MirrorKind,
 };
 
 type Port = NonZero<u16>;
@@ -43,7 +40,7 @@ static BLOCKLIST: OnceLock<RwLock<HashSet<BlocklistKey>>> = OnceLock::new();
 /// Whether a request path collides with the host-anchored flat layout.
 #[must_use]
 pub(crate) fn path_collides_with_flat_layout(path: &str) -> bool {
-    path == SUBDIR_FLAT || path.starts_with(SUBDIR_FLAT_PREFIX)
+    path.split('/').next() == Some(SUBDIR_FLAT)
 }
 
 /// Match the legacy startup query: equality for the bare name and SQLite's
