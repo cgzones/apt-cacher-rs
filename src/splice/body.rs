@@ -738,7 +738,7 @@ impl std::fmt::Display for DemoteTrigger {
         write!(
             f,
             "the client read {} over the last {}, below ",
-            HumanFmt::Rate(rate.transferred as u64, window),
+            HumanFmt::Rate(rate.transferred, window),
             HumanFmt::Time(window),
         )?;
         match self {

@@ -8,7 +8,8 @@ use crate::{humanfmt::HumanFmt, ringbuffer::SumRingBuffer};
 
 /// Tracks download speed over a sliding window of one-second samples.
 pub(crate) struct RateChecker {
-    buf: SumRingBuffer<usize>,
+    /// `u64`: a window can hold more than a 32-bit `usize` counts.
+    buf: SumRingBuffer<u64>,
     last: Instant,
     min_download_rate: NonZero<usize>,
 }
@@ -16,7 +17,7 @@ pub(crate) struct RateChecker {
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct InsufficientRate {
     /// Bytes transferred within the `timeframe` window.
-    pub(crate) transferred: usize,
+    pub(crate) transferred: u64,
     /// In seconds.
     pub(crate) timeframe: NonZero<usize>,
     /// In bytes per second.
@@ -39,7 +40,7 @@ impl InsufficientRate {
         write!(
             f,
             "Timeout occurred{context} after a download rate of {} (below {}) for the last {}",
-            HumanFmt::Rate(self.transferred as u64, timeframe),
+            HumanFmt::Rate(self.transferred, timeframe),
             HumanFmt::RatePerSec(self.min_rate.get() as u64),
             HumanFmt::Time(timeframe),
         )
@@ -79,6 +80,7 @@ impl RateChecker {
     }
 
     fn add_at(&mut self, bytes: usize, now: Instant) {
+        let bytes = bytes as u64;
         let elapsed = now.duration_since(self.last);
         let elapsed_secs = elapsed.as_secs();
         if elapsed_secs >= 1 {
@@ -86,8 +88,8 @@ impl RateChecker {
                 debug!(
                     "Rate sampling gap of {:.2}s receiving {} ({}); padding the missed seconds with zeros",
                     elapsed.as_f64(),
-                    HumanFmt::Size(bytes as u64),
-                    HumanFmt::Rate(bytes as u64, elapsed.into())
+                    HumanFmt::Size(bytes),
+                    HumanFmt::Rate(bytes, elapsed.into())
                 );
                 // The current sample replaces the final slot; older padding
                 // cannot survive beyond the retained window.
@@ -115,7 +117,7 @@ impl RateChecker {
 
         let transferred = self.buf.sum();
         let timeframe = self.buf.capacity();
-        if transferred / timeframe >= self.min_download_rate.get() {
+        if transferred / timeframe.get() as u64 >= self.min_download_rate.get() as u64 {
             return None;
         }
 
@@ -189,9 +191,9 @@ mod tests {
                 rc.add_at(7, now);
                 assert_eq!(rc.last, now, "full sampling gap must be consumed");
                 let retained = if gap == 0 {
-                    capacity * 10 + 7
+                    capacity as u64 * 10 + 7
                 } else {
-                    capacity.saturating_sub(gap) * 10 + 7
+                    capacity.saturating_sub(gap) as u64 * 10 + 7
                 };
                 assert_eq!(
                     rc.check_fail().expect("below minimum").transferred,
@@ -237,6 +239,16 @@ mod tests {
             rc.check_fail().is_none(),
             "300 / 3 = 100 B/s meets the minimum exactly"
         );
+    }
+
+    #[test]
+    fn a_window_sums_beyond_32_bits() {
+        let mut rc = RateChecker::with_timeframe(nonzero!(usize::MAX), nonzero!(3));
+        for _ in 0..3 {
+            rc.add_at(u32::MAX as usize, rc.last + Duration::from_secs(1));
+        }
+        rc.add_at(1, rc.last);
+        assert_eq!(rc.buf.sum(), 3 * u64::from(u32::MAX) + 1);
     }
 
     #[test]
