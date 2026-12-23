@@ -256,6 +256,19 @@ impl OriginEntry {
             .is_none_or(|deadline| deadline > now)
     }
 
+    /// The URI of the origin row's uncompressed `Packages` index.
+    #[must_use]
+    pub(crate) fn uri(&self) -> String {
+        format!(
+            "http://{}/{}/dists/{}/{}/{}/Packages",
+            self.host.format_authority(self.port()),
+            self.mirror_path,
+            self.distribution,
+            self.component,
+            self.architecture,
+        )
+    }
+
     #[must_use]
     pub(crate) fn mirror_uri(&self) -> MirrorUri<'_> {
         MirrorUri {
@@ -1754,6 +1767,30 @@ mod retention_tests {
 
     async fn insert_mirror(db: &Database, path: &str) -> i64 {
         db.insert_mirror_host("deb.example.org", path).await
+    }
+
+    #[test]
+    fn origin_row_uri_names_the_packages_index() {
+        for (host, port, authority) in [
+            ("deb.debian.org", 0, "deb.debian.org"),
+            ("site.example.com", 80, "site.example.com:80"),
+            ("2001:db8::1", 0, "[2001:db8::1]"),
+            ("::1", 8080, "[::1]:8080"),
+        ] {
+            let origin = OriginEntry {
+                host: WireHost::new(host).expect("valid host"),
+                port,
+                mirror_path: "private/debian".to_owned(),
+                distribution: "sid".to_owned(),
+                component: "main".to_owned(),
+                architecture: "binary-amd64".to_owned(),
+                last_seen: 0,
+            };
+            assert_eq!(
+                origin.uri(),
+                format!("http://{authority}/private/debian/dists/sid/main/binary-amd64/Packages")
+            );
+        }
     }
 
     #[tokio::test]

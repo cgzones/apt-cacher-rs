@@ -13,7 +13,7 @@ use crate::{
     cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker},
     config::Config,
     database::{MirrorEntry, OriginEntry},
-    deb_mirror::{Mirror, MirrorKind, UriFormat as _, flat_pool_archive_root},
+    deb_mirror::{Mirror, MirrorKind, flat_pool_archive_root},
     error::ErrorReport,
     humanfmt::HumanFmt,
     limits::RETENTION_TIME,

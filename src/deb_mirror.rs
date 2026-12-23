@@ -12,7 +12,7 @@ use crate::{
     cache_paths::{MirrorSite, SUBDIR_DISTS, SUBDIR_FLAT_BYHASH, SUBDIR_TMP},
     client_info::ClientInfo,
     config::{CacheHost, WireHost},
-    database::{self, MirrorEntry},
+    database::MirrorEntry,
     index_parser::HashAlgo,
 };
 
@@ -355,51 +355,6 @@ impl Origin {
             mirror: Mirror::new(host, port, class.mirror_path, kind),
             fields,
         })
-    }
-}
-
-pub(crate) trait UriFormat {
-    #[must_use]
-    fn uri(&self) -> String;
-}
-
-fn format_origin_uri(
-    host: &WireHost,
-    port: Option<NonZero<u16>>,
-    mirror_path: &str,
-    dist: &str,
-    comp: &str,
-    arch: &str,
-) -> String {
-    let authority = host.format_authority(port);
-    format!("http://{authority}/{mirror_path}/dists/{dist}/{comp}/{arch}/Packages")
-}
-
-impl UriFormat for Origin {
-    #[inline]
-    fn uri(&self) -> String {
-        format_origin_uri(
-            &self.mirror.host,
-            self.mirror.port,
-            &self.mirror.path,
-            &self.fields.distribution,
-            &self.fields.component,
-            &self.fields.architecture,
-        )
-    }
-}
-
-impl UriFormat for &database::OriginEntry {
-    #[inline]
-    fn uri(&self) -> String {
-        format_origin_uri(
-            &self.host,
-            self.port(),
-            &self.mirror_path,
-            &self.distribution,
-            &self.component,
-            &self.architecture,
-        )
     }
 }
 
@@ -899,7 +854,6 @@ pub(crate) fn valid_filename(name: &str) -> bool {
             (i > 0 || b.is_ascii_alphanumeric())
                 && b.is_ascii()
                 && !b.is_ascii_control()
-                && b != std::path::MAIN_SEPARATOR as u8
                 && b != b'/'
         })
 }
@@ -1445,17 +1399,10 @@ mod tests {
     }
 
     #[test]
-    fn origin_from_path_names_the_mirror_and_its_packages_uri() {
+    fn origin_row_from_path_names_the_mirror() {
         const PACKAGES: &str = "/debian/dists/sid/main/binary-amd64/Packages";
-        for (path, host, port, mirror_path, distribution, uri) in [
-            (
-                PACKAGES,
-                "deb.debian.org",
-                None,
-                "debian",
-                "sid",
-                "http://deb.debian.org/debian/dists/sid/main/binary-amd64/Packages",
-            ),
+        for (path, host, port, mirror_path, distribution) in [
+            (PACKAGES, "deb.debian.org", None, "debian", "sid"),
             (
                 "/private/debian/dists/sid/main/binary-amd64/by-hash/SHA256/\
                  84b902c50d12a499fb2156ca2190ddaa9bb9dd8c7354aaccfc56590318bc0b83",
@@ -1463,7 +1410,6 @@ mod tests {
                 Some(nonzero!(80)),
                 "private/debian",
                 "sid",
-                "http://site.example.com:80/private/debian/dists/sid/main/binary-amd64/Packages",
             ),
             (
                 "/unstable/dists/llvm-toolchain-19/main/binary-amd64/Packages.gz",
@@ -1471,24 +1417,9 @@ mod tests {
                 Some(nonzero!(443)),
                 "unstable",
                 "llvm-toolchain-19",
-                "http://apt.llvm.org:443/unstable/dists/llvm-toolchain-19/main/binary-amd64/Packages",
             ),
-            (
-                PACKAGES,
-                "2001:db8::1",
-                None,
-                "debian",
-                "sid",
-                "http://[2001:db8::1]/debian/dists/sid/main/binary-amd64/Packages",
-            ),
-            (
-                PACKAGES,
-                "::1",
-                Some(nonzero!(8080)),
-                "debian",
-                "sid",
-                "http://[::1]:8080/debian/dists/sid/main/binary-amd64/Packages",
-            ),
+            (PACKAGES, "2001:db8::1", None, "debian", "sid"),
+            (PACKAGES, "::1", Some(nonzero!(8080)), "debian", "sid"),
         ] {
             let host = || WireHost::new(host).unwrap();
             let origin = Origin::from_path(path, host(), port, &local_client()).expect(path);
@@ -1504,7 +1435,6 @@ mod tests {
                 },
                 "{path}"
             );
-            assert_eq!(origin.uri(), uri);
         }
     }
 
