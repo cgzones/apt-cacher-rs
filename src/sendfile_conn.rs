@@ -1650,7 +1650,7 @@ pub(crate) async fn write_all_to_stream_rated_counted(
 /// caller decides whether that is an error.
 enum ChunkLoopOutcome {
     Complete,
-    Eof { transferred: u64 },
+    Eof,
 }
 
 enum SendfileBatchStop {
@@ -1694,7 +1694,8 @@ impl SendfileFds {
 }
 
 /// Transfer up to `amount` bytes from `fds.file` at `*file_offset` to
-/// `fds.socket`.  Returns the fd pair for reuse by the next call.
+/// `fds.socket`, advancing the offset by every byte moved even if it then
+/// fails.  Returns the fd pair for reuse by the next call.
 async fn sendfile_chunk_loop(
     socket: &TcpStream,
     mut fds: SendfileFds,
@@ -1728,9 +1729,7 @@ async fn sendfile_chunk_loop(
         warn_once_or_debug!(
             "sendfile: returned 0 at offset {file_offset} with {remaining}/{amount} bytes remaining; stopping the transfer at that offset"
         );
-        ChunkLoopOutcome::Eof {
-            transferred: amount - remaining,
-        }
+        ChunkLoopOutcome::Eof
     }
 
     let config = global_config();
@@ -1752,9 +1751,7 @@ async fn sendfile_chunk_loop(
         let count: usize = remaining.try_into().unwrap_or(usize::MAX);
         let off_in = *file_offset;
 
-        let SendfileFds { socket: s, file: f } = fds;
-
-        let (batch, s, f) = tokio::task::spawn_blocking(move || {
+        let (batch, returned) = tokio::task::spawn_blocking(move || {
             let mut transferred: usize = 0;
             let mut off = off_in;
             let mut left = count;
@@ -1763,7 +1760,12 @@ async fn sendfile_chunk_loop(
                     break SendfileBatchStop::Done;
                 }
                 let chunk_size = std::cmp::min(left, MAX_PER_SYSCALL);
-                match sendfile(s.as_fd(), f.as_fd(), Some(&mut off), chunk_size) {
+                match sendfile(
+                    fds.socket.as_fd(),
+                    fds.file.as_fd(),
+                    Some(&mut off),
+                    chunk_size,
+                ) {
                     Ok(0) => break SendfileBatchStop::Eof,
                     Ok(n) => {
                         transferred += n;
@@ -1782,8 +1784,7 @@ async fn sendfile_chunk_loop(
                     new_offset: off,
                     stop,
                 },
-                s,
-                f,
+                fds,
             )
         })
         .await
@@ -1793,7 +1794,7 @@ async fn sendfile_chunk_loop(
             Err(_cancelled @ JoinError { .. }) => DeliveryFailure::Cancelled,
         })?;
 
-        fds = SendfileFds { socket: s, file: f };
+        fds = returned;
 
         credit(
             batch.transferred,
@@ -1952,24 +1953,20 @@ async fn sendfile_transfer(
 
     let fds = SendfileFds::dup(socket, file)?;
 
-    match sendfile_chunk_loop(socket, fds, &mut file_offset, remaining, &mut rate_checker)
-        .await
-        .inspect_err(|_| {
-            *progress = u64::try_from(file_offset)
-                .unwrap_or(0)
-                .saturating_sub(offset);
-        })? {
-        (ChunkLoopOutcome::Complete, _fds) => {
-            *progress = count;
-            Ok(())
-        }
-        (ChunkLoopOutcome::Eof { transferred }, _fds) => {
-            let transferred = (count - remaining) + transferred;
-            *progress = transferred;
-            Err(CacheError::invalid("sendfile", format!(
-                "unexpected end of file (transferred {transferred}/{count} at offset {file_offset})"
-            )).into())
-        }
+    let result =
+        sendfile_chunk_loop(socket, fds, &mut file_offset, remaining, &mut rate_checker).await;
+    *progress = u64::try_from(file_offset)
+        .unwrap_or(0)
+        .saturating_sub(offset);
+    match result?.0 {
+        ChunkLoopOutcome::Complete => Ok(()),
+        ChunkLoopOutcome::Eof => Err(CacheError::invalid(
+            "sendfile",
+            format!(
+                "unexpected end of file (transferred {progress}/{count} at offset {file_offset})"
+            ),
+        )
+        .into()),
     }
 }
 
@@ -2082,47 +2079,38 @@ async fn sendfile_unfinished_transfer(
             continue;
         }
 
-        let (outcome, fds_back) =
-            sendfile_chunk_loop(socket, fds, &mut file_offset, sendable, &mut rate_checker)
-                .await
-                .inspect_err(|_| {
-                    *progress = u64::try_from(file_offset)
-                        .unwrap_or(0)
-                        .saturating_sub(content_start);
-                })?;
-        fds = fds_back;
-        let sent = match outcome {
-            ChunkLoopOutcome::Complete => sendable,
-            ChunkLoopOutcome::Eof { transferred } => {
-                // sendfile(2) hit EOF mid-chunk even though fstat reported the
-                // bytes as available.  Re-check the download status directly
-                // rather than relying on another fstat round-trip that could
-                // race with the writer task dropping the watch sender.
-                let state = status.read(ActiveDownloadStatus::open_reader);
-                if let OpenReaderState::Failed(failure) = state {
-                    *progress = content_length - remaining + transferred;
-                    return Err(DeliveryFailure::Download(failure));
-                }
-                if matches!(state, OpenReaderState::Drainable) {
-                    finished = true;
-                } else if transferred < sendable {
-                    // The download is still in flight. Re-stat on the next
-                    // iteration: if the file shrank to the current offset,
-                    // the zero-available path waits for download progress.
-                    // Repeated EOF with metadata still claiming available
-                    // bytes would retry without that wait.
-                    warn_once!(
-                        "sendfile: EOF at offset {file_offset} for {file_path} while the download is still in progress ({} bytes owed), retrying",
-                        sendable - transferred
-                    );
-                }
-                transferred
-            }
-        };
+        let result =
+            sendfile_chunk_loop(socket, fds, &mut file_offset, sendable, &mut rate_checker).await;
+        let sent = u64::try_from(file_offset)
+            .unwrap_or(0)
+            .saturating_sub(offset_u64);
         remaining = remaining
             .checked_sub(sent)
             .expect("should not have transferred more bytes than requested");
         *progress = content_length - remaining;
+        let (outcome, fds_back) = result?;
+        fds = fds_back;
+        if matches!(outcome, ChunkLoopOutcome::Eof) {
+            // sendfile(2) hit EOF mid-chunk even though fstat reported the
+            // bytes as available.  Re-check the download status directly
+            // rather than relying on another fstat round-trip that could
+            // race with the writer task dropping the watch sender.
+            match status.read(ActiveDownloadStatus::open_reader) {
+                OpenReaderState::Failed(failure) => {
+                    return Err(DeliveryFailure::Download(failure));
+                }
+                OpenReaderState::Drainable => finished = true,
+                // The download is still in flight. Re-stat on the next
+                // iteration: if the file shrank to the current offset,
+                // the zero-available path waits for download progress.
+                // Repeated EOF with metadata still claiming available
+                // bytes would retry without that wait.
+                OpenReaderState::Incomplete => warn_once!(
+                    "sendfile: EOF at offset {file_offset} for {file_path} while the download is still in progress ({} bytes owed), retrying",
+                    sendable - sent
+                ),
+            }
+        }
     }
 
     Ok(())
