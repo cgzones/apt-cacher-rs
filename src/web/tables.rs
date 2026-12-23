@@ -376,16 +376,12 @@ mod mirror_cells {
             else {
                 return f.write_str("N/A");
             };
-            let latency = |value| Latency {
-                value,
-                resolution: Latency::PRECISE,
-            };
             Display::fmt(
                 &warn_if(
                     format_args!(
                         "{} <span class=\"peak\">peak {}</span>",
-                        latency(latest.value),
-                        latency(ttfb_peak)
+                        Latency(latest.value),
+                        Latency(ttfb_peak)
                     ),
                     ttfb_peak > self.warn_above,
                 ),

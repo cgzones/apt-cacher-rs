@@ -12,7 +12,7 @@
 //! must not be remembered under a URL that names other ones.
 
 use std::{
-    fmt::{self, Display, Formatter},
+    fmt::{self, Display},
     sync::OnceLock,
 };
 
@@ -45,8 +45,8 @@ impl Asset {
     }
 
     /// The versioned URL a page links, e.g. `/style.css?v=0123456789abcdef`.
-    pub(super) fn url(&self) -> AssetUrl<'_> {
-        AssetUrl(self)
+    pub(super) fn url(&self) -> impl Display {
+        fmt::from_fn(|f| write!(f, "{}?v={}", self.path, self.version()))
     }
 
     /// The response to a GET of this asset with `query` as its query string:
@@ -58,15 +58,6 @@ impl Asset {
             Caching::Revalidate
         };
         WebResponse::static_resource(self.content_type, self.body, caching)
-    }
-}
-
-pub(super) struct AssetUrl<'a>(&'a Asset);
-
-impl Display for AssetUrl<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self(asset) = self;
-        write!(f, "{}?v={}", asset.path, asset.version())
     }
 }
 

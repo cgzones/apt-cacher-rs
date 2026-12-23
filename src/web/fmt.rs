@@ -156,27 +156,14 @@ impl Display for Gauge {
 
 /// A short wall time: rounded milliseconds under a second, seconds with one
 /// decimal under a minute, then a [`Span`]. A value that rounds to no
-/// millisecond, or one the clock that measured it cannot tell from zero,
-/// renders as the floor it is: `<1 ms`, or one tick of a coarser clock --
-/// never "0 ms".
-pub(super) struct Latency {
-    pub(super) value: std::time::Duration,
-    pub(super) resolution: std::time::Duration,
-}
-impl Latency {
-    /// The resolution to pass for a `PreciseInstant` measurement.
-    pub(super) const PRECISE: std::time::Duration = std::time::Duration::from_nanos(1);
-}
+/// millisecond renders as `<1 ms`, never "0 ms".
+pub(super) struct Latency(pub(super) std::time::Duration);
 impl Display for Latency {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self { value, resolution } = *self;
-        // Rounded, not truncated: a coarse sample of one tick reads a hair
-        // short of it (coarsetime truncates twice), and must not render
-        // under its own floor.
+        let Self(value) = *self;
         let millis = value.as_micros().saturating_add(500) / 1000;
         if millis == 0 {
-            let floor = resolution.as_micros().div_ceil(1000).max(1);
-            write!(f, "&lt;{floor} ms")
+            f.write_str("&lt;1 ms")
         } else if millis < 1000 {
             write!(f, "{millis} ms")
         } else if value.as_secs() < 60 {
@@ -457,14 +444,63 @@ pub(super) struct Drawn<'a> {
 }
 
 impl Drawn<'_> {
-    pub(super) fn svg(&self) -> DrawnSvg<'_> {
-        DrawnSvg(self)
+    pub(super) fn svg(&self) -> impl Display {
+        fmt::from_fn(|f| {
+            let StackBar {
+                label,
+                segments: _,
+                unit,
+            } = *self.bar;
+            write!(
+                f,
+                "<svg class=\"stack\" viewBox=\"0 0 100 10\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{label}:"
+            )?;
+            let mut sep = " ";
+            for (_, segment, share) in self.parts() {
+                write!(f, "{sep}{} {share}", segment.name)?;
+                sep = ", ";
+            }
+            f.write_str("\">")?;
+            let mut x = 0;
+            for (index, segment, share) in self.parts() {
+                if share.tenths > 0 {
+                    write!(
+                        f,
+                        "<rect class=\"s{}\" x=\"{}\" y=\"0\" width=\"{}\" height=\"10\"><title>{}: {} ({share})</title></rect>",
+                        index + 1,
+                        TenthsPlain(x),
+                        TenthsPlain(share.tenths),
+                        segment.name,
+                        Figure {
+                            value: segment.value,
+                            unit
+                        },
+                    )?;
+                }
+                x += share.tenths;
+            }
+            f.write_str("</svg>")
+        })
     }
 
     /// The legend entries, one per segment, zero ones included so the
     /// legend reads the same from one refresh to the next.
-    pub(super) fn legend(&self) -> DrawnLegend<'_> {
-        DrawnLegend(self)
+    pub(super) fn legend(&self) -> impl Display {
+        fmt::from_fn(|f| {
+            for (index, segment, share) in self.parts() {
+                write!(
+                    f,
+                    "<span class=\"key s{}\">{} {share} <span class=\"muted\">({})</span></span>",
+                    index + 1,
+                    segment.name,
+                    Figure {
+                        value: segment.value,
+                        unit: self.bar.unit
+                    },
+                )?;
+            }
+            Ok(())
+        })
     }
 
     fn parts(&self) -> impl Iterator<Item = (usize, &Segment, Share)> {
@@ -483,69 +519,6 @@ impl Drawn<'_> {
                     },
                 )
             })
-    }
-}
-
-pub(super) struct DrawnSvg<'a>(&'a Drawn<'a>);
-
-impl Display for DrawnSvg<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self(drawn) = self;
-        let StackBar {
-            label,
-            segments: _,
-            unit,
-        } = *drawn.bar;
-        write!(
-            f,
-            "<svg class=\"stack\" viewBox=\"0 0 100 10\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{label}:"
-        )?;
-        let mut sep = " ";
-        for (_, segment, share) in drawn.parts() {
-            write!(f, "{sep}{} {share}", segment.name)?;
-            sep = ", ";
-        }
-        f.write_str("\">")?;
-        let mut x = 0;
-        for (index, segment, share) in drawn.parts() {
-            if share.tenths > 0 {
-                write!(
-                    f,
-                    "<rect class=\"s{}\" x=\"{}\" y=\"0\" width=\"{}\" height=\"10\"><title>{}: {} ({share})</title></rect>",
-                    index + 1,
-                    TenthsPlain(x),
-                    TenthsPlain(share.tenths),
-                    segment.name,
-                    Figure {
-                        value: segment.value,
-                        unit
-                    },
-                )?;
-            }
-            x += share.tenths;
-        }
-        f.write_str("</svg>")
-    }
-}
-
-pub(super) struct DrawnLegend<'a>(&'a Drawn<'a>);
-
-impl Display for DrawnLegend<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self(drawn) = self;
-        for (index, segment, share) in drawn.parts() {
-            write!(
-                f,
-                "<span class=\"key s{}\">{} {share} <span class=\"muted\">({})</span></span>",
-                index + 1,
-                segment.name,
-                Figure {
-                    value: segment.value,
-                    unit: drawn.bar.unit
-                },
-            )?;
-        }
-        Ok(())
     }
 }
 
@@ -1377,38 +1350,16 @@ mod tests {
     }
 
     #[test]
-    fn a_latency_under_one_clock_tick_renders_as_its_floor() {
-        let ms = std::time::Duration::from_millis;
-        let latency = |value, resolution| render(Latency { value, resolution });
-        assert_eq!(latency(ms(0), ms(1)), "&lt;1 ms");
-        assert_eq!(latency(ms(0), ms(4)), "&lt;4 ms");
-        // A resolution that is no whole number of milliseconds rounds up,
-        // and one below a millisecond still floors at 1 ms.
-        assert_eq!(
-            latency(ms(0), std::time::Duration::from_micros(3_333)),
-            "&lt;4 ms"
-        );
-        assert_eq!(
-            latency(ms(0), std::time::Duration::from_micros(10)),
-            "&lt;1 ms"
-        );
-        assert_eq!(latency(ms(4), ms(4)), "4 ms");
-        // A precise sub-millisecond value is under the millisecond floor.
-        assert_eq!(
-            latency(std::time::Duration::from_micros(300), Latency::PRECISE),
-            "&lt;1 ms"
-        );
-        assert_eq!(
-            latency(std::time::Duration::from_micros(998_400), ms(1)),
-            "998 ms"
-        );
-        // A coarse tick read just short of itself still reads as the tick.
-        assert_eq!(
-            latency(std::time::Duration::from_micros(3_999), ms(4)),
-            "4 ms"
-        );
-        assert_eq!(latency(ms(2_345), ms(1)), "2.3 s");
-        assert_eq!(latency(ms(125_000), ms(1)), "2 min 5 s");
+    fn a_latency_under_a_millisecond_never_renders_as_zero() {
+        let ms = |millis| render(Latency(std::time::Duration::from_millis(millis)));
+        let us = |micros| render(Latency(std::time::Duration::from_micros(micros)));
+        assert_eq!(ms(0), "&lt;1 ms");
+        assert_eq!(us(300), "&lt;1 ms");
+        assert_eq!(us(3_999), "4 ms");
+        assert_eq!(ms(4), "4 ms");
+        assert_eq!(us(998_400), "998 ms");
+        assert_eq!(ms(2_345), "2.3 s");
+        assert_eq!(ms(125_000), "2 min 5 s");
     }
 
     #[test]

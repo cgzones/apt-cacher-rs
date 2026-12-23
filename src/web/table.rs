@@ -30,6 +30,10 @@ pub(super) struct Table {
 }
 
 impl Table {
+    pub(super) fn new(key: &'static str, headers: &[&'static str]) -> Self {
+        Self::numeric(key, headers, &[])
+    }
+
     /// A table whose columns at `columns` hold figures, right-aligned
     /// (headers included) so the digits of consecutive rows line up.
     pub(super) fn numeric(key: &'static str, headers: &[&'static str], columns: &[usize]) -> Self {
@@ -38,14 +42,6 @@ impl Table {
             "one bit per column in the numeric mask"
         );
         let numeric = columns.iter().fold(0_u64, |bits, &col| bits | (1 << col));
-        Self::build(key, headers, numeric)
-    }
-
-    pub(super) fn new(key: &'static str, headers: &[&'static str]) -> Self {
-        Self::build(key, headers, 0)
-    }
-
-    fn build(key: &'static str, headers: &[&'static str], numeric: u64) -> Self {
         // Realistic dashboard tables (Mirrors, Origins) easily exceed 10 KB.
         let mut out = String::with_capacity(16 * 1024);
         // The wrapper is what scrolls when the table is wider than its
@@ -733,36 +729,22 @@ pub(super) fn write_collapsible_section(
         Some(total) => write!(f, " / {total}"),
         None => Ok(()),
     });
+    // Not decided by the row count: a per-section error notice is a body
+    // to show even at zero rows.
+    let content = fmt::from_fn(|f| {
+        if body.is_empty() {
+            write!(f, "<p class=\"empty\">{empty_note}</p>")
+        } else {
+            f.write_str(body)
+        }
+    });
     swrite!(
         out,
         "<div class=\"section\" data-section=\"{key}\"><details{open_attr}>\
          <summary><h2 id=\"{key}-head\">{title}</h2>\
          <span class=\"count\">{row_count}{total_count_fmt}</span></summary>\
-         {}</details></div>",
-        EmptyOr {
-            body,
-            note: empty_note,
-        },
+         {content}</details></div>"
     );
-}
-
-/// Renders `body`, or the empty-state note in its place when the body is
-/// empty. The row count is not consulted: a section with rows always has a
-/// body, and one with a non-empty body (a per-section error notice, say)
-/// wants that body shown even at zero rows.
-struct EmptyOr<'a> {
-    body: &'a str,
-    note: &'static str,
-}
-
-impl Display for EmptyOr<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.body.is_empty() {
-            write!(f, "<p class=\"empty\">{}</p>", self.note)
-        } else {
-            f.write_str(self.body)
-        }
-    }
 }
 
 /// Per-section error placeholder (so a single failed query doesn't kill the page).
