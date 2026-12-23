@@ -315,31 +315,20 @@ fn https_permitted(key: SchemeKeyRef<'_>, config: &Config) -> bool {
     key.port.is_some() || port_permitted(&config.allowed_mirror_ports, None, true)
 }
 
-/// A live cache entry, as the dashboard reads it: the scheme and, for a
-/// learned HTTP scheme, how long until it expires and `Auto` probes HTTPS
-/// again.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LiveScheme {
-    scheme: Scheme,
-    /// `Some` for an HTTP entry only; HTTPS entries do not age.
-    expires_in: Option<coarsetime::Duration>,
-}
-
-/// The live entry for `key`, or `None` if no scheme was learned or the
-/// HTTP fallback expired or was evicted.
+/// What `Auto` has learned about `key`: [`SchemeVerdict::Undecided`] if
+/// nothing, or if the HTTP fallback expired or was evicted.
 #[must_use]
-fn live_entry(key: SchemeKeyRef<'_>) -> Option<LiveScheme> {
-    live_entry_at(key, Instant::now())
-}
-
-fn live_entry_at(key: SchemeKeyRef<'_>, now: Instant) -> Option<LiveScheme> {
-    let entry = *SCHEME_CACHE.read().get(&key)?;
-    let scheme = entry.live_at(now)?;
-    let expires_in = match scheme {
-        Scheme::Https => None,
-        Scheme::Http => Some(HTTP_SCHEME_TTL.saturating_sub(now.duration_since(entry.learned))),
+fn learned_verdict(key: SchemeKeyRef<'_>, now: Instant) -> SchemeVerdict {
+    let Some(entry) = SCHEME_CACHE.read().get(&key).copied() else {
+        return SchemeVerdict::Undecided;
     };
-    Some(LiveScheme { scheme, expires_in })
+    match entry.live_at(now) {
+        Some(Scheme::Https) => SchemeVerdict::HttpsUpgraded,
+        Some(Scheme::Http) => SchemeVerdict::HttpFallback {
+            reprobe_in: HTTP_SCHEME_TTL.saturating_sub(now.duration_since(entry.learned)),
+        },
+        None => SchemeVerdict::Undecided,
+    }
 }
 
 /// The scheme a mirror is dialled with now and why, for the dashboard's
@@ -382,7 +371,7 @@ impl SchemeVerdict {
     }
 }
 
-/// The verdict for a host from the configuration and its live cache entry.
+/// The verdict for an endpoint from the configuration and its [`learned_verdict`].
 /// Pure, like [`decide`], but the configured HTTP cases come first where
 /// `decide` puts a live entry first: the two agree because a live entry
 /// never contradicts them (no upgrade is attempted for such a host, and no
@@ -394,7 +383,7 @@ fn verdict(
     mode: HttpsUpgradeMode,
     is_http_only: bool,
     https_permitted: bool,
-    live: Option<LiveScheme>,
+    learned: SchemeVerdict,
 ) -> SchemeVerdict {
     if is_http_only {
         return SchemeVerdict::HttpOnlyListed;
@@ -405,19 +394,7 @@ fn verdict(
             SchemeVerdict::HttpsPortRefused
         }
         HttpsUpgradeMode::Always => SchemeVerdict::HttpsForced,
-        HttpsUpgradeMode::Auto => match live {
-            Some(LiveScheme {
-                scheme: Scheme::Https,
-                expires_in: _,
-            }) => SchemeVerdict::HttpsUpgraded,
-            Some(LiveScheme {
-                scheme: Scheme::Http,
-                expires_in,
-            }) => SchemeVerdict::HttpFallback {
-                reprobe_in: expires_in.unwrap_or(coarsetime::Duration::from_ticks(0)),
-            },
-            None => SchemeVerdict::Undecided,
-        },
+        HttpsUpgradeMode::Auto => learned,
     }
 }
 
@@ -427,7 +404,7 @@ pub(crate) fn verdict_for(key: SchemeKeyRef<'_>, config: &Config) -> SchemeVerdi
         config.https_upgrade_mode,
         is_http_only(key, config),
         https_permitted(key, config),
-        live_entry(key),
+        learned_verdict(key, Instant::now()),
     )
 }
 
@@ -597,7 +574,7 @@ mod tests {
 
         assert!(record_success(from_mirror, Scheme::Http));
         assert_eq!(
-            live_entry(from_auth).map(|live| live.scheme),
+            learned_verdict(from_auth, Instant::now()).scheme(),
             Some(Scheme::Http),
             "an entry splice learned is the one hyper reads"
         );
@@ -891,64 +868,60 @@ mod tests {
         let https = key("live-https.test.invalid");
         let t0 = Instant::now();
         let ten_min = coarsetime::Duration::from_secs(600);
-        assert_eq!(live_entry_at(http, t0), None);
+        assert_eq!(learned_verdict(http, t0), SchemeVerdict::Undecided);
         assert!(record_success_at(http, Scheme::Http, t0));
         assert!(record_success_at(https, Scheme::Https, t0));
         assert_eq!(
-            live_entry_at(http, t0 + ten_min),
-            Some(LiveScheme {
-                scheme: Scheme::Http,
-                expires_in: Some(HTTP_SCHEME_TTL - ten_min),
-            })
+            learned_verdict(http, t0 + ten_min),
+            SchemeVerdict::HttpFallback {
+                reprobe_in: HTTP_SCHEME_TTL - ten_min,
+            }
         );
-        assert_eq!(live_entry_at(http, t0 + HTTP_SCHEME_TTL), None, "expired");
         assert_eq!(
-            live_entry_at(https, t0 + HTTP_SCHEME_TTL),
-            Some(LiveScheme {
-                scheme: Scheme::Https,
-                expires_in: None,
-            })
+            learned_verdict(http, t0 + HTTP_SCHEME_TTL),
+            SchemeVerdict::Undecided,
+            "expired"
+        );
+        assert_eq!(
+            learned_verdict(https, t0 + HTTP_SCHEME_TTL),
+            SchemeVerdict::HttpsUpgraded
         );
     }
 
     #[test]
     fn the_verdict_names_why_a_mirror_is_dialled_as_it_is() {
-        let https = Some(LiveScheme {
-            scheme: Scheme::Https,
-            expires_in: None,
-        });
-        let reprobe_in = coarsetime::Duration::from_secs(1200);
-        let http = Some(LiveScheme {
-            scheme: Scheme::Http,
-            expires_in: Some(reprobe_in),
-        });
+        let undecided = SchemeVerdict::Undecided;
+        let https = SchemeVerdict::HttpsUpgraded;
+        let http = SchemeVerdict::HttpFallback {
+            reprobe_in: coarsetime::Duration::from_secs(1200),
+        };
         for mode in [
             HttpsUpgradeMode::Never,
             HttpsUpgradeMode::Auto,
             HttpsUpgradeMode::Always,
         ] {
-            for live in [None, https, http] {
+            for learned in [undecided, https, http] {
                 for https_permitted in [true, false] {
                     assert_eq!(
-                        verdict(mode, true, https_permitted, live),
+                        verdict(mode, true, https_permitted, learned),
                         SchemeVerdict::HttpOnlyListed,
-                        "configured HTTP wins: {mode:?} {live:?} {https_permitted}"
+                        "configured HTTP wins: {mode:?} {learned:?} {https_permitted}"
                     );
                 }
                 // A refused 443 keeps every upgrading mode on http, live
                 // entry or not, as `resolve` does; `Never` keeps its own name.
                 assert_eq!(
-                    verdict(mode, false, false, live),
+                    verdict(mode, false, false, learned),
                     if mode == HttpsUpgradeMode::Never {
                         SchemeVerdict::HttpNever
                     } else {
                         SchemeVerdict::HttpsPortRefused
                     },
-                    "{mode:?} {live:?}"
+                    "{mode:?} {learned:?}"
                 );
             }
             assert_eq!(
-                verdict(mode, false, true, None).scheme().is_none(),
+                verdict(mode, false, true, undecided).scheme().is_none(),
                 mode == HttpsUpgradeMode::Auto
             );
         }
@@ -957,21 +930,15 @@ mod tests {
             SchemeVerdict::HttpNever
         );
         assert_eq!(
-            verdict(HttpsUpgradeMode::Always, false, true, None),
+            verdict(HttpsUpgradeMode::Always, false, true, undecided),
             SchemeVerdict::HttpsForced
         );
-        assert_eq!(
-            verdict(HttpsUpgradeMode::Auto, false, true, https),
-            SchemeVerdict::HttpsUpgraded
-        );
-        assert_eq!(
-            verdict(HttpsUpgradeMode::Auto, false, true, http),
-            SchemeVerdict::HttpFallback { reprobe_in }
-        );
-        assert_eq!(
-            verdict(HttpsUpgradeMode::Auto, false, true, None),
-            SchemeVerdict::Undecided
-        );
+        for learned in [undecided, https, http] {
+            assert_eq!(
+                verdict(HttpsUpgradeMode::Auto, false, true, learned),
+                learned
+            );
+        }
     }
 
     /// The verdict and the backends' decision read the port gate from the
@@ -1010,9 +977,12 @@ mod tests {
             ..bare
         };
         assert!(record_success(explicit, Scheme::Http));
-        assert_eq!(live_entry(bare), None);
         assert_eq!(
-            live_entry(explicit).map(|live| live.scheme),
+            learned_verdict(bare, Instant::now()),
+            SchemeVerdict::Undecided
+        );
+        assert_eq!(
+            learned_verdict(explicit, Instant::now()).scheme(),
             Some(Scheme::Http)
         );
     }
