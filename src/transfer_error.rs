@@ -45,17 +45,6 @@ pub(crate) enum Severity {
     Error,
 }
 
-/// Where in the upstream exchange a failure happened. Connect and Head
-/// failures are once-gated per upstream host by [`DownloadFailure::conclude`]
-/// (a down mirror must not flood WARN); Body failures are ungated (each
-/// stalling mirror is operator signal).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Phase {
-    Connect,
-    Head,
-    Body,
-}
-
 /// What went wrong in one operation, shared by every failure family.
 #[derive(Debug)]
 enum Cause {
@@ -157,18 +146,7 @@ enum UpstreamKind {
 }
 
 impl UpstreamKind {
-    fn phase(&self) -> Phase {
-        match self {
-            Self::Connect {
-                attempts: _,
-                stop: _,
-            } => Phase::Connect,
-            Self::Head | Self::HeadProtocol => Phase::Head,
-            Self::Body | Self::BodyProtocol | Self::BodyLimit | Self::BodyRate => Phase::Body,
-        }
-    }
-
-    /// Bumped by [`UpstreamError::record_terminal`], never at construction:
+    /// Bumped by [`UpstreamError::record`], never at construction:
     /// an error built and then handled as non-terminal must not count. A
     /// [`Self::HeadProtocol`] head counts nothing here: every such head is
     /// counted in `UPSTREAM_PROTOCOL_VIOLATION` where it was parsed.
@@ -363,20 +341,28 @@ impl UpstreamError {
         )
     }
 
-    fn phase(&self) -> Phase {
-        self.failure.kind.phase()
-    }
-
-    fn record_terminal(&self) {
-        if let Some(counter) = self.failure.kind.counter() {
-            counter.increment();
+    /// Whether the exchange failed before any response body.
+    fn precedes_body(&self) -> bool {
+        match self.failure.kind {
+            UpstreamKind::Connect {
+                attempts: _,
+                stop: _,
+            }
+            | UpstreamKind::Head
+            | UpstreamKind::HeadProtocol => true,
+            UpstreamKind::Body
+            | UpstreamKind::BodyProtocol
+            | UpstreamKind::BodyLimit
+            | UpstreamKind::BodyRate => false,
         }
     }
 
     /// Count a failure that ends a transfer: its terminal counter, and its
     /// fault against `mirror`'s health where the transfer has a mirror.
     fn record(&self, mirror: Option<&Mirror>) {
-        self.record_terminal();
+        if let Some(counter) = self.failure.kind.counter() {
+            counter.increment();
+        }
         if let Some(mirror) = mirror
             && let Some(fault) = self.mirror_fault()
         {
@@ -433,13 +419,7 @@ impl ClientError {
     }
 
     pub(crate) fn is_timeout(&self) -> bool {
-        match &self.0.cause {
-            #[cfg(feature = "sendfile")]
-            Cause::Timeout(_) => true,
-            Cause::Rate(_) => true,
-            Cause::Io(error) => error.kind() == io::ErrorKind::TimedOut,
-            Cause::Transport(_) | Cause::Invalid(_) => false,
-        }
+        self.is_rate() || self.0.is_timeout()
     }
 
     pub(crate) fn is_peer_disconnect(&self) -> bool {
@@ -598,13 +578,6 @@ impl DownloadFailure {
         matches!(self, Self::Upstream(error) if error.is_rate())
     }
 
-    fn record_terminal(&self, mirror: Option<&Mirror>) {
-        match self {
-            Self::Upstream(error) => error.record(mirror),
-            Self::Cache(_) | Self::Internal(_) | Self::Cancelled => {}
-        }
-    }
-
     /// The response a backend still able to answer sends for this failure.
     pub(crate) fn response_parts(&self) -> (StatusCode, &'static str) {
         match self {
@@ -618,18 +591,19 @@ impl DownloadFailure {
 
     /// End the download from `mirror`: count the cause, log
     /// `{context}:  {report}` and prove it. A connect or head failure is
-    /// WARN once per upstream host (then INFO); every other cause logs at
-    /// [`Self::severity`].
+    /// WARN once per upstream authority (then INFO), as a down mirror must not
+    /// flood the log; every other cause logs at [`Self::severity`], ungated:
+    /// each mirror stalling mid-body is operator signal.
     pub(crate) fn conclude(
         self,
         mirror: &Mirror,
         context: fmt::Arguments<'_>,
     ) -> ReportedDownloadFailure {
-        self.record_terminal(Some(mirror));
+        if let Self::Upstream(error) = &self {
+            error.record(Some(mirror));
+        }
         let line = fmt::from_fn(|f| write!(f, "{context}:  {}", ErrorReport(&self)));
-        let logged = if matches!(&self, Self::Upstream(error)
-            if matches!(error.phase(), Phase::Connect | Phase::Head))
-        {
+        let logged = if matches!(&self, Self::Upstream(error) if error.precedes_body()) {
             Logged::warn_once_or_info_keyed(
                 &UPSTREAM_HOST_GATE,
                 mirror.format_authority(),
@@ -712,7 +686,7 @@ impl DeliveryFailure {
                     metrics::CLIENT_DISCONNECTED_MID_BODY.increment();
                 }
             }
-            Self::Upstream(error) => error.record_terminal(),
+            Self::Upstream(error) => error.record(None),
             Self::Download(_) | Self::Cache(_) | Self::Internal(_) | Self::Cancelled => {}
         }
     }
@@ -985,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn upstream_phase_is_fixed_by_constructor() {
+    fn the_constructor_fixes_whether_a_failure_precedes_the_body() {
         let connect = UpstreamError::connect(
             "connect upstream",
             io::Error::new(io::ErrorKind::ConnectionRefused, "injected refusal"),
@@ -993,7 +967,7 @@ mod tests {
             RetryStop::Attempts,
         )
         .with_target("https://redirect.example:8443/pool/package.deb");
-        assert_eq!(connect.phase(), Phase::Connect);
+        assert!(connect.precedes_body());
         assert!(
             connect
                 .to_string()
@@ -1021,21 +995,17 @@ mod tests {
             1,
             "{rendered}"
         );
-        assert_eq!(
-            UpstreamError::head_protocol("bad head").phase(),
-            Phase::Head
-        );
-        assert_eq!(
-            UpstreamError::head_io("read upstream head", io::ErrorKind::Other.into()).phase(),
-            Phase::Head
+        assert!(UpstreamError::head_protocol("bad head").precedes_body());
+        assert!(
+            UpstreamError::head_io("read upstream head", io::ErrorKind::Other.into())
+                .precedes_body()
         );
         #[cfg(feature = "hyper")]
-        assert_eq!(
+        assert!(
             UpstreamError::head_transport("await upstream head", io::Error::other("injected"))
-                .phase(),
-            Phase::Head
+                .precedes_body()
         );
-        assert_eq!(UpstreamError::protocol("bad body").phase(), Phase::Body);
+        assert!(!UpstreamError::protocol("bad body").precedes_body());
     }
 
     #[test]
@@ -1051,7 +1021,7 @@ mod tests {
         DeliveryFailure::from(ClientError::io("w", io::ErrorKind::BrokenPipe.into()))
             .record_terminal();
         assert_eq!(metrics::CLIENT_DISCONNECTED_MID_BODY.get(), before_disc + 1);
-        DownloadFailure::Upstream(UpstreamError::rate(rate)).record_terminal(None);
+        UpstreamError::rate(rate).record(None);
         assert_eq!(metrics::RATE_LIMIT_UPSTREAM.get(), before_up + 1);
         // An uncached body reads its upstream directly, so the delivery side
         // owns the same bump for the same cause.
@@ -1090,7 +1060,7 @@ mod tests {
         assert_eq!(metrics::UPSTREAM_CONNECT_FAILED.get(), connect_before + 1);
         assert_eq!(metrics::UPSTREAM_HEAD_FAILED.get(), head_before);
 
-        DownloadFailure::Upstream(head).record_terminal(None);
+        head.record(None);
         assert_eq!(metrics::UPSTREAM_HEAD_FAILED.get(), head_before + 1);
         assert_eq!(metrics::UPSTREAM_CONNECT_FAILED.get(), connect_before + 1);
 
