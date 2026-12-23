@@ -40,9 +40,7 @@ use crate::{
     active_downloads::ActiveDownloads,
     cache_layout::NAME_MAX,
     cache_paths::CachePaths,
-    cleanup::{
-        CLEANUP_INTERVAL_SECS, FIRST_CLEANUP_DELAY_SECS, set_next_cleanup_epoch, task_cleanup,
-    },
+    cleanup::{CLEANUP_INTERVAL, FIRST_CLEANUP_DELAY, set_next_cleanup, task_cleanup},
     client_counter,
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
@@ -101,11 +99,8 @@ fn log_shutdown_summary(signal: &str, active_downloads: &ActiveDownloads) {
     );
 }
 
-fn spawn_cleanup(appstate: &AppState) {
-    set_next_cleanup_epoch(
-        time::OffsetDateTime::now_utc().unix_timestamp()
-            + i64::try_from(CLEANUP_INTERVAL_SECS).expect("CLEANUP_INTERVAL_SECS fits in i64"),
-    );
+fn spawn_cleanup(appstate: &AppState, interval: &tokio::time::Interval) {
+    set_next_cleanup(interval);
     let appstate = appstate.clone();
     tokio::task::spawn(async move {
         task_cleanup(&appstate).await;
@@ -463,17 +458,9 @@ pub(crate) async fn main_loop(
     let mut usr2_signal =
         tokio::signal::unix::signal(SignalKind::user_defined2()).map_err(MainLoopError::Io)?;
 
-    // The displayed "Next Cleanup" epoch is advanced from now() on each tick,
-    // the Tokio interval from the original baseline, so the displayed value
-    // can drift a few seconds ahead of the real next tick. Accepted.
-    let first_cleanup = tokio::time::Instant::now() + Duration::from_secs(FIRST_CLEANUP_DELAY_SECS);
-    let mut cleanup_interval =
-        tokio::time::interval_at(first_cleanup, Duration::from_secs(CLEANUP_INTERVAL_SECS));
-    set_next_cleanup_epoch(
-        time::OffsetDateTime::now_utc().unix_timestamp()
-            + i64::try_from(FIRST_CLEANUP_DELAY_SECS)
-                .expect("FIRST_CLEANUP_DELAY_SECS fits in i64"),
-    );
+    let first_cleanup = tokio::time::Instant::now() + FIRST_CLEANUP_DELAY;
+    let mut cleanup_interval = tokio::time::interval_at(first_cleanup, CLEANUP_INTERVAL);
+    set_next_cleanup(&cleanup_interval);
 
     tokio::task::spawn(fd_usage::sampler());
 
@@ -536,7 +523,7 @@ pub(crate) async fn main_loop(
             },
             _ = cleanup_interval.tick() => {
                 info!("Daily cleanup issued...");
-                spawn_cleanup(&appstate);
+                spawn_cleanup(&appstate, &cleanup_interval);
                 continue;
             },
             _ = usr1_signal.recv() => {
@@ -551,7 +538,7 @@ pub(crate) async fn main_loop(
             _ = usr2_signal.recv() => {
                 info!("SIGUSR2 received, issuing cleanup...");
                 cleanup_interval.reset();
-                spawn_cleanup(&appstate);
+                spawn_cleanup(&appstate, &cleanup_interval);
                 continue;
             },
             n = listener.accept() => n

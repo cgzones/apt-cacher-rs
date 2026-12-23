@@ -137,15 +137,25 @@ async fn prune_stale_rows(database: &Database, config: &Config) {
     }
 }
 
-pub(crate) const FIRST_CLEANUP_DELAY_SECS: u64 = 60 * 60;
+pub(crate) const FIRST_CLEANUP_DELAY: Duration = Duration::from_hours(1);
 
-pub(crate) const CLEANUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
+pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_hours(24);
 
 /// Unix timestamp of the next scheduled cleanup; `0` means "not yet
 /// initialized".
 static NEXT_CLEANUP_EPOCH: AtomicI64 = AtomicI64::new(0);
 
-pub(crate) fn set_next_cleanup_epoch(epoch: i64) {
+// A late tick keeps the original schedule, while SIGUSR2 resets it.
+// In both cases the interval already knows the next deadline.
+fn cleanup_epoch(interval: &tokio::time::Interval, now: time::OffsetDateTime) -> i64 {
+    let remaining = interval
+        .deadline()
+        .saturating_duration_since(tokio::time::Instant::now());
+    (now + remaining).unix_timestamp()
+}
+
+pub(crate) fn set_next_cleanup(interval: &tokio::time::Interval) {
+    let epoch = cleanup_epoch(interval, time::OffsetDateTime::now_utc());
     NEXT_CLEANUP_EPOCH.store(epoch, Ordering::Relaxed);
 }
 
@@ -381,6 +391,24 @@ pub(crate) async fn task_cleanup(appstate: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn next_cleanup_follows_late_ticks_and_manual_resets() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            Duration::from_secs(60),
+        );
+        assert_eq!(cleanup_epoch(&interval, now), 10);
+
+        let elapsed = Duration::from_millis(12_500);
+        tokio::time::advance(elapsed).await;
+        interval.tick().await;
+        assert_eq!(cleanup_epoch(&interval, now + elapsed), 70);
+
+        interval.reset();
+        assert_eq!(cleanup_epoch(&interval, now + elapsed), 72);
+    }
 
     #[test]
     fn cleanup_uses_half_the_download_cap_within_one_to_ten_mirrors() {

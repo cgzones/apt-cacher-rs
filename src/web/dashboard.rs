@@ -16,7 +16,7 @@ use crate::{
     active_downloads::ActiveDownloads,
     build_info::{APP_VERSION, FEATURES_ONE_LINE},
     cache_metadata,
-    cleanup::{CLEANUP_INTERVAL_SECS, next_cleanup_epoch},
+    cleanup::{CLEANUP_INTERVAL, next_cleanup_epoch},
     client_counter::{active_client_downloads, busiest_client_connections, connected_clients},
     client_trouble,
     config::HttpsUpgradeMode,
@@ -1027,10 +1027,7 @@ fn build_maintenance_html(
             epoch: last_cleanup_epoch,
             now: now_epoch,
         });
-    t.row(
-        "Cleanup Interval",
-        HumanFmt::Time(std::time::Duration::from_secs(CLEANUP_INTERVAL_SECS)),
-    );
+    t.row("Cleanup Interval", HumanFmt::Time(CLEANUP_INTERVAL));
     t.row(
         "Next Cleanup",
         RelTime {
