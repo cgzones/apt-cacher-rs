@@ -418,11 +418,28 @@ impl ResumeAnomaly {
     /// Rendered after the backend's own subject (which file, which mirror),
     /// so it starts lowercase; it carries the consequence clause.
     #[must_use]
-    pub(crate) const fn detail(self, partial: u64) -> ResumeDetail {
-        ResumeDetail {
-            anomaly: self,
-            partial,
-        }
+    pub(crate) fn detail(self, partial: u64) -> impl Display {
+        fmt::from_fn(move |f| {
+            match self {
+                Self::RangeIgnored => {
+                    f.write_str("server returned 200 instead of 206; starting fresh")
+                }
+                Self::RangeNotSatisfiable => write!(
+                    f,
+                    "server returned 416 (partial {}); discarding the stale partial and retrying fresh",
+                    HumanFmt::Size(partial)
+                ),
+                Self::ContentRangeMismatch => f.write_str(
+                    "invalid or mismatched Content-Range in the 206; discarding the partial and retrying fresh",
+                ),
+                Self::ETagMismatch => f.write_str(
+                    "server returned 206 naming an ETag other than the If-Range one; discarding the partial and retrying fresh",
+                ),
+                Self::NoContentLength => f.write_str(
+                    "server returned 206 without a Content-Length; discarding the partial and retrying fresh",
+                ),
+            }
+        })
     }
 }
 
@@ -464,38 +481,6 @@ impl ResumeGates {
             ResumeAnomaly::NoContentLength => &self.no_content_length,
         };
         log_once::warn_once_or_info_gated(gate, line);
-    }
-}
-
-/// [`ResumeAnomaly::detail`]'s renderer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ResumeDetail {
-    anomaly: ResumeAnomaly,
-    partial: u64,
-}
-
-impl Display for ResumeDetail {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self { anomaly, partial } = *self;
-        match anomaly {
-            ResumeAnomaly::RangeIgnored => {
-                f.write_str("server returned 200 instead of 206; starting fresh")
-            }
-            ResumeAnomaly::RangeNotSatisfiable => write!(
-                f,
-                "server returned 416 (partial {}); discarding the stale partial and retrying fresh",
-                HumanFmt::Size(partial)
-            ),
-            ResumeAnomaly::ContentRangeMismatch => f.write_str(
-                "invalid or mismatched Content-Range in the 206; discarding the partial and retrying fresh",
-            ),
-            ResumeAnomaly::ETagMismatch => f.write_str(
-                "server returned 206 naming an ETag other than the If-Range one; discarding the partial and retrying fresh",
-            ),
-            ResumeAnomaly::NoContentLength => f.write_str(
-                "server returned 206 without a Content-Length; discarding the partial and retrying fresh",
-            ),
-        }
     }
 }
 
@@ -566,8 +551,36 @@ impl ResponseRejection {
     /// subject (which file, which mirror) nor the `; returning 502`
     /// consequence clause -- those belong to the backend's own sentence.
     #[must_use]
-    pub(crate) fn detail(self) -> RejectDetail {
-        RejectDetail(self)
+    pub(crate) fn detail(self) -> impl Display {
+        fmt::from_fn(move |f| match self {
+            Self::Unsolicited206 => f.write_str("206 Partial Content without a Range request"),
+            Self::InconsistentContentRange {
+                content_length,
+                span,
+            } => write!(
+                f,
+                "Content-Length {content_length} disagrees with Content-Range span {span}"
+            ),
+            Self::Oversize { total } => write!(
+                f,
+                "declared total size {} exceeds `max_object_size`",
+                HumanFmt::Size(total)
+            ),
+            Self::NoContentLength => f.write_str("no usable Content-Length"),
+            Self::ZeroContentLength => f.write_str("Content-Length 0"),
+            #[cfg(feature = "splice")]
+            Self::InconsistentBodyFraming {
+                content_length,
+                prefix_len,
+            } => write!(
+                f,
+                "body prefix ({prefix_len} bytes) exceeds body content length ({content_length} bytes)"
+            ),
+            #[cfg(feature = "splice")]
+            Self::InterimResponse { status } => {
+                write!(f, "interim response {status}")
+            }
+        })
     }
 
     /// Bump the counters this rejection is accounted under.  Called once by
@@ -656,47 +669,6 @@ impl RejectGates {
             ResponseRejection::InconsistentBodyFraming { .. } => &self.inconsistent_body_framing,
             #[cfg(feature = "splice")]
             ResponseRejection::InterimResponse { .. } => &self.interim_response,
-        }
-    }
-}
-
-/// [`ResponseRejection::detail`]'s renderer.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RejectDetail(ResponseRejection);
-
-impl Display for RejectDetail {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let Self(reason) = self;
-        match *reason {
-            ResponseRejection::Unsolicited206 => {
-                f.write_str("206 Partial Content without a Range request")
-            }
-            ResponseRejection::InconsistentContentRange {
-                content_length,
-                span,
-            } => write!(
-                f,
-                "Content-Length {content_length} disagrees with Content-Range span {span}"
-            ),
-            ResponseRejection::Oversize { total } => write!(
-                f,
-                "declared total size {} exceeds `max_object_size`",
-                HumanFmt::Size(total)
-            ),
-            ResponseRejection::NoContentLength => f.write_str("no usable Content-Length"),
-            ResponseRejection::ZeroContentLength => f.write_str("Content-Length 0"),
-            #[cfg(feature = "splice")]
-            ResponseRejection::InconsistentBodyFraming {
-                content_length,
-                prefix_len,
-            } => write!(
-                f,
-                "body prefix ({prefix_len} bytes) exceeds body content length ({content_length} bytes)"
-            ),
-            #[cfg(feature = "splice")]
-            ResponseRejection::InterimResponse { status } => {
-                write!(f, "interim response {status}")
-            }
         }
     }
 }
