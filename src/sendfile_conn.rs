@@ -1841,7 +1841,8 @@ async fn sendfile_chunk_loop(
         );
 
         match batch.stop {
-            SendfileBatchStop::Done => return Ok((ChunkLoopOutcome::Complete, fds)),
+            // Not the end if `count` was capped at a 32-bit `usize::MAX`.
+            SendfileBatchStop::Done => {}
             SendfileBatchStop::Eof => {
                 return Ok((stopped_at_eof(*file_offset, remaining, amount), fds));
             }
