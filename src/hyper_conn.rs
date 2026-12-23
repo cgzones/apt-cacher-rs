@@ -484,7 +484,7 @@ async fn send_with_retry(
                     }
                     continue;
                 }
-                Err(limit) => limit.into(),
+                Err(limit) => limit,
             }
         };
 

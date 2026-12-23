@@ -1794,7 +1794,7 @@ mod tests {
 
     #[test]
     fn connect_failures_are_once_gated_per_host_and_body_failures_are_not() {
-        use crate::{transfer_error::UpstreamError, upstream_retry::RetryLimit};
+        use crate::{transfer_error::UpstreamError, upstream_retry::RetryStop};
 
         // Hosts no other test uses, so this test owns their gates.
         let key = key_on("gated-a.guards.test", "gated.deb");
@@ -1804,7 +1804,7 @@ mod tests {
                 "connect upstream",
                 std::io::ErrorKind::ConnectionRefused.into(),
                 2,
-                RetryLimit::Attempts.into(),
+                RetryStop::Attempts,
             ))
         };
         let body = || DownloadFailure::Upstream(UpstreamError::protocol("short body"));

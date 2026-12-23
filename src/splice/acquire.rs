@@ -276,9 +276,7 @@ pub(super) async fn standard_upstream_connect(
         let next = if permanent {
             Err(RetryStop::Permanent)
         } else {
-            backoff
-                .next_retry(coarsetime::Instant::now())
-                .map_err(RetryStop::from)
+            backoff.next_retry(coarsetime::Instant::now())
         };
         let delay = match next {
             Ok(delay) => delay,

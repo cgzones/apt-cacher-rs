@@ -878,9 +878,7 @@ impl TransferOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        error::ErrorReport, nonzero, rate_checker::RateChecker, upstream_retry::RetryLimit,
-    };
+    use crate::{error::ErrorReport, nonzero, rate_checker::RateChecker};
 
     #[test]
     fn a_cache_broken_pipe_is_not_a_client_disconnect() {
@@ -992,7 +990,7 @@ mod tests {
             "connect upstream",
             io::Error::new(io::ErrorKind::ConnectionRefused, "injected refusal"),
             3,
-            RetryLimit::Attempts.into(),
+            RetryStop::Attempts,
         )
         .with_target("https://redirect.example:8443/pool/package.deb");
         assert_eq!(connect.phase(), Phase::Connect);
@@ -1077,7 +1075,7 @@ mod tests {
             "connect upstream",
             io::ErrorKind::ConnectionRefused.into(),
             3,
-            RetryLimit::Attempts.into(),
+            RetryStop::Attempts,
         );
         let head =
             UpstreamError::head_io("read upstream head", io::ErrorKind::UnexpectedEof.into());
@@ -1113,7 +1111,7 @@ mod tests {
             "connect upstream",
             io::ErrorKind::ConnectionRefused.into(),
             3,
-            RetryLimit::Attempts.into(),
+            RetryStop::Attempts,
         );
         for (error, fault) in [
             (connect, Some(MirrorFault::Unreachable)),

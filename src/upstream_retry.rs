@@ -15,44 +15,25 @@ use crate::metrics;
 /// `MAX_ATTEMPTS + 1` backoff-paced connect attempts.
 pub(crate) const MAX_ATTEMPTS: u32 = 10;
 
-/// Which budget ended the retry loop, for the terminal log line.
+/// Why connecting stopped, for the terminal log line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RetryLimit {
+pub(crate) enum RetryStop {
     Attempts,
     /// The next delay would have run past the wall-clock budget
     /// (`upstream_retry_budget`).
     Budget,
-}
-
-impl fmt::Display for RetryLimit {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Attempts => f.write_str("attempt cap reached"),
-            Self::Budget => f.write_str("retry budget exhausted"),
-        }
-    }
-}
-
-/// Why connecting stopped: an exhausted budget or a deterministic failure
-/// for which the retry policy was never consulted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RetryStop {
-    Exhausted(RetryLimit),
+    /// A deterministic failure, for which the retry policy was never
+    /// consulted.
     Permanent,
 }
 
 impl fmt::Display for RetryStop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Exhausted(limit) => limit.fmt(f),
-            Self::Permanent => f.write_str("permanent failure; not retrying"),
-        }
-    }
-}
-
-impl From<RetryLimit> for RetryStop {
-    fn from(limit: RetryLimit) -> Self {
-        Self::Exhausted(limit)
+        f.write_str(match self {
+            Self::Attempts => "attempt cap reached",
+            Self::Budget => "retry budget exhausted",
+            Self::Permanent => "permanent failure; not retrying",
+        })
     }
 }
 
@@ -105,13 +86,13 @@ impl Backoff {
     /// deadline". Only the delays are bounded here: each attempt is
     /// separately bounded by `http_timeout`, so a slow connect can still carry
     /// the envelope past the budget before the next check sees it.
-    pub(crate) fn next_retry(&mut self, now: Instant) -> Result<Duration, RetryLimit> {
+    pub(crate) fn next_retry(&mut self, now: Instant) -> Result<Duration, RetryStop> {
         if self.attempt > MAX_ATTEMPTS {
-            return Err(RetryLimit::Attempts);
+            return Err(RetryStop::Attempts);
         }
         let delay = Duration::from_millis(self.curr);
         if now.saturating_add(delay.into()) > self.deadline {
-            return Err(RetryLimit::Budget);
+            return Err(RetryStop::Budget);
         }
         (self.curr, self.prev) = (self.curr + self.prev, self.curr);
         self.attempt += 1;
@@ -143,7 +124,7 @@ mod tests {
 
     /// Drive the loop the way both backends do: sleep for each returned delay,
     /// then ask again. Returns the delays granted before the terminal error.
-    fn drive(budget: Duration) -> (Vec<Duration>, RetryLimit) {
+    fn drive(budget: Duration) -> (Vec<Duration>, RetryStop) {
         let start = Instant::now();
         let mut backoff = Backoff::new(budget, start);
         let mut now = start;
@@ -206,7 +187,7 @@ mod tests {
         assert_eq!(b.attempt(), 6);
         // The deadline is still 30s after `start`.
         let near_deadline = advance(start, Duration::from_millis(29_800));
-        assert_eq!(b.next_retry(near_deadline), Err(RetryLimit::Budget));
+        assert_eq!(b.next_retry(near_deadline), Err(RetryStop::Budget));
     }
 
     #[test]
@@ -218,8 +199,8 @@ mod tests {
             assert!(b.next_retry(now).is_ok());
         }
         assert_eq!(b.attempt(), MAX_ATTEMPTS + 1);
-        assert_eq!(b.next_retry(now), Err(RetryLimit::Attempts));
-        assert_eq!(b.next_retry(now), Err(RetryLimit::Attempts));
+        assert_eq!(b.next_retry(now), Err(RetryStop::Attempts));
+        assert_eq!(b.next_retry(now), Err(RetryStop::Attempts));
     }
 
     #[test]
@@ -230,7 +211,7 @@ mod tests {
             millis(&[500, 500, 1000, 1500, 2500, 4000, 6500, 10500, 17000, 27500])
         );
         assert_eq!(delays.len(), MAX_ATTEMPTS as usize);
-        assert_eq!(limit, RetryLimit::Attempts);
+        assert_eq!(limit, RetryStop::Attempts);
     }
 
     #[test]
@@ -244,14 +225,14 @@ mod tests {
         );
         assert!(delays.len() < MAX_ATTEMPTS as usize);
         assert_eq!(delays.iter().sum::<Duration>(), Duration::from_secs(27));
-        assert_eq!(limit, RetryLimit::Budget);
+        assert_eq!(limit, RetryStop::Budget);
     }
 
     #[test]
     fn budget_below_the_first_delay_yields_no_retries() {
         let now = Instant::now();
         let mut b = Backoff::new(Duration::from_millis(100), now);
-        assert_eq!(b.next_retry(now), Err(RetryLimit::Budget));
+        assert_eq!(b.next_retry(now), Err(RetryStop::Budget));
         assert_eq!(b.attempt(), 1);
     }
 }
