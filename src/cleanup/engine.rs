@@ -8,7 +8,7 @@ use tracing::{debug, error, info, trace};
 
 use crate::{
     AppState,
-    cache_paths::CachePaths,
+    cache_paths::{CachePath, CachePaths},
     cache_quota::accounted_size,
     cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, WalkOutcome, Walker},
     config::Config,
@@ -25,7 +25,7 @@ use crate::{
 
 use crate::cleanup::fetch::{FetchFailure, PackagesIndex, fetch_packages};
 use crate::cleanup::model::{
-    ByHashUnit, CleanupUnit, IndexUnit, PackageTree, PartialsUnit, UNREFERENCED_KEEP_SPAN,
+    ByHashUnit, CleanupUnit, IndexUnit, PARTIALS_KEEP_SPAN, PackageTree, UNREFERENCED_KEEP_SPAN,
 };
 use crate::cleanup::packages::{KeyMapper, ReduceContext, ReduceError, reduce_file_list};
 use crate::cleanup::partials::cleanup_tmp_dir;
@@ -195,21 +195,26 @@ async fn run_unit(unit: &CleanupUnit, ctx: &MirrorCtx<'_>) -> Result<UnitStats, 
         CleanupUnit::Packages(tree) => run_packages(tree, ctx).await,
         CleanupUnit::ByHash(unit) => run_byhash_unit(unit, ctx).await,
         CleanupUnit::Index(unit) => Ok(run_index_unit(unit, ctx).await),
-        CleanupUnit::Partials(unit) => Ok(run_partials_unit(unit, ctx).await),
+        CleanupUnit::Partials(root) => Ok(run_partials_unit(root, ctx).await),
     }
 }
 
-async fn run_partials_unit(unit: &PartialsUnit, ctx: &MirrorCtx<'_>) -> UnitStats {
+async fn run_partials_unit(root: &CachePath, ctx: &MirrorCtx<'_>) -> UnitStats {
     let mirror = ctx.mirror;
 
-    let reaped = cleanup_tmp_dir(&ctx.config.cache_directory, &unit.root, ctx.now, unit.span).await;
+    let reaped = cleanup_tmp_dir(
+        &ctx.config.cache_directory,
+        root,
+        ctx.now,
+        PARTIALS_KEEP_SPAN,
+    )
+    .await;
 
     if reaped.entries > 0 {
         info!(
-            "Removed {} stale tmp entries ({}) for mirror {mirror} in {}",
+            "Removed {} stale tmp entries ({}) for mirror {mirror} in {root}",
             reaped.entries,
-            HumanFmt::Size(reaped.bytes),
-            unit.root
+            HumanFmt::Size(reaped.bytes)
         );
     }
 

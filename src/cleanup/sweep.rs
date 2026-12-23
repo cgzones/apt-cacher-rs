@@ -13,7 +13,7 @@ use crate::humanfmt::HumanFmt;
 use crate::{cache_metadata, cache_paths::CachePath, info_once, metrics, warn_once_or_info};
 
 use super::engine::UnitStats;
-use super::model::{IndexUnit, UNREFERENCED_KEEP_SPAN};
+use super::model::{INDEX_KEEP_SPAN, IndexUnit, UNREFERENCED_KEEP_SPAN};
 use super::partials::mtime_of;
 use super::scan::remove_non_regular;
 
@@ -341,7 +341,7 @@ pub(super) async fn sweep_aged_indexes(
         let span = unit
             .pdiff_span
             .filter(|_| entry.name().to_str().is_some_and(is_cached_pdiff_patch))
-            .unwrap_or(unit.span);
+            .unwrap_or(INDEX_KEEP_SPAN);
 
         if !AgeSweep::Index.is_due(&path, &data, span, now) {
             continue;

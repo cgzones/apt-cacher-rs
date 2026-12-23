@@ -198,11 +198,7 @@ pub(crate) async fn verify_cache_file(path: CachePath, expected: Digest) -> Verd
         Ok(checked) => checked,
         Err(join_err) => return Verdict::IoError(std::io::Error::other(join_err)),
     };
-    let (file, pre_identity) = match opened {
-        Opened::Decided(verdict) => return verdict,
-        Opened::NeedsHash { file, pre_identity } => (file, pre_identity),
-    };
-    hash_when_ready(file, path, pre_identity, expected).await
+    hash_when_ready(opened, &path, &expected).await
 }
 
 /// Cache files of one index awaiting verification, in stanza order.
@@ -250,24 +246,20 @@ impl VerificationBatch {
             ),
         };
         let (path, expected) = &self.checks[i];
-        let verdict = match opened {
-            Opened::Decided(verdict) => verdict,
-            Opened::NeedsHash { file, pre_identity } => {
-                hash_when_ready(file, path.clone(), pre_identity, expected.clone()).await
-            }
-        };
+        let verdict = hash_when_ready(opened, path, expected).await;
         self.start = i + 1;
         Some((path, expected, verdict))
     }
 }
 
-/// Wait off the blocking pool while keeping the descriptor the marker check opened.
-async fn hash_when_ready(
-    file: std::fs::File,
-    path: CachePath,
-    pre_identity: FileIdentity,
-    expected: Digest,
-) -> Verdict {
+/// The verdict of `opened`, hashing if it is still undecided. Waits for a hash
+/// slot off the blocking pool while keeping the descriptor the marker check
+/// opened.
+async fn hash_when_ready(opened: Opened, path: &CachePath, expected: &Digest) -> Verdict {
+    let (file, pre_identity) = match opened {
+        Opened::Decided(verdict) => return verdict,
+        Opened::NeedsHash { file, pre_identity } => (file, pre_identity),
+    };
     let permit = match VERIFY_SLOTS.acquire().await {
         Ok(permit) => permit,
         // `AcquireError` is a tuple struct with a private field, so the
@@ -277,6 +269,7 @@ async fn hash_when_ready(
         Err(err) => return Verdict::IoError(std::io::Error::other(err)),
     };
 
+    let (path, expected) = (path.clone(), expected.clone());
     // The permit moves into the blocking job, which runs on even if this
     // future is dropped mid-hash: held here, a cancellation would free the
     // slot early and let one more hash run than `VERIFY_CONCURRENCY` allows.

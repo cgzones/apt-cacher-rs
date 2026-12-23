@@ -19,7 +19,7 @@ pub(super) const UNREFERENCED_KEEP_SPAN: Duration = Duration::from_hours(3 * 24)
 /// past this span marks the distribution as retired. While a retired dist's
 /// `Release` lingers, by-hash cleanup keeps every digest it lists pinned.
 /// Cached pdiff patches in `dists/` age out after [`PDIFF_KEEP_SPAN`] instead.
-const INDEX_KEEP_SPAN: Duration = Duration::from_hours(90 * 24);
+pub(super) const INDEX_KEEP_SPAN: Duration = Duration::from_hours(90 * 24);
 
 /// Retention span for a cached pdiff patch in a structured `dists/`
 /// directory. A patch never changes under its name and is never
@@ -36,12 +36,14 @@ const PDIFF_KEEP_SPAN: Duration = Duration::from_hours(2 * 24);
 /// every failed download leaves one behind that an unreliable (or hostile)
 /// upstream can make as large as `max_object_size` -- disk usage that also
 /// counts against the quota until it is reaped.
-const PARTIALS_KEEP_SPAN: Duration = Duration::from_hours(24);
+pub(super) const PARTIALS_KEEP_SPAN: Duration = Duration::from_hours(24);
 
 /// One tree to clean. Failure of one unit leaves the others independent.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum CleanupUnit {
-    Partials(PartialsUnit),
+    /// A pure age reap of one `tmp/` directory. Carries no [`CacheLayout`]:
+    /// files in `tmp/` never enter the metadata store.
+    Partials(CachePath),
     Packages(PackageTree),
     Index(IndexUnit),
     ByHash(ByHashUnit),
@@ -106,12 +108,11 @@ impl ByHashUnit {
     }
 }
 
-/// A pure age sweep of `root`.
+/// A pure age sweep of `root` at [`INDEX_KEEP_SPAN`].
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct IndexUnit {
     pub layout: CacheLayout,
     pub root: CachePath,
-    pub span: Duration,
     /// The shorter span for a cached pdiff patch, if this tree can hold
     /// one: the structured `dists/` tree does, the flat tree does not (no
     /// flat patch is cached, and a flat file may carry such a name).
@@ -123,18 +124,9 @@ impl IndexUnit {
         Self {
             layout,
             root,
-            span: INDEX_KEEP_SPAN,
             pdiff_span: (layout == CacheLayout::Dists).then_some(PDIFF_KEEP_SPAN),
         }
     }
-}
-
-/// A pure age reap of one `tmp/` directory. Carries no [`CacheLayout`]:
-/// files in `tmp/` never enter the metadata store.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct PartialsUnit {
-    pub root: CachePath,
-    pub span: Duration,
 }
 
 /// Run indexes before by-hash so a retired Release unpins its digests
@@ -155,10 +147,7 @@ pub(super) fn classify_mirror(
     let mut units = Vec::with_capacity(8);
 
     for layout in [CacheLayout::StructuredPool, CacheLayout::Flat] {
-        units.push(CleanupUnit::Partials(PartialsUnit {
-            root: paths.tmp_dir(layout, site),
-            span: PARTIALS_KEEP_SPAN,
-        }));
+        units.push(CleanupUnit::Partials(paths.tmp_dir(layout, site)));
     }
 
     if permitted {
@@ -252,14 +241,8 @@ mod tests {
         assert_eq!(
             units,
             vec![
-                CleanupUnit::Partials(PartialsUnit {
-                    root: CachePath::from("/cache/deb.debian.org/debian/tmp"),
-                    span: PARTIALS_KEEP_SPAN,
-                }),
-                CleanupUnit::Partials(PartialsUnit {
-                    root: CachePath::from("/cache/deb.debian.org/flat/debian/tmp"),
-                    span: PARTIALS_KEEP_SPAN,
-                }),
+                CleanupUnit::Partials(CachePath::from("/cache/deb.debian.org/debian/tmp")),
+                CleanupUnit::Partials(CachePath::from("/cache/deb.debian.org/flat/debian/tmp")),
                 CleanupUnit::Packages(PackageTree {
                     root: CachePath::from("/cache/deb.debian.org/debian"),
                     walk: Walk::Shallow,
@@ -273,13 +256,11 @@ mod tests {
                 CleanupUnit::Index(IndexUnit {
                     layout: CacheLayout::Dists,
                     root: CachePath::from("/cache/deb.debian.org/debian/dists"),
-                    span: INDEX_KEEP_SPAN,
                     pdiff_span: Some(Duration::from_hours(48)),
                 }),
                 CleanupUnit::Index(IndexUnit {
                     layout: CacheLayout::Flat,
                     root: CachePath::from("/cache/deb.debian.org/flat/debian"),
-                    span: INDEX_KEEP_SPAN,
                     pdiff_span: None,
                 }),
                 CleanupUnit::ByHash(ByHashUnit {
