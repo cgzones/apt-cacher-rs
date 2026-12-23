@@ -865,23 +865,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     let runtime = Builder::new_multi_thread()
         .enable_all()
         .thread_name("apt-cacher-rs-w")
-        .build()
-        .expect("Should succeed");
+        .build()?;
 
     drop(args);
 
     let _guard = Stopped;
 
-    let result = {
+    let result = runtime.block_on(main_loop::main_loop(
         #[cfg(feature = "hyper")]
-        {
-            runtime.block_on(async { main_loop::main_loop(https_client).await })
-        }
-        #[cfg(not(feature = "hyper"))]
-        {
-            runtime.block_on(async { main_loop::main_loop().await })
-        }
-    };
+        https_client,
+    ));
 
     result
         .map(|()| std::process::ExitCode::SUCCESS)
