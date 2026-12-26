@@ -617,6 +617,16 @@ struct CachedFileBody {
 /// `buffer_size` chunks.
 const SINGLE_FRAME_MAX: usize = 256 * 1024;
 
+/// How much of a growing cache file one blocking-pool round trip reads: about
+/// [`SINGLE_FRAME_MAX`], or the whole body if smaller. The client gets it in
+/// `buffer_size` frames, as its rate check counts whole ones, so a full batch
+/// ends in a short frame only where the body does.
+fn growing_file_batch(content_length: ContentLength, buffer_size: usize) -> usize {
+    let frames = (SINGLE_FRAME_MAX / buffer_size).max(1) * buffer_size;
+    usize::try_from(content_length.upper().get())
+        .map_or(frames, |length| length.clamp(buffer_size, frames))
+}
+
 impl CachedFileBody {
     fn new(
         file: PositionalReader,
@@ -803,32 +813,47 @@ fn serve_unfinished_file(
     tokio::task::spawn(async move {
         hint_sequential_read(file.file(), u64::MAX, &file_path);
         let mut file = PositionalReader::new(file, 0);
+        let batch = growing_file_batch(content_length, config.buffer_size);
         let result = async {
             let mut draining = false;
             loop {
                 loop {
-                    let mut buffer = bytes::BytesMut::with_capacity(config.buffer_size);
+                    let mut buffer = bytes::BytesMut::with_capacity(batch);
                     let count = file.read_buf(&mut buffer).await.map_err(|error| {
                         CacheError::counted_io("read growing cache file", &file_path, error)
                     })?;
                     if count == 0 {
                         break;
                     }
-                    tx.send(ChannelEvent::Data(buffer.freeze()))
-                        .await
-                        .map_err(|_closed| DeliveryFailure::Cancelled)?;
+                    // A queued frame keeps its whole batch allocated, however
+                    // little of that a short read filled.
+                    let mut data = if count <= batch / 2 {
+                        bytes::Bytes::copy_from_slice(&buffer)
+                    } else {
+                        buffer.freeze()
+                    };
+                    while !data.is_empty() {
+                        let frame = data.split_to(data.len().min(config.buffer_size));
+                        tx.send(ChannelEvent::Data(frame))
+                            .await
+                            .map_err(|_closed| DeliveryFailure::Cancelled)?;
+                    }
                 }
                 if draining {
                     return Ok(());
                 }
-                match await_progress(
-                    &mut receiver,
-                    &status,
-                    "follow growing cache file",
-                    "download progress closed in nonterminal state",
-                )
-                .await?
-                {
+                let progress = tokio::select! {
+                    progress = await_progress(
+                        &mut receiver,
+                        &status,
+                        "follow growing cache file",
+                        "download progress closed in nonterminal state",
+                    ) => progress?,
+                    // Do not hold the file and the read buffer for a client
+                    // that is gone.
+                    () = tx.closed() => return Err(DeliveryFailure::Cancelled),
+                };
+                match progress {
                     Progress::More => {}
                     Progress::Drained => draining = true,
                 }
@@ -3641,6 +3666,115 @@ mod tests {
             frame_lengths(SINGLE_FRAME_MAX + 1, SINGLE_FRAME_MAX * 2, cleanup).await,
             [SINGLE_FRAME_MAX + 1]
         );
+    }
+
+    #[test]
+    fn growing_file_batch_is_whole_frames_or_the_body() {
+        use super::{ContentLength, SINGLE_FRAME_MAX, growing_file_batch};
+        use crate::nonzero;
+
+        let big = ContentLength::Unknown(nonzero!(u64::MAX));
+        for (length, buffer_size, batch) in [
+            (ContentLength::Exact(nonzero!(1000)), 4096, 4096),
+            (ContentLength::Exact(nonzero!(10_000)), 4096, 10_000),
+            (big, 4096, SINGLE_FRAME_MAX),
+            (big, 127 * 1024, 254 * 1024),
+            (big, SINGLE_FRAME_MAX * 2, SINGLE_FRAME_MAX * 2),
+        ] {
+            assert_eq!(growing_file_batch(length, buffer_size), batch);
+        }
+    }
+
+    /// A joiner's body over a download that wrote `content`, and the
+    /// download's progress sender: dropping it completes the download.
+    fn growing_body(
+        content: &[u8],
+        content_length: super::ContentLength,
+    ) -> (super::ProxyCacheBody, tokio::sync::watch::Sender<()>) {
+        use super::{Arc, CachePath, RegularCacheFile, Role, StatusCell, UpstreamMetadata};
+        use crate::{active_downloads::ActiveDownloadStatus, test_support};
+
+        test_support::install_runtime_details();
+        let file = test_support::shared_cache_file(content);
+        let path = CachePath::from("growing.deb");
+        let meta = Arc::new(UpstreamMetadata::default());
+        let status = StatusCell::new(ActiveDownloadStatus::Verifying {
+            file: Arc::clone(&file),
+            path: path.clone(),
+            meta: Arc::clone(&meta),
+        });
+        let (progress, receiver) = tokio::sync::watch::channel(());
+        let mut conn_details = test_support::connection_details("growing.deb");
+        // Accounted nowhere, so the test needs no database queue.
+        conn_details.client = super::ClientInfo::new_cleanup();
+        let response = super::serve_unfinished_file(
+            conn_details,
+            RegularCacheFile::shared(file, &path).unwrap(),
+            path,
+            status,
+            content_length,
+            receiver,
+            &meta,
+            Role::Joiner,
+        );
+        (response.into_body(), progress)
+    }
+
+    #[tokio::test]
+    async fn growing_file_batches_reach_the_client_in_buffer_size_frames() {
+        use super::{ContentLength, SINGLE_FRAME_MAX};
+        use http_body_util::BodyExt as _;
+
+        let buffer_size = crate::config::Config::default().buffer_size;
+        // A running count: no two frames are alike.
+        let content: Vec<u8> = (0u32..)
+            .flat_map(u32::to_le_bytes)
+            .take(SINGLE_FRAME_MAX + buffer_size + 5)
+            .collect();
+        let length = std::num::NonZero::new(content.len() as u64).unwrap();
+        let (mut body, progress) = growing_body(&content, ContentLength::Exact(length));
+        drop(progress);
+        let mut frames = Vec::new();
+        while let Some(frame) = body.frame().await {
+            frames.push(frame.unwrap().into_data().unwrap());
+        }
+        let expected: Vec<_> = content.chunks(buffer_size).collect();
+        assert!(frames == expected, "the body differs from the file");
+        // The frames of one read lie side by side in its buffer.
+        let batch = &frames[..SINGLE_FRAME_MAX / buffer_size];
+        assert!(batch.iter().all(|frame| !frame.is_unique()));
+        assert!(
+            batch
+                .iter()
+                .zip(&batch[1..])
+                .all(|(frame, next)| frame.as_ptr_range().end == next.as_ptr())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_growing_file_read_does_not_keep_its_batch_allocated() {
+        use http_body_util::BodyExt as _;
+
+        let length = super::ContentLength::Unknown(crate::nonzero!(u64::MAX));
+        let (mut body, _progress) = growing_body(b"begun", length);
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        let frame = frame.try_into_mut().expect("nothing shares the frame");
+        assert_eq!(frame[..], b"begun"[..]);
+        assert_eq!(frame.capacity(), frame.len());
+    }
+
+    #[tokio::test]
+    async fn growing_file_reader_ends_with_its_client() {
+        use http_body_util::BodyExt as _;
+
+        let length = super::ContentLength::Exact(crate::nonzero!(1000));
+        let (mut body, progress) = growing_body(b"begun", length);
+        // The reader now waits for progress instead of sending.
+        body.frame().await.unwrap().unwrap();
+        drop(body);
+        tokio::time::timeout(std::time::Duration::from_secs(5), progress.closed())
+            .await
+            .expect("the reader ends while the download still runs");
     }
 
     #[test]
