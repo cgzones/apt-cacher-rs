@@ -10,7 +10,7 @@ use crate::{
     per_ip_counter::{PerIpCounter, PerIpPermit},
 };
 
-static CONNECTED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static CONNECTED_CLIENTS: ActiveCount = ActiveCount::new(&metrics::CONNECTED_CLIENTS_PEAK);
 static CLIENT_DELIVERIES: ActiveCount = ActiveCount::new(&metrics::ACTIVE_CLIENT_DELIVERIES_PEAK);
 
 static CONNECTIONS_PER_IP: std::sync::LazyLock<PerIpCounter> = std::sync::LazyLock::new(|| {
@@ -22,7 +22,7 @@ static CONNECTIONS_PER_IP: std::sync::LazyLock<PerIpCounter> = std::sync::LazyLo
 
 #[must_use]
 pub(crate) fn connected_clients() -> usize {
-    CONNECTED_CLIENTS.load(Ordering::Relaxed)
+    CONNECTED_CLIENTS.get()
 }
 
 /// The most connections any single source IP holds right now; 0 while
@@ -81,9 +81,13 @@ pub(crate) enum ConnectionCap {
     Global(NonZero<usize>),
 }
 
+/// The fields drop in the reverse of the acquire order (global, then
+/// per-IP), so the invariant `per-IP count <= global count` holds at every
+/// instant a racing `try_new` could observe the two.
 pub(crate) struct ClientCounter {
     /// `Some` iff `max_connections_per_client_ip` is configured.
-    per_ip: Option<PerIpPermit>,
+    _per_ip: Option<PerIpPermit>,
+    _connected: ActiveGuard,
 }
 
 impl ClientCounter {
@@ -96,11 +100,10 @@ impl ClientCounter {
         max_global: Option<NonZero<usize>>,
         ipv6_prefix_len: u8,
     ) -> Result<Self, ConnectionCap> {
-        let current = CONNECTED_CLIENTS.fetch_add(1, Ordering::Relaxed) + 1;
+        let (connected, current) = CONNECTED_CLIENTS.reserve();
         if let Some(max) = max_global
             && current > max.get()
         {
-            CONNECTED_CLIENTS.fetch_sub(1, Ordering::Relaxed);
             metrics::CONNECTION_REJECTED_GLOBAL_CAP.increment();
             return Err(ConnectionCap::Global(max));
         }
@@ -109,7 +112,6 @@ impl ClientCounter {
             Some(max) => {
                 let Some(permit) = CONNECTIONS_PER_IP.try_acquire(client_ip, max, ipv6_prefix_len)
                 else {
-                    CONNECTED_CLIENTS.fetch_sub(1, Ordering::Relaxed);
                     metrics::CONNECTION_REJECTED_PER_IP_CAP.increment();
                     client_trouble::record_ip(client_ip, Trouble::CapRefused);
                     return Err(ConnectionCap::PerIp(max));
@@ -121,18 +123,11 @@ impl ClientCounter {
         // Sampled only once both caps admitted the connection: a refused one
         // held its reserved global slot for an instant but was never
         // connected.
-        metrics::CONNECTED_CLIENTS_PEAK.update(current as u64);
-        Ok(Self { per_ip })
-    }
-}
-
-impl Drop for ClientCounter {
-    fn drop(&mut self) {
-        // Release in the reverse of the acquire order (global, then per-IP),
-        // so the invariant `per-IP count <= global count` holds at every
-        // instant a racing `try_new` could observe the two.
-        drop(self.per_ip.take());
-        CONNECTED_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+        CONNECTED_CLIENTS.peak.update(current as u64);
+        Ok(Self {
+            _per_ip: per_ip,
+            _connected: connected,
+        })
     }
 }
 
@@ -163,9 +158,16 @@ impl ActiveCount {
     }
 
     pub(crate) fn enter(&'static self) -> ActiveGuard {
-        let current = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        let (guard, current) = self.reserve();
         self.peak.update(current as u64);
-        ActiveGuard { count: self }
+        guard
+    }
+
+    /// Count one more and return the new count, leaving the peak to the
+    /// caller, who may still refuse it.
+    fn reserve(&'static self) -> (ActiveGuard, usize) {
+        let current = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        (ActiveGuard { count: self }, current)
     }
 }
 

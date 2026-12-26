@@ -67,10 +67,7 @@ use std::{
     cmp::Ordering,
     num::NonZero,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{self, AtomicBool},
-    },
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use tracing::{debug, error, info, trace, warn};
@@ -286,8 +283,6 @@ impl Accounting {
     }
 }
 
-/// One pointer wide: every [`QuotaReservation`] carries a handle, and it
-/// rides inside the download barriers' failure type.
 #[derive(Clone)]
 pub(crate) struct CacheQuota {
     inner: Arc<QuotaInner>,
@@ -304,19 +299,19 @@ struct QuotaInner {
 pub(crate) struct DiskHeadroom {
     cache_dir: PathBuf,
     min_free: NonZero<u64>,
-    /// Single flight for [`CacheQuota::refresh_disk_headroom`]: set while a
-    /// probe is outstanding, cleared by the probe task itself once
-    /// `statvfs(3)` has returned, never by a requester giving up on it.
-    refreshing: AtomicBool,
+    /// Single flight for [`CacheQuota::refresh_disk_headroom`]: the probe
+    /// task holds the one permit until `statvfs(3)` has returned, whether or
+    /// not its requester gave up on it.
+    probe_slot: Arc<tokio::sync::Semaphore>,
 }
 
 impl DiskHeadroom {
     #[must_use]
-    pub(crate) const fn new(cache_dir: PathBuf, min_free: NonZero<u64>) -> Self {
+    pub(crate) fn new(cache_dir: PathBuf, min_free: NonZero<u64>) -> Self {
         Self {
             cache_dir,
             min_free,
-            refreshing: AtomicBool::new(false),
+            probe_slot: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 }
@@ -510,10 +505,10 @@ impl CacheQuota {
     /// admits.
     ///
     /// The probe runs in a task of its own that stores its sample and only
-    /// then clears the single-flight flag; the requester waits for it at
-    /// most [`DISK_PROBE_TIMEOUT`]. A `statvfs(3)` hung on a stuck network
+    /// then gives its permit back; the requester waits for it at most
+    /// [`DISK_PROBE_TIMEOUT`]. A `statvfs(3)` hung on a stuck network
     /// filesystem or a failing disk thus stays the one outstanding probe:
-    /// were the flag cleared on timeout, every later miss would strand one
+    /// were the permit freed on timeout, every later miss would strand one
     /// more blocking thread and stall for the timeout again, until the
     /// blocking pool every `tokio::fs` call shares ran dry.
     async fn refresh_disk_headroom(&self) {
@@ -530,17 +525,6 @@ impl CacheQuota {
         F: FnOnce(PathBuf) -> Fut,
         Fut: Future<Output = Option<u64>> + Send + 'static,
     {
-        /// Clears the single-flight flag when the probe task ends, even when
-        /// the runtime drops it unfinished.
-        struct Refreshing(CacheQuota);
-        impl Drop for Refreshing {
-            fn drop(&mut self) {
-                if let Some(headroom) = &self.0.inner.headroom {
-                    headroom.refreshing.store(false, atomic::Ordering::Release);
-                }
-            }
-        }
-
         let Some(headroom) = &self.inner.headroom else {
             return;
         };
@@ -553,21 +537,21 @@ impl CacheQuota {
             }
             mg.retired_disk
         };
-        if headroom.refreshing.swap(true, atomic::Ordering::AcqRel) {
+        let Ok(permit) = Arc::clone(&headroom.probe_slot).try_acquire_owned() else {
             return;
-        }
-        let refreshing = Refreshing(self.clone());
+        };
+        let quota = self.clone();
         let probe = probe(headroom.cache_dir.clone());
         let task = tokio::spawn(async move {
             let free = probe.await;
-            let mut mg = refreshing.0.inner.accounting.lock();
+            let mut mg = quota.inner.accounting.lock();
             mg.disk = Some(DiskSample {
                 taken: coarsetime::Instant::now(),
                 free,
                 retired_at,
             });
             drop(mg);
-            drop(refreshing);
+            drop(permit);
         });
         match tokio::time::timeout(timeout, task).await {
             Ok(Ok(())) => {}
@@ -754,9 +738,9 @@ impl CacheQuota {
 
         QuotaReservation {
             quota: self.clone(),
-            reserved: share.reserved,
+            share,
             prev_file_size,
-            partial: partial.map(Box::new),
+            partial,
             finalized: sticky::Bool::new(),
         }
     }
@@ -925,25 +909,18 @@ impl std::fmt::Debug for CacheQuota {
 #[must_use]
 pub(crate) struct QuotaReservation {
     quota: CacheQuota,
-    // Both are accounted sizes.
-    reserved: NonZero<u64>,
+    share: InflightShare,
+    /// An accounted size.
     prev_file_size: u64,
     /// The partial the download writes into; `None` for a volatile scratch
     /// file. What it holds when the reservation ends unfinalised stays
     /// accounted; its claim on the path is released only after `Drop` has
     /// measured that.
-    partial: Option<Box<ReservedPartial>>,
+    partial: Option<ReservedPartial>,
     finalized: sticky::Bool,
 }
 
 impl QuotaReservation {
-    /// Re-derived from the same inputs as at mint time (none of them changes
-    /// while the reservation lives). Not stored, which would widen every
-    /// download barrier's failure type.
-    fn share(&self) -> InflightShare {
-        InflightShare::of(self.reserved, self.prev_file_size, self.partial.as_deref())
-    }
-
     /// Finalize the reservation after the download landed in the cache.
     ///
     /// Adjusts the accounted size so the net change from acquire + finalize
@@ -959,11 +936,10 @@ impl QuotaReservation {
     /// possible shrink.
     pub(crate) fn finalize(mut self, bytes_received: u64) {
         let bytes_received = accounted_size(bytes_received);
-        let reserved = self.reserved.get();
+        let reserved = self.share.reserved.get();
         let prev = self.prev_file_size;
-        let partial = self.partial.as_deref();
         let mut mg = self.quota.inner.accounting.lock();
-        mg.retire(self.share());
+        mg.retire(self.share);
         match reserved.cmp(&bytes_received) {
             Ordering::Equal => {}
             Ordering::Greater => {
@@ -982,7 +958,7 @@ impl QuotaReservation {
             }
         }
         mg.record_change(prev, bytes_received);
-        if partial.is_some() {
+        if self.partial.is_some() {
             mg.record_change(bytes_received, 0);
         }
         let new_size = mg.size;
@@ -1003,9 +979,9 @@ impl Drop for QuotaReservation {
         // Revert the reservation, but keep what the partial now holds: it
         // stays on disk for a later resume (a volatile scratch file is
         // unlinked with its download and keeps nothing).
-        let reserved = self.reserved.get();
+        let reserved = self.share.reserved.get();
         let prev = self.prev_file_size;
-        let partial = self.partial.as_deref();
+        let partial = self.partial.as_ref();
         let adopted = partial.map_or(0, |p| p.adopted);
         let kept = partial.map_or(0, |p| accounted_size(partial_len(p.claim.path())));
         let restored = prev.saturating_add(kept);
@@ -1013,7 +989,7 @@ impl Drop for QuotaReservation {
         // which `kept_partial_counts_against_the_disk_quota` waits on to know
         // the reservation has ended: keep the wording stable.
         let mut mg = self.quota.inner.accounting.lock();
-        mg.retire(self.share());
+        mg.retire(self.share);
         match reserved.cmp(&restored) {
             Ordering::Equal => {}
             Ordering::Less => {
@@ -1709,8 +1685,9 @@ mod tests {
                 .headroom
                 .as_ref()
                 .expect("configured")
-                .refreshing
-                .load(atomic::Ordering::Acquire)
+                .probe_slot
+                .available_permits()
+                == 0
         };
         let (release, hung) = tokio::sync::oneshot::channel::<Option<u64>>();
         let short = std::time::Duration::from_millis(20);
@@ -1719,15 +1696,15 @@ mod tests {
             .await;
         assert!(refreshing(), "the timed-out probe still runs");
 
-        let probes = atomic::AtomicUsize::new(0);
+        let probes = std::sync::atomic::AtomicUsize::new(0);
         quota
             .refresh_disk_headroom_with(std::time::Duration::from_secs(3600), |_| {
-                probes.fetch_add(1, atomic::Ordering::Relaxed);
+                probes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 async { Some(0) }
             })
             .await;
         assert_eq!(
-            probes.load(atomic::Ordering::Relaxed),
+            probes.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "no second probe while the first is stranded"
         );
@@ -1745,7 +1722,7 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
-        assert!(!refreshing(), "the returned probe clears the flag");
+        assert!(!refreshing(), "the returned probe frees the slot");
         assert!(
             quota.try_acquire(exact(5000), 0, None, "sampled").is_err(),
             "the late sample landed"

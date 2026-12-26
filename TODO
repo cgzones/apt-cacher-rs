@@ -26,7 +26,7 @@
   - the never type `!` instead of `std::convert::Infallible`
     (the `Never` alias in *src/main.rs*, the error types in *src/hyper_conn.rs*, *src/web/response.rs* and *src/splice/commit.rs*)
   - `std::mem::DropGuard` instead of the function-local guard structs
-    (`Stopped` in *src/main.rs*, `Refreshing` in *src/cache_quota.rs*)
+    (`Stopped` in *src/main.rs*)
 
 * splice backend:
   - a slow client of a download that resumes a large partial stalls the upstream: `send_resumed_prefix()` sends all

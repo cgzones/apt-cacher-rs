@@ -8,11 +8,11 @@
 use std::io::Write as _;
 use std::num::NonZero;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use coarsetime::Instant;
 use nix::sys::statvfs::Statvfs;
+use tokio::sync::Semaphore;
 use tokio::task::JoinError;
 use tracing::{debug, info};
 
@@ -41,7 +41,7 @@ pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 /// `statvfs(3)` it gave up on keeps its blocking-pool thread until the
 /// kernel returns (a hung network filesystem). Starting a fresh job on every
 /// check would strand one more thread per probe until the pool is exhausted.
-pub(crate) struct ProbeSlot(AtomicBool);
+pub(crate) struct ProbeSlot(Semaphore);
 
 enum Bounded<T> {
     Done(T),
@@ -53,19 +53,9 @@ enum Bounded<T> {
     Busy,
 }
 
-/// Frees its slot when the job ends, or with the closure if the pool never
-/// ran it.
-struct SlotRelease(&'static ProbeSlot);
-
-impl Drop for SlotRelease {
-    fn drop(&mut self) {
-        self.0.0.store(false, Ordering::Release);
-    }
-}
-
 impl ProbeSlot {
     pub(crate) const fn new() -> Self {
-        Self(AtomicBool::new(false))
+        Self(Semaphore::const_new(1))
     }
 
     /// Run `job` on the blocking pool unless this slot's previous job is
@@ -75,12 +65,13 @@ impl ProbeSlot {
         limit: Duration,
         job: impl FnOnce() -> T + Send + 'static,
     ) -> Bounded<T> {
-        if self.0.swap(true, Ordering::Acquire) {
+        let Ok(permit) = self.0.try_acquire() else {
             return Bounded::Busy;
-        }
-        let release = SlotRelease(self);
+        };
         let handle = tokio::task::spawn_blocking(move || {
-            let _release = release;
+            // Freed when the job ends, or with the closure if the pool never
+            // ran it.
+            let _permit = permit;
             job()
         });
         match tokio::time::timeout(limit, handle).await {
@@ -515,6 +506,8 @@ pub(crate) async fn cached_health_report() -> HealthReport {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
 
     use crate::nonzero;
@@ -702,14 +695,10 @@ mod tests {
     }
 
     async fn wait_for_release(slot: &'static ProbeSlot) {
-        let deadline = Duration::from_secs(5);
-        tokio::time::timeout(deadline, async {
-            while slot.0.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the released job frees its slot");
+        let permit = tokio::time::timeout(Duration::from_secs(5), slot.0.acquire())
+            .await
+            .expect("the released job frees its slot");
+        drop(permit);
     }
 
     #[tokio::test]
