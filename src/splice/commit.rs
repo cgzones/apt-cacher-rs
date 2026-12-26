@@ -38,7 +38,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tracing::info;
 
-use crate::cache_layout::{CachedFlavor, ConnectionDetails};
+use crate::cache_layout::ConnectionDetails;
 use crate::database_task::{DatabaseCommand, DbCmdTransfer, TransferKind, send_db_command};
 use crate::error::ErrorReport;
 use crate::guards::{Consequence, FailedDownload, RenameBarrier};
@@ -292,14 +292,12 @@ impl CommitTail {
             return None;
         }
 
-        let cmd = DatabaseCommand::Transfer(DbCmdTransfer {
-            mirror: conn_details.mirror.clone(),
-            cache_name: conn_details.cache_name.clone(),
-            size: bytes.total.get(),
+        let cmd = DatabaseCommand::Transfer(DbCmdTransfer::new(
+            &conn_details,
+            bytes.total.get(),
             elapsed,
-            client_ip: conn_details.client.ip(),
-            kind: TransferKind::Download,
-        });
+            TransferKind::Download,
+        ));
         send_db_command(cmd).await;
 
         // No `Origin` row here: the request earned it at the upstream-head
@@ -376,14 +374,12 @@ impl Committed {
         log_splice_completion(&conn_details, conn_label, rates, bytes, &client);
 
         if let CompletionClient::Served(Served { bytes: _, ranged }) = client {
-            let cmd = DatabaseCommand::Transfer(DbCmdTransfer {
-                mirror: conn_details.mirror,
-                cache_name: conn_details.cache_name,
-                size: bytes.total.get(),
+            let cmd = DatabaseCommand::Transfer(DbCmdTransfer::new(
+                &conn_details,
+                bytes.total.get(),
                 elapsed,
-                kind: TransferKind::Delivery { ranged },
-                client_ip: conn_details.client.ip(),
-            });
+                TransferKind::Delivery { ranged },
+            ));
             send_db_command(cmd).await;
         }
     }
@@ -404,11 +400,7 @@ fn log_splice_completion(
         resume_offset,
     } = bytes;
     let in_time = conn_details.request_received_at.elapsed();
-    let volatile = if conn_details.cached_flavor() == CachedFlavor::Volatile {
-        "volatile "
-    } else {
-        ""
-    };
+    let volatile = conn_details.volatile_prefix();
     let upstream = rate_log::upstream_segment(upstream_bytes, rates.upstream_window());
     let (event, client_segment) = match client {
         // With the `{volatile}file` below this is the test sync point
@@ -420,11 +412,11 @@ fn log_splice_completion(
         ),
         CompletionClient::Aborted(reported) => (
             "Cached",
-            Some(if reported.get().is_peer_disconnect() {
-                rate_log::client_disconnect_segment(rates.client_bytes_sent, rates.client_window())
-            } else {
-                rate_log::client_abort_segment(rates.client_bytes_sent, rates.client_window())
-            }),
+            Some(rate_log::client_end_segment(
+                reported.get(),
+                rates.client_bytes_sent,
+                rates.client_window(),
+            )),
         ),
         CompletionClient::Absent => ("Finished download of", None),
     };

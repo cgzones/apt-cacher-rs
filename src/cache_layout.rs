@@ -552,6 +552,15 @@ impl ConnectionDetails {
         }
     }
 
+    /// What a completion line puts before "file".
+    #[must_use]
+    pub(crate) const fn volatile_prefix(&self) -> &'static str {
+        match self.cached_flavor() {
+            CachedFlavor::Volatile => "volatile ",
+            CachedFlavor::Permanent => "",
+        }
+    }
+
     /// Log suffix naming the alias the client used (` via alias host X`,
     /// or ` (remapped from X)` for a name `remaps` lists), empty when the
     /// request named the main host itself.

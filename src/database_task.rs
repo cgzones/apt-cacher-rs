@@ -7,6 +7,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    cache_layout::ConnectionDetails,
     database::{Database, DeliveryRow, DownloadRow, OriginRow},
     deb_mirror::{Mirror, Origin, OriginSighting},
     metrics,
@@ -45,6 +46,25 @@ pub(crate) struct DbCmdTransfer {
     pub(crate) elapsed: StdDuration,
     pub(crate) client_ip: IpAddr,
     pub(crate) kind: TransferKind,
+}
+
+impl DbCmdTransfer {
+    #[must_use]
+    pub(crate) fn new(
+        details: &ConnectionDetails,
+        size: u64,
+        elapsed: StdDuration,
+        kind: TransferKind,
+    ) -> Self {
+        Self {
+            mirror: details.mirror.clone(),
+            cache_name: details.cache_name.clone(),
+            size,
+            elapsed,
+            client_ip: details.client.ip(),
+            kind,
+        }
+    }
 }
 
 pub(crate) enum DatabaseCommand {
@@ -130,13 +150,6 @@ pub(crate) fn send_db_command_nonblocking(cmd: DatabaseCommand) {
             metrics::DB_COMMANDS_DROPPED_SHUTDOWN.increment();
         }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum FlushReason {
-    BySize,
-    ByTime,
-    OnShutdown,
 }
 
 struct CachedMirror {
@@ -366,7 +379,7 @@ async fn stage_received(
     for cmd in received.drain(..) {
         stage(db, cache, buf, cmd).await;
         if buf.len() >= flush_max_count {
-            flush_batches(db, buf, FlushReason::BySize).await;
+            flush_batches(db, buf, &metrics::DB_BATCH_FLUSHES_BY_SIZE).await;
         }
     }
 }
@@ -383,8 +396,9 @@ fn finish_flush<T>(flushed: Result<(), sqlx::Error>, rows: &mut Vec<T>, noun: &s
     rows.clear();
 }
 
-/// A buffer whose flush fails is logged and dropped, not retried.
-async fn flush_batches(db: &Database, buf: &mut BatchBuffers, reason: FlushReason) {
+/// A buffer whose flush fails is logged and dropped, not retried. `trigger`
+/// counts what caused it.
+async fn flush_batches(db: &Database, buf: &mut BatchBuffers, trigger: &metrics::Counter) {
     let total = buf.len();
     if total == 0 {
         return;
@@ -399,11 +413,7 @@ async fn flush_batches(db: &Database, buf: &mut BatchBuffers, reason: FlushReaso
     let flushed = db.batch_upsert_origins(&buf.origins).await;
     finish_flush(flushed, &mut buf.origins, "origin");
 
-    match reason {
-        FlushReason::BySize => metrics::DB_BATCH_FLUSHES_BY_SIZE.increment(),
-        FlushReason::ByTime => metrics::DB_BATCH_FLUSHES_BY_TIME.increment(),
-        FlushReason::OnShutdown => metrics::DB_BATCH_FLUSHES_ON_SHUTDOWN.increment(),
-    }
+    trigger.increment();
     metrics::DB_BATCH_SIZE_PEAK.update(total as u64);
 }
 
@@ -511,7 +521,7 @@ pub(crate) async fn db_loop(
                 break;
             }
             _ = interval.tick() => {
-                flush_batches(&database, &mut buf, FlushReason::ByTime).await;
+                flush_batches(&database, &mut buf, &metrics::DB_BATCH_FLUSHES_BY_TIME).await;
                 flush_last_seen(&database, &mut cache).await;
                 // Sync point for `wait_for_next_db_flush`; keep the wording stable.
                 debug!("Periodic database batch flush cycle complete");
@@ -545,7 +555,7 @@ pub(crate) async fn db_loop(
         }
     }
 
-    flush_batches(&database, &mut buf, FlushReason::OnShutdown).await;
+    flush_batches(&database, &mut buf, &metrics::DB_BATCH_FLUSHES_ON_SHUTDOWN).await;
     flush_last_seen(&database, &mut cache).await;
 
     debug!("Database task stopped");

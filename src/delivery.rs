@@ -8,7 +8,7 @@ use std::time::Duration;
 use tracing::info;
 
 use crate::{
-    cache_layout::{CachedFlavor, ConnectionDetails},
+    cache_layout::ConnectionDetails,
     database_task::{DbCmdTransfer, TransferKind},
     humanfmt::HumanFmt,
     metrics::{self, Counter},
@@ -142,11 +142,7 @@ pub(crate) fn finish_cached_serve(
     let via = mechanism.via();
     let aliased = cd.alias_suffix();
     let in_time = cd.request_received_at.elapsed();
-    let volatile = if cd.cached_flavor() == CachedFlavor::Volatile {
-        "volatile "
-    } else {
-        ""
-    };
+    let volatile = cd.volatile_prefix();
 
     let DeliveryEnd::Aborted(abort) = end else {
         mechanism.served().increment();
@@ -159,21 +155,15 @@ pub(crate) fn finish_cached_serve(
             HumanFmt::Time(in_time),
             rate_log::client_segment(transferred, elapsed),
         );
-        return Some(DbCmdTransfer {
-            mirror: cd.mirror.clone(),
-            cache_name: cd.cache_name.clone(),
+        return Some(DbCmdTransfer::new(
+            cd,
             size,
             elapsed,
-            client_ip: cd.client.ip(),
-            kind: TransferKind::Delivery { ranged },
-        });
+            TransferKind::Delivery { ranged },
+        ));
     };
 
-    let segment = if abort.is_peer_disconnect() {
-        rate_log::client_disconnect_segment(transferred, elapsed)
-    } else {
-        rate_log::client_abort_segment(transferred, elapsed)
-    };
+    let segment = rate_log::client_end_segment(&abort, transferred, elapsed);
     let _reported = abort.conclude(Some(&cd.client), format_args!(
         "Aborted serving {what} {volatile}file {} from mirror {}{aliased} for {who} {} in {} via {via} ({segment})",
         cd.cache_name,

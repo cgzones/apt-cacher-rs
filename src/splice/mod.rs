@@ -78,7 +78,8 @@ use crate::transfer_error::{
     HeaderWriteFailure, ReportedDownloadFailure, ReportedUpstream, UpstreamError,
 };
 use crate::upstream_head::{
-    ContentLength, DownloadPlan, ResponseRejection, ResumeGates, plan_download, plan_fresh_download,
+    ContentLength, DownloadPlan, RejectGates, ResponseRejection, ResumeGates, plan_download,
+    plan_fresh_download,
 };
 use crate::{
     AppState,
@@ -96,7 +97,6 @@ pub(crate) use upstream::UpstreamEndpoint;
 use crate::{http_etag::ETag, http_last_modified::LastModified};
 use acquire::{
     UpstreamExchange, discard_partial_and_retry, follow_redirect, standard_upstream_connect,
-    warn_upstream_reject,
 };
 pub(crate) use body::DrainedCacheWriter;
 use body::{BodyClient, CacheWriter, ClientEnd, SpliceRangeFilter, shutdown_client_write};
@@ -798,8 +798,11 @@ async fn reject_upstream_response(
     conn_details: &ConnectionDetails,
     reason: ResponseRejection,
 ) -> Result<(), SpliceProxyError> {
-    reason.record_metrics(Some(&conn_details.mirror));
-    warn_upstream_reject(reason, conn_details);
+    /// One gate per reason: a mirror tripping `max_object_size` must not
+    /// mute the first genuine protocol violation.
+    static GATES: RejectGates = RejectGates::new();
+
+    GATES.report(reason, conn_details, "splice proxy: upstream response");
     client
         .write_invalid(StatusCode::BAD_GATEWAY, reason.body(), None)
         .await

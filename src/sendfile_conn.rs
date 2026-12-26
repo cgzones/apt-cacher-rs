@@ -259,7 +259,7 @@ pub(crate) async fn handle_sendfile_connection(
                     &buf,
                 )
                 .await;
-                graceful_close(&stream).await;
+                graceful_close(&mut stream).await;
                 return;
             }
         };
@@ -281,7 +281,7 @@ pub(crate) async fn handle_sendfile_connection(
                 // A request body `compute_conn_action` left unread would
                 // turn a plain close into an RST that discards the response
                 // tail still queued for the client.
-                graceful_close(&stream).await;
+                graceful_close(&mut stream).await;
                 return;
             }
             ZeroCopyResult::NotApplicable {
@@ -341,7 +341,7 @@ pub(crate) async fn handle_sendfile_connection(
                             None,
                         )
                         .await;
-                    graceful_close(&stream).await;
+                    graceful_close(&mut stream).await;
                     return;
                 }
             }
@@ -357,7 +357,7 @@ pub(crate) async fn handle_sendfile_connection(
                     log_client_write_failure(client, "error response", &err);
                 }
 
-                graceful_close(&stream).await;
+                graceful_close(&mut stream).await;
                 return;
             }
             ZeroCopyResult::Rejection {
@@ -383,7 +383,7 @@ pub(crate) async fn handle_sendfile_connection(
                         continue;
                     }
                     ConnectionAction::Close => {
-                        graceful_close(&stream).await;
+                        graceful_close(&mut stream).await;
                         return;
                     }
                 }
@@ -550,42 +550,25 @@ fn log_client_write_failure(client: ClientInfo, what: &str, err: &std::io::Error
 /// e.g. after a request with an unread body, which `compute_conn_action`
 /// deliberately does not drain.  Bounded in both time and bytes so a slow or
 /// hostile client cannot pin the task here.
-async fn graceful_close(stream: &TcpStream) {
-    use std::os::fd::AsRawFd as _;
+async fn graceful_close(stream: &mut TcpStream) {
+    use tokio::io::AsyncReadExt as _;
 
     // FIN out: response bytes flush; the read half stays open to drain.
-    if nix::sys::socket::shutdown(stream.as_raw_fd(), nix::sys::socket::Shutdown::Write).is_err() {
+    if stream.shutdown().await.is_err() {
         return;
     }
-
-    let mut scratch = [0u8; 4096];
-    let mut drained = 0usize;
-    let deadline = tokio::time::sleep(DRAIN_TIMEOUT);
-    tokio::pin!(deadline);
-
-    loop {
-        tokio::select! {
-            biased;
-            ready = stream.readable() => {
-                if ready.is_err() {
-                    return;
-                }
-                match stream.try_read(&mut scratch) {
-                    Ok(0) => return, // peer FIN: recv queue drained
-                    Ok(n) => {
-                        drained = drained.saturating_add(n);
-                        if drained >= DRAIN_BUDGET {
-                            return;
-                        }
-                    }
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {}
-                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
-                    Err(_) => return,
-                }
-            }
-            () = &mut deadline => return,
+    // Ends at the peer's FIN, an error or the byte budget. The last read may
+    // overrun that: cut short, it would leave input behind for an RST.
+    let drain = async {
+        let mut scratch = [0u8; 4096];
+        let mut drained = 0;
+        while drained < DRAIN_BUDGET
+            && let Ok(count @ 1..) = stream.read(&mut scratch).await
+        {
+            drained += count;
         }
-    }
+    };
+    let _drained = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
 }
 
 /// The web-interface ACL has already been enforced by `preflight_target`.
@@ -772,7 +755,7 @@ fn handle_connect(client: ClientInfo, target: &str) -> ZeroCopyResult {
 /// connection. The upstream is connected before `200 Connection Established`
 /// is sent, so an unreachable upstream gets a real `502 Bad Gateway`.
 async fn run_connect_tunnel(
-    stream: TcpStream,
+    mut stream: TcpStream,
     buf: BytesMut,
     next_header_index: usize,
     conn_version: ConnectionVersion,
@@ -794,7 +777,7 @@ async fn run_connect_tunnel(
             if let Err(err) = conn.write_invalid(status, msg, None).await {
                 log_client_write_failure(client, "tunnel refusal response", &err);
             } else {
-                graceful_close(&stream).await;
+                graceful_close(&mut stream).await;
             }
             return;
         }

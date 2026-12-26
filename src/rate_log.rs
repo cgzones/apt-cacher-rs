@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::humanfmt::HumanFmt;
+use crate::transfer_error::DeliveryFailure;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Segment {
@@ -63,7 +64,7 @@ pub(crate) fn client_segment(bytes: u64, window: Duration) -> Segment {
 /// `client disconnected after <time> (<size>)`; `bytes` is the best-effort
 /// count streamed toward the client.
 #[must_use]
-pub(crate) fn client_disconnect_segment(bytes: u64, elapsed: Duration) -> Segment {
+fn client_disconnect_segment(bytes: u64, elapsed: Duration) -> Segment {
     Segment {
         kind: SegmentKind::Disconnected,
         bytes,
@@ -79,6 +80,20 @@ pub(crate) fn client_abort_segment(bytes: u64, elapsed: Duration) -> Segment {
         kind: SegmentKind::Aborted,
         bytes,
         window: elapsed,
+    }
+}
+
+/// The segment of a delivery `failure` ended.
+#[must_use]
+pub(crate) fn client_end_segment(
+    failure: &DeliveryFailure,
+    bytes: u64,
+    elapsed: Duration,
+) -> Segment {
+    if failure.is_peer_disconnect() {
+        client_disconnect_segment(bytes, elapsed)
+    } else {
+        client_abort_segment(bytes, elapsed)
     }
 }
 

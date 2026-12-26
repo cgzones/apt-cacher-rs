@@ -1340,11 +1340,7 @@ async fn download_file(
 
     let elapsed = start.elapsed();
     let in_time = conn_details.request_received_at.elapsed();
-    let volatile = if conn_details.cached_flavor() == CachedFlavor::Volatile {
-        "volatile "
-    } else {
-        ""
-    };
+    let volatile = conn_details.volatile_prefix();
     info!(
         "Finished download of {volatile}file {} from mirror {}{} for client {} in {} ({}){}",
         conn_details.cache_name,
@@ -1360,14 +1356,12 @@ async fn download_file(
         },
     );
 
-    let cmd = DatabaseCommand::Transfer(DbCmdTransfer {
-        mirror: conn_details.mirror.clone(),
-        cache_name: conn_details.cache_name.clone(),
-        size: total_bytes,
+    let cmd = DatabaseCommand::Transfer(DbCmdTransfer::new(
+        conn_details,
+        total_bytes,
         elapsed,
-        client_ip: conn_details.client.ip(),
-        kind: TransferKind::Download,
-    });
+        TransferKind::Download,
+    ));
     send_db_command(cmd).await;
 }
 
@@ -1916,16 +1910,7 @@ async fn serve_new_file_worker(
             /// not mute the first genuine protocol violation.
             static GATES: RejectGates = RejectGates::new();
 
-            reason.record_metrics(Some(&conn_details.mirror));
-            log_once::warn_once_or_info_gated(
-                GATES.for_reason(reason),
-                format_args!(
-                    "Upstream response rejected for {} from mirror {}: {}; returning 502",
-                    conn_details.cache_name,
-                    conn_details.mirror,
-                    reason.detail()
-                ),
-            );
+            GATES.report(reason, conn_details, "Upstream response");
             // As for a relay: the claim goes before the entry.
             drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)));

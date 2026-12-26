@@ -7,6 +7,7 @@
 //! complete total instead of an empty one.
 
 use std::{
+    fmt::Display,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::OnceLock,
     time::Duration,
@@ -123,6 +124,18 @@ pub(crate) enum MainLoopError {
     CacheScan(CacheScanError),
 }
 
+/// Log a failed startup query and wrap it, as a `map_err` closure. `action`
+/// completes "Failed to ...".
+fn database_startup_failed(action: impl Display) -> impl FnOnce(sqlx::Error) -> MainLoopError {
+    move |err| {
+        error!(
+            "Failed to {action}; aborting startup:  {}",
+            SqlxErrorReport(&err)
+        );
+        MainLoopError::Database(err)
+    }
+}
+
 pub(crate) async fn main_loop(
     #[cfg(feature = "hyper")] https_client: HttpClient,
 ) -> Result<(), MainLoopError> {
@@ -131,64 +144,41 @@ pub(crate) async fn main_loop(
     warn_if_database_on_network_filesystem(&config.database_path).await;
     let database = Database::connect(&config.database_path, config.database_slow_timeout)
         .await
-        .inspect_err(|err| {
-            error!(
-                "Failed to open database {}; aborting startup:  {}",
-                config.database_path,
-                SqlxErrorReport(err)
-            );
-        })
-        .map_err(MainLoopError::Database)?;
+        .map_err(database_startup_failed(format_args!(
+            "open database {}",
+            config.database_path
+        )))?;
 
     database
         .init_tables()
         .await
-        .inspect_err(|err| {
-            error!(
-                "Failed to initialize database {}; aborting startup:  {}",
-                config.database_path,
-                SqlxErrorReport(err)
-            );
-        })
-        .map_err(MainLoopError::Database)?;
+        .map_err(database_startup_failed(format_args!(
+            "initialize database {}",
+            config.database_path
+        )))?;
 
     database
         .cleanup_invalid_usage_rows()
         .await
-        .inspect_err(|err| {
-            error!(
-                "Failed to clean up invalid usage rows; aborting startup:  {}",
-                SqlxErrorReport(err)
-            );
-        })
-        .map_err(MainLoopError::Database)?;
+        .map_err(database_startup_failed("clean up invalid usage rows"))?;
 
     database
         .cleanup_invalid_rows()
         .await
-        .inspect_err(|err| {
-            error!(
-                "Failed to clean up invalid database rows; aborting startup:  {}",
-                SqlxErrorReport(err)
-            );
-        })
-        .map_err(MainLoopError::Database)?;
+        .map_err(database_startup_failed("clean up invalid database rows"))?;
 
     // Fold mirror rows an earlier version wrote under an alias host into
     // their main row before anything reads them: the startup scan, the
     // flat blocklist and cleanup all key on the main host.
-    match database.merge_alias_rows(&config.aliases).await {
-        Ok(0) => {}
-        Ok(merged) => {
-            info!("Folded {merged} mirror rows written under alias hosts into their main rows");
-        }
-        Err(err) => {
-            error!(
-                "Failed to fold alias mirror rows into their main rows; aborting startup:  {}",
-                SqlxErrorReport(&err)
-            );
-            return Err(MainLoopError::Database(err));
-        }
+    let merged =
+        database
+            .merge_alias_rows(&config.aliases)
+            .await
+            .map_err(database_startup_failed(
+                "fold alias mirror rows into their main rows",
+            ))?;
+    if merged > 0 {
+        info!("Folded {merged} mirror rows written under alias hosts into their main rows");
     }
 
     // Startup-fatal: a DB read error would leave the blocklist empty and
@@ -196,13 +186,9 @@ pub(crate) async fn main_loop(
     let mirrors = database
         .get_mirrors()
         .await
-        .inspect_err(|err| {
-            error!(
-                "Failed to read the mirror rows for the startup checks; aborting startup:  {}",
-                SqlxErrorReport(err)
-            );
-        })
-        .map_err(MainLoopError::Database)?;
+        .map_err(database_startup_failed(
+            "read the mirror rows for the startup checks",
+        ))?;
 
     flat_blocklist::init(&mirrors);
 

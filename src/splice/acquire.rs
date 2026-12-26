@@ -18,11 +18,11 @@ use crate::mirror_perf::HeadTiming;
 use crate::partial_file;
 use crate::precise_instant::PreciseInstant;
 use crate::scheme_cache::SchemeDecision;
-use crate::upstream_head::{BodyFraming, RejectGates, ResponseRejection};
+use crate::upstream_head::BodyFraming;
 use crate::upstream_retry::RetryStop;
 use crate::uri_authority;
 use crate::{
-    Scheme, global_config, log_once, metrics,
+    Scheme, global_config, metrics,
     permitted_host_cache::{HostReject, permitted_host, permitted_port},
     scheme_cache, upstream_retry, warn_once_or_info,
 };
@@ -604,23 +604,6 @@ pub(super) async fn follow_redirect(
             port: redirect_port,
         }),
     ))
-}
-
-/// Log the planner's refusal of an upstream response.
-pub(super) fn warn_upstream_reject(reason: ResponseRejection, conn_details: &ConnectionDetails) {
-    /// One gate per reason: a mirror tripping `max_object_size` must not
-    /// mute the first genuine protocol violation.
-    static GATES: RejectGates = RejectGates::new();
-
-    log_once::warn_once_or_info_gated(
-        GATES.for_reason(reason),
-        format_args!(
-            "splice proxy: upstream response rejected for {} from mirror {}: {}; returning 502",
-            conn_details.cache_name,
-            conn_details.mirror,
-            reason.detail()
-        ),
-    );
 }
 
 /// Discard a stale partial download file and retry the upstream request from

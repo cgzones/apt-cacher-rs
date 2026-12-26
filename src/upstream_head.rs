@@ -32,7 +32,7 @@ use http::StatusCode;
 use tracing::info;
 
 use crate::{
-    cache_layout::CachedFlavor,
+    cache_layout::{CachedFlavor, ConnectionDetails},
     deb_mirror::Mirror,
     decimal::parse_digits,
     http_etag::{etag_strong_match, is_valid_etag},
@@ -650,15 +650,31 @@ impl RejectGates {
         }
     }
 
-    /// This table's gate for `reason`, for
-    /// [`log_once::warn_once_or_info_gated`].
+    /// Count and log a refusal the backend answers with 502. `lead` opens
+    /// the line in the backend's voice.
+    pub(crate) fn report(
+        &'static self,
+        reason: ResponseRejection,
+        conn_details: &ConnectionDetails,
+        lead: &str,
+    ) {
+        reason.record_metrics(Some(&conn_details.mirror));
+        log_once::warn_once_or_info_gated(
+            self.for_reason(reason),
+            format_args!(
+                "{lead} rejected for {} from mirror {}: {}; returning 502",
+                conn_details.cache_name,
+                conn_details.mirror,
+                reason.detail()
+            ),
+        );
+    }
+
+    /// This table's gate for `reason`.
     /// The exhaustive match makes a new [`ResponseRejection`] variant a compile
     /// error here rather than a silently shared gate.
     #[must_use]
-    pub(crate) const fn for_reason(
-        &'static self,
-        reason: ResponseRejection,
-    ) -> &'static AtomicBool {
+    const fn for_reason(&'static self, reason: ResponseRejection) -> &'static AtomicBool {
         match reason {
             ResponseRejection::Unsolicited206 => &self.unsolicited_206,
             ResponseRejection::InconsistentContentRange { .. } => &self.inconsistent_content_range,

@@ -24,7 +24,7 @@ use crate::fs_open::{CacheAccessFailure, CacheFile, PositionalReader, hint_seque
 use crate::humanfmt::HumanFmt;
 use crate::integrity::{ingest_uncached_index, note_cached_index_touch};
 use crate::limits::{VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
-use crate::log_once::{self, Logged};
+use crate::log_once::Logged;
 use crate::transfer_error::UpstreamError;
 use crate::upstream_head::{BodyFraming, RejectGates, ResponseRejection};
 use crate::{global_config, metrics, warn_once_or_info};
@@ -141,16 +141,7 @@ fn reject_upstream_response(
     /// One gate per reason, as in the serving paths.
     static GATES: RejectGates = RejectGates::new();
 
-    reason.record_metrics(Some(&conn_details.mirror));
-    log_once::warn_once_or_info_gated(
-        GATES.for_reason(reason),
-        format_args!(
-            "splice cleanup: upstream response rejected for {} from mirror {}: {}; returning 502",
-            conn_details.cache_name,
-            conn_details.mirror,
-            reason.detail()
-        ),
-    );
+    GATES.report(reason, conn_details, "splice cleanup: upstream response");
     IndexAnswer::Status(StatusCode::BAD_GATEWAY)
 }
 
