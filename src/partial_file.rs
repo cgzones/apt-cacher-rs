@@ -1393,10 +1393,11 @@ mod tests {
                 .into_target(Path::new(&details.cache_name), None)
                 .await
                 .unwrap();
-            let (active, barrier) = download_barrier(&details, guard, &quota, reserved).await;
+            let (active, barrier, lease) =
+                download_barrier(&details, guard, &quota, reserved).await;
             let mut file = file.into_std();
             file.write_all(&vec![42; 1024 * 1024]).unwrap();
-            let rename = barrier.begin_rename();
+            let rename = barrier.begin_rename(lease);
             let destination = dir.path().join(&details.cache_name);
             let resume = pause_blocking_pool(&runtime);
             let mut commit = Box::pin(rename.commit(

@@ -79,7 +79,7 @@ use crate::{
         hint_sequential_read,
     },
     global_cache_quota, global_config, global_webif_hosts,
-    guards::{Consequence, DownloadBarrier, DownloadWriteLease, InitBarrier, Settled},
+    guards::{Consequence, DownloadBarrier, InitBarrier, Settled, WriterLease},
     humanfmt::HumanFmt,
     hyper_transport::{TransportConnector, is_transport_error},
     integrity::{FinishedCacheFile, note_cached_index_touch, note_release_revalidated},
@@ -1126,21 +1126,21 @@ async fn serve_cache_miss(
 /// The write's own error then goes unreported: the download has failed
 /// already.
 struct DownloadWriter<'a> {
-    target: Option<(std::fs::File, Arc<DownloadWriteLease>)>,
+    target: Option<(std::fs::File, WriterLease)>,
     buffer: Vec<u8>,
     path: &'a Path,
 }
 
 impl<'a> DownloadWriter<'a> {
-    fn new(file: CacheFile, barrier: &DownloadBarrier, path: &'a Path, capacity: usize) -> Self {
+    fn new(file: CacheFile, lease: WriterLease, path: &'a Path, capacity: usize) -> Self {
         Self {
-            target: Some((file.into_std(), barrier.write_lease())),
+            target: Some((file.into_std(), lease)),
             buffer: Vec::with_capacity(capacity),
             path,
         }
     }
 
-    fn take_target(&mut self) -> Result<(std::fs::File, Arc<DownloadWriteLease>), CacheError> {
+    fn take_target(&mut self) -> Result<(std::fs::File, WriterLease), CacheError> {
         self.target.take().ok_or_else(|| {
             CacheError::invalid("write download cache file", "previous write did not finish")
         })
@@ -1185,9 +1185,9 @@ impl<'a> DownloadWriter<'a> {
         Ok(())
     }
 
-    async fn drain(&mut self) -> Result<std::fs::File, DownloadFailure> {
+    async fn drain(&mut self) -> Result<(std::fs::File, WriterLease), DownloadFailure> {
         self.flush().await?;
-        Ok(self.take_target()?.0)
+        Ok(self.take_target()?)
     }
 }
 
@@ -1197,7 +1197,7 @@ async fn download_file_worker(
     content_length: ContentLength,
     bytes: &mut u64,
     barrier: &mut DownloadBarrier,
-) -> Result<(PreciseInstant, FinishedCacheFile), DownloadFailure> {
+) -> Result<(PreciseInstant, FinishedCacheFile, WriterLease), DownloadFailure> {
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|error| match error {
             RateCheckedBodyErr::RateTimeout(rate) => UpstreamError::rate(rate),
@@ -1244,10 +1244,8 @@ async fn download_file_worker(
         ContentLength::Exact(_) | ContentLength::Unknown(_) => {}
     }
     let upstream_done = PreciseInstant::now();
-    Ok((
-        upstream_done,
-        FinishedCacheFile::from_flushed(writer.drain().await?),
-    ))
+    let (file, lease) = writer.drain().await?;
+    Ok((upstream_done, FinishedCacheFile::from_flushed(file), lease))
 }
 
 async fn download_file(
@@ -1255,7 +1253,7 @@ async fn download_file(
     warn_on_override: bool,
     (body, content_length): (Incoming, ContentLength),
     (outfile, outpath): (CacheFile, CachePath),
-    dbarrier: DownloadBarrier,
+    (dbarrier, lease): (DownloadBarrier, WriterLease),
     resume_offset: u64,
     // When the answering request went out (the rate log's window), and when
     // its head was parsed (the throughput window's start).
@@ -1271,7 +1269,7 @@ async fn download_file(
     );
 
     let mut bytes = 0;
-    let mut writer = DownloadWriter::new(outfile, &dbarrier, &outpath, config.buffer_size);
+    let mut writer = DownloadWriter::new(outfile, lease, &outpath, config.buffer_size);
     let mut body = MaybeRated::new(body, RateChecker::from_config(config));
     let result = dbarrier
         // Detached from the connection that started it: the client either
@@ -1280,7 +1278,7 @@ async fn download_file(
             download_file_worker(&mut body, &mut writer, content_length, &mut bytes, barrier).await
         })
         .await;
-    let (dbarrier, (t_upstream_done, outfile)) = match result {
+    let (dbarrier, (t_upstream_done, outfile, lease)) = match result {
         Ok(done) => done,
         Err(failed) => {
             drop(body);
@@ -1302,7 +1300,7 @@ async fn download_file(
     {
         // Leave `Download` first: the file at that status' path is about to
         // be moved.
-        let rbarrier = dbarrier.begin_rename();
+        let rbarrier = dbarrier.begin_rename(lease);
 
         /* Should only happen for concurrent downloads from aliased mirrors */
         // A `stat` of a hot directory entry, done inline: through
@@ -1546,25 +1544,10 @@ async fn serve_new_file(
     cache_path: CachePath,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
-    let status = Arc::clone(&origination.status);
-    let barrier = InitBarrier::new(
-        origination,
-        appstate.active_downloads.clone(),
-        &conn_details,
-        req.uri().path(),
-    );
+    let barrier = InitBarrier::new(origination, &conn_details, req.uri().path());
     match barrier
         .run_settled(async |barrier| {
-            serve_new_file_worker(
-                &conn_details,
-                barrier,
-                status,
-                &req,
-                miss,
-                cache_path,
-                &appstate,
-            )
-            .await
+            serve_new_file_worker(&conn_details, barrier, &req, miss, cache_path, &appstate).await
         })
         .await
     {
@@ -1672,7 +1655,6 @@ async fn fetch_upstream(
 async fn serve_new_file_worker(
     conn_details: &ConnectionDetails,
     ibarrier: &mut InitBarrier,
-    status: Arc<StatusCell>,
     req: &Request<Empty<()>>,
     miss: MissReason,
     cache_path: CachePath,
@@ -2066,13 +2048,14 @@ async fn serve_new_file_worker(
     }
 
     let outpath = CachePath::clone(&guard);
-    let (settled, dbarrier) = ibarrier.download(
+    let (settled, dbarrier, lease) = ibarrier.download(
         guard,
         reader,
         total_content_length,
         reservation,
         Arc::clone(&upstream_metadata),
     );
+    let status = Arc::clone(dbarrier.status());
 
     {
         let cd = conn_details.clone();
@@ -2082,7 +2065,7 @@ async fn serve_new_file_worker(
                 warn_on_override,
                 (body, body_content_length),
                 (outfile, outpath),
-                dbarrier,
+                (dbarrier, lease),
                 resume_offset,
                 (upstream_request_sent, head_timing.head_at),
             )
@@ -3047,7 +3030,7 @@ mod tests {
             let file = CacheFile::from(std::fs::File::create(&path).unwrap());
             let quota = CacheQuota::new(0, None);
             let (guard, reserved) = kept_partial(&path, &quota, 0);
-            let (active, barrier) = download_barrier(
+            let (active, barrier, lease) = download_barrier(
                 &connection_details("writer.deb"),
                 guard,
                 &quota,
@@ -3055,7 +3038,7 @@ mod tests {
             )
             .await;
             let reserved = quota.current_size();
-            let mut writer = DownloadWriter::new(file, &barrier, &path, 8192);
+            let mut writer = DownloadWriter::new(file, lease, &path, 8192);
             writer
                 .write(bytes::Bytes::from(vec![42; 4096]))
                 .await

@@ -2,11 +2,11 @@
 //!
 //! The order is the hyper backend's (`hyper_conn.rs::download_file`): the
 //! connection task ends the download with [`CacheTarget::begin_rename`] --
-//! the final ping, the `max_upstream_downloads` slot drop, the `Download ->
-//! Verifying` flip and the watch sender's drop, none of which touch the disk
-//! -- and everything after that (`fsync`, verify + rename, the `Download`
-//! and `Delivery` rows, the completion line) is the [`CommitTail`] that step
-//! returns:
+//! the final ping, the `Download -> Verifying` flip, the
+//! `max_upstream_downloads` slot drop and the watch sender's drop, none of
+//! which touch the disk -- and everything after that (`fsync`, verify +
+//! rename, the `Download` and `Delivery` rows, the completion line) is the
+//! [`CommitTail`] that step returns:
 //!
 //! - [`CommitTail::spawn`]: the streaming drive hands the tail to its own
 //!   task as soon as upstream finishes. The returned [`ClientSettlement`]
@@ -118,8 +118,8 @@ impl CacheTarget {
             .run(Consequence::Abandon, async |_barrier| writer.finish().await)
             .await
             .map_err(FailedDownload::into_reported)?;
-        let download_file = FinishedCacheFile::from_writer(drained);
-        let rbarrier = dbarrier.begin_rename();
+        let (download_file, lease) = FinishedCacheFile::from_writer(drained);
+        let rbarrier = dbarrier.begin_rename(lease);
         Ok(CommitTail {
             download_file,
             dest_path,
@@ -286,9 +286,9 @@ impl CommitTail {
     /// record the `Download` transfer.
     ///
     /// `None` means the commit failed: it logged the cause and dropped the
-    /// barrier, and nothing is cached, so no DB row is written. A mismatching
-    /// file is removed; any other failure keeps a permanent partial for a
-    /// later resume.
+    /// barrier, and nothing is cached, so no DB row is written. A file that
+    /// mismatches or could not be flushed is removed; any other failure keeps
+    /// a permanent partial for a later resume.
     async fn commit(self) -> Option<Committed> {
         let Self {
             download_file,

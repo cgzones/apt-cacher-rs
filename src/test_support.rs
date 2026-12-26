@@ -11,7 +11,7 @@ use crate::{
     config::WireHost,
     deb_mirror::{Mirror, MirrorKind},
     fs_open::SharedCacheFile,
-    guards::DownloadBarrier,
+    guards::{DownloadBarrier, WriterLease},
     partial_claim::PartialClaim,
     partial_file::DownloadPath,
     precise_instant::PreciseInstant,
@@ -211,7 +211,7 @@ pub(crate) async fn download_barrier(
     guard: DownloadPath,
     quota: &CacheQuota,
     partial: Option<ReservedPartial>,
-) -> (ActiveDownloads, DownloadBarrier) {
+) -> (ActiveDownloads, DownloadBarrier, WriterLease) {
     use crate::{
         cache_metadata::UpstreamMetadata, guards::InitBarrier, upstream_head::ContentLength,
     };
@@ -222,15 +222,14 @@ pub(crate) async fn download_barrier(
         .await
         .unwrap();
     let origination = active.originate_uncapped(details.key());
-    let (_, barrier) = InitBarrier::new(origination, active.clone(), details, "/debian/download")
-        .download(
-            guard,
-            shared_cache_file(b""),
-            length,
-            reservation,
-            std::sync::Arc::new(UpstreamMetadata::default()),
-        );
-    (active, barrier)
+    let (_, barrier, lease) = InitBarrier::new(origination, details, "/debian/download").download(
+        guard,
+        shared_cache_file(b""),
+        length,
+        reservation,
+        std::sync::Arc::new(UpstreamMetadata::default()),
+    );
+    (active, barrier, lease)
 }
 
 /// A reader's next `changed()` must report closure immediately. A closed

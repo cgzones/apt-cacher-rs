@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fs::Metadata;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use tracing::{error, warn};
 
@@ -49,9 +49,9 @@ pub(crate) enum CommitError {
     /// that never reached the disk.
     #[error("flush failed")]
     Flush(#[source] std::io::Error),
-    /// The `rename(2)` (or the `create_dir_all` it falls back to) failed, the
-    /// path no longer named the verified file, or the job died while
-    /// renaming. Counted and logged once, by [`verify_and_rename`].
+    /// The `rename(2)` (or the `create_dir_all` it falls back to) failed, or
+    /// the path no longer named the verified file. Counted and logged once, by
+    /// [`verify_and_rename`].
     #[error("rename failed")]
     Rename(#[source] std::io::Error),
 }
@@ -386,12 +386,12 @@ impl FinishedCacheFile {
     }
 
     #[cfg(feature = "splice")]
-    pub(crate) fn from_writer(writer: crate::splice::DrainedCacheWriter) -> Self {
-        let (file, digest) = writer.into_parts();
-        Self {
-            file: file.into_std(),
-            digest,
-        }
+    pub(crate) fn from_writer(
+        writer: crate::splice::DrainedCacheWriter,
+    ) -> (Self, crate::guards::WriterLease) {
+        let (file, digest, lease) = writer.into_parts();
+        let file = file.into_std();
+        (Self { file, digest }, lease)
     }
 
     fn verify_and_sync(
@@ -460,16 +460,9 @@ pub(crate) async fn verify_and_rename(
         DigestSource::Absent => VerifyKind::Unverifiable,
     };
 
-    // For the rename-failure line of a job that died with the guard.
-    let download_path = lease.partial_path().expect("commit runs once per barrier");
-
-    // Set just before the rename, so a job that dies is attributed to the
-    // step it died in: the two keep their distinct messages and variants.
-    let renaming = Arc::new(AtomicBool::new(false));
     let job = {
         let dest_path = plan.dest_path.clone();
         let key = Arc::clone(&plan.key);
-        let renaming = Arc::clone(&renaming);
         move |lease: &DownloadWriteLease| -> Result<(), CommitError> {
             // Taken only now, and by the job, not the awaiting future: a
             // cancelled commit cannot race the job's `rename(2)` with a
@@ -499,7 +492,6 @@ pub(crate) async fn verify_and_rename(
                 }
             };
             let bytes_received = verified_meta.len();
-            renaming.store(true, Ordering::Relaxed);
             if let Err(err) = check_path_names_file(&guard, &verified_meta)
                 .and_then(|()| rename_into_cache(&guard, &dest_path))
             {
@@ -534,14 +526,8 @@ pub(crate) async fn verify_and_rename(
         }
         // Published, counted and reported by the job.
         Ok(Err(error)) => Err(error),
-        // The job died, or the runtime never ran it: dropping its lease
-        // published `Cancelled`.
-        Err(join_err) if renaming.load(Ordering::Relaxed) => {
-            let err = std::io::Error::other(join_err);
-            report_rename_failure(&download_path, &plan.dest_path, &err);
-            Err(CommitError::Rename(err))
-        }
-        // Runtime shutdown cancelled the job. Intentionally does not bump
+        // The runtime never ran the job (or it panicked, which aborts a
+        // release build): dropping its lease published `Cancelled`. Not a
         // `CACHE_IO_FAILURE`: no file operation failed.
         Err(join_err) => {
             error!(
@@ -556,8 +542,8 @@ pub(crate) async fn verify_and_rename(
 }
 
 /// A directory planted at the destination fails the rename with `EISDIR`: a
-/// non-regular entry, not a failed syscall. The inode-mismatch and dead-job
-/// errors carry no errno and stay `CACHE_IO_FAILURE`.
+/// non-regular entry, not a failed syscall. The inode-mismatch error carries
+/// no errno and stays `CACHE_IO_FAILURE`.
 fn report_rename_failure(download_path: &CachePath, dest_path: &CachePath, err: &std::io::Error) {
     count_cache_failure(err);
     error!(
@@ -917,9 +903,9 @@ mod tests {
             .block_on(async {
                 let quota = CacheQuota::new(0, None);
                 let (guard, _unaccounted) = kept_partial(&path, &quota, 0);
-                let (_active, barrier) =
+                let (_active, barrier, lease) =
                     download_barrier(&connection_details("test.deb"), guard, &quota, None).await;
-                barrier.begin_rename()
+                barrier.begin_rename(lease)
             });
         let finished = FinishedCacheFile { file, digest: None };
         let handle = shut_down_runtime();

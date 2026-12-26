@@ -478,7 +478,7 @@ async fn prepare_cache_target(
         target_file,
     );
     let download_path = CachePath::clone(&guard);
-    let (_settled, dbarrier) = ibarrier.download(
+    let (_settled, dbarrier, lease) = ibarrier.download(
         guard,
         reader,
         ContentLength::Exact(total_content_length),
@@ -490,7 +490,7 @@ async fn prepare_cache_target(
         download_file,
         resume_offset.try_into().expect("download size fits in i64"),
         stream_hash,
-        &dbarrier,
+        lease,
         &download_path,
     );
     let target = CacheTarget {
@@ -1102,12 +1102,7 @@ pub(crate) async fn splice_proxy(
         "a query-carrying request reached the cached splice drive"
     );
 
-    let mut ibarrier = InitBarrier::new(
-        origination,
-        appstate.active_downloads.clone(),
-        conn_details,
-        upstream_path,
-    );
+    let mut ibarrier = InitBarrier::new(origination, conn_details, upstream_path);
 
     // Before anything goes upstream: a file whose recent checksum failures
     // keep it throttled is declined.

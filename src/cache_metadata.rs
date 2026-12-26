@@ -6,10 +6,9 @@
 //!
 //! # Source-of-truth split
 //!
-//! - **In-flight downloads** carry their etag/last-modified on
-//!   [`crate::active_downloads::ActiveDownloadStatus::Download`] and on `Finished { meta:
-//!   Some(_) }`; joiners read those directly. `Finished { meta:
-//!   None }` falls through to [`CacheMetadataStore::resolve`].
+//! - **In-flight downloads** carry their etag/last-modified beside the file
+//!   on every [`crate::active_downloads::ActiveDownloadStatus`] that has
+//!   one; joiners read those directly.
 //! - **Post-flight (rename complete, active-downloads entry removed)** is
 //!   what this cache covers. `RenameBarrier::commit` calls
 //!   [`CacheMetadataStore::set`] *before* removing the active-downloads

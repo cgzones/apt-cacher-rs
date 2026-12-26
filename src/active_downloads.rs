@@ -202,11 +202,7 @@ impl ActiveDownloadStatus {
 /// joiner held across its file open, which only dropping the joiner on the
 /// same worker would have released.
 ///
-/// It changes only through the transitions below. Each one checks the state
-/// it leaves, and `Finished` and `Aborted` are terminal: whatever published
-/// first stands. Nothing is called with the cell locked, and a replaced
-/// status is dropped after the lock is released, since that can close the
-/// download's file.
+/// Joiners can only read it: changing it takes the [`StatusWriter`].
 #[derive(Debug)]
 pub(crate) struct StatusCell(parking_lot::RwLock<ActiveDownloadStatus>);
 
@@ -220,13 +216,41 @@ impl StatusCell {
         f(&self.0.read())
     }
 
+    /// An owned copy: its paths and handles are cheap to clone.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> ActiveDownloadStatus {
+        self.read(ActiveDownloadStatus::clone)
+    }
+}
+
+/// The barrier chain's side of a [`StatusCell`]. Only a registration mints
+/// one and it is not `Clone`, so nothing else can end or advance a download.
+///
+/// Each transition checks the state it leaves, and `Finished` and `Aborted`
+/// are terminal: whatever published first stands. Nothing is called with the
+/// cell locked, and a replaced status is dropped after the lock is released,
+/// since that can close the download's file.
+#[derive(Debug)]
+pub(crate) struct StatusWriter(Arc<StatusCell>);
+
+impl StatusWriter {
+    fn new(status: ActiveDownloadStatus) -> Self {
+        Self(StatusCell::new(status))
+    }
+
+    /// The side to hand to joiners.
+    #[must_use]
+    pub(crate) const fn cell(&self) -> &Arc<StatusCell> {
+        &self.0
+    }
+
     /// Swap in the status `next` derives from the current one; whether it
     /// did.
     fn transition(
         &self,
         next: impl FnOnce(&ActiveDownloadStatus) -> Option<ActiveDownloadStatus>,
     ) -> bool {
-        let mut status = self.0.write();
+        let mut status = self.0.0.write();
         let Some(next) = next(&status) else {
             return false;
         };
@@ -327,12 +351,6 @@ impl StatusCell {
             | ActiveDownloadStatus::Verifying { .. } => Some(ActiveDownloadStatus::Aborted(reason)),
             ActiveDownloadStatus::Finished { .. } | ActiveDownloadStatus::Aborted(_) => None,
         })
-    }
-
-    /// An owned copy: its paths and handles are cheap to clone.
-    #[must_use]
-    pub(crate) fn snapshot(&self) -> ActiveDownloadStatus {
-        self.read(ActiveDownloadStatus::clone)
     }
 }
 
@@ -640,6 +658,9 @@ struct Registry {
     upstream_slots: usize,
     /// Count a saturation episode once until every slot drains.
     at_cap: bool,
+    /// `upstream_slots` when an entry was last retired.
+    #[cfg(test)]
+    slots_at_retirement: Option<usize>,
 }
 
 // Lets the registry be looked up by a borrowed key. `Arc<T>: Hash` delegates
@@ -682,6 +703,13 @@ impl std::fmt::Debug for UpstreamSlot {
 }
 
 impl UpstreamSlot {
+    /// The registry that minted this slot, which also holds the download's
+    /// entry.
+    #[must_use]
+    pub(crate) const fn registry(&self) -> &ActiveDownloads {
+        &self.registry
+    }
+
     /// Called under the registry's write lock, after the caller has refused
     /// the origination if the count is at `max`.
     fn mint(
@@ -723,7 +751,7 @@ pub(crate) struct Origination {
     pub(crate) key: Arc<CacheEntryKey>,
     /// Dropped by the barrier when it leaves `Init`.
     pub(crate) init_tx: tokio::sync::watch::Sender<()>,
-    pub(crate) status: Arc<StatusCell>,
+    pub(crate) status: StatusWriter,
     pub(crate) slot: UpstreamSlot,
 }
 
@@ -790,6 +818,8 @@ impl ActiveDownloads {
                 entries: HashMap::new(),
                 upstream_slots: 0,
                 at_cap: false,
+                #[cfg(test)]
+                slots_at_retirement: None,
             })),
         }
     }
@@ -847,6 +877,8 @@ impl ActiveDownloads {
             entries,
             upstream_slots,
             at_cap,
+            #[cfg(test)]
+                slots_at_retirement: _,
         } = &mut *guard;
         let ventry = match entries.entry_ref(&keyref) {
             EntryRef::Occupied(mut oentry) => {
@@ -868,11 +900,11 @@ impl ActiveDownloads {
             } else {
                 let key = Arc::new(keyref.to_owned());
                 let (tx, rx) = tokio::sync::watch::channel(());
-                let status = StatusCell::new(ActiveDownloadStatus::Init(rx));
+                let status = StatusWriter::new(ActiveDownloadStatus::Init(rx));
                 ventry.insert_with_key(
                     Arc::clone(&key),
                     ActiveDownloadEntry {
-                        status: Arc::clone(&status),
+                        status: Arc::clone(status.cell()),
                         joiners: 0,
                     },
                 );
@@ -911,8 +943,8 @@ impl ActiveDownloads {
                 init_tx: _,
                 status,
                 slot: _,
-            })
-            | Admission::Joiner { status } => Some(status),
+            }) => Some(Arc::clone(status.cell())),
+            Admission::Joiner { status } => Some(status),
             Admission::AtCapacity { max: _ } => None,
         }
         .expect("no cap was passed, so origination cannot be refused")
@@ -931,11 +963,24 @@ impl ActiveDownloads {
     /// Retire `key`'s entry. The cap and its latch follow the
     /// [`UpstreamSlot`], not the entry.
     pub(crate) fn remove(&self, key: CacheEntryKeyRef<'_>) {
-        let was_present = self.inner.write().entries.remove(&key);
+        let mut guard = self.inner.write();
+        let was_present = guard.entries.remove(&key);
+        #[cfg(test)]
+        {
+            guard.slots_at_retirement = Some(guard.upstream_slots);
+        }
+        drop(guard);
         assert!(
             was_present.is_some(),
             "callers must own active downloads they are removing"
         );
+    }
+
+    /// The upstream slots still held when an entry was last retired; `None`
+    /// if none was since the previous call.
+    #[cfg(test)]
+    pub(crate) fn take_slots_at_retirement(&self) -> Option<usize> {
+        self.inner.write().slots_at_retirement.take()
     }
 
     /// Join an in-flight download; `None` if none is in flight for this key.
@@ -1061,14 +1106,14 @@ mod tests {
         ];
         for reason in reasons {
             let file = crate::test_support::shared_cache_file(b"rejected");
-            let status = StatusCell::new(ActiveDownloadStatus::Verifying {
+            let status = StatusWriter::new(ActiveDownloadStatus::Verifying {
                 file: Arc::clone(&file),
                 path: "rejected.deb.partial".into(),
                 meta: Arc::default(),
             });
             assert!(status.abort_once(reason));
             assert_eq!(Arc::strong_count(&file), 1);
-            assert!(await_serveable(&status, &conn).await.is_err());
+            assert!(await_serveable(status.cell(), &conn).await.is_err());
         }
     }
 
@@ -1089,7 +1134,7 @@ mod tests {
         crate::test_support::install_runtime_details();
         let conn = crate::test_support::connection_details("raced.deb");
         let file = crate::test_support::shared_cache_file(b"raced");
-        let round = Arc::new(parking_lot::Mutex::new(None::<Arc<StatusCell>>));
+        let round = Arc::new(parking_lot::Mutex::new(None::<StatusWriter>));
         let stop = Arc::new(AtomicBool::new(false));
 
         let aborter = std::thread::spawn({
@@ -1115,8 +1160,9 @@ mod tests {
         let mut rounds = 0_u64;
         let failure = loop {
             rounds += 1;
-            let status = StatusCell::new(status(Arc::clone(&file)));
-            *round.lock() = Some(Arc::clone(&status));
+            let writer = StatusWriter::new(status(Arc::clone(&file)));
+            let status = Arc::clone(writer.cell());
+            *round.lock() = Some(writer);
             let joined = await_serveable(&status, &conn).await;
             // Before the joiner's handle and the status go, which the next
             // round's count must not include.
