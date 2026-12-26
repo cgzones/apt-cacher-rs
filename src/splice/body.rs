@@ -262,10 +262,10 @@ impl BodyClient<'_> {
 
 /// How the client came out of a body transfer.
 ///
-/// A `Demoted` handle is awaited only in `commit::ClientSettlement::settle`,
-/// which exists only after `DownloadBarrier::begin_rename` dropped the watch
-/// sender the task may be parked on; awaiting it anywhere a `DownloadBarrier`
-/// is still owned would wait for a wake-up that cannot come.
+/// A `Demoted` handle is awaited only in `commit::settle_client`, which runs
+/// only after `DownloadBarrier::begin_rename` dropped the watch sender the
+/// task may be parked on; awaiting it anywhere a `DownloadBarrier` is still
+/// owned would wait for a wake-up that cannot come.
 pub(super) enum ClientEnd {
     /// Every byte the response promised went out on the connection itself.
     Served,

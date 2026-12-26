@@ -4,7 +4,7 @@
 
 use http::StatusCode;
 
-use crate::{cache_layout::ConnectionDetails, metrics};
+use crate::{cache_layout::ConnectionDetails, cache_metadata::UpstreamMetadata, metrics};
 
 /// Result of attempting to refresh an existing file after an upstream 304.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,10 +37,10 @@ pub(crate) struct Revalidation {
 }
 
 impl Revalidation {
-    pub(crate) fn new(details: &ConnectionDetails, validators: Option<(bool, bool)>) -> Self {
+    pub(crate) fn new(details: &ConnectionDetails, validators: Option<&UpstreamMetadata>) -> Self {
         Self::with_counters(
             !details.client.is_cleanup_synthetic(),
-            validators,
+            validators.map(|meta| (meta.etag.is_some(), meta.last_modified.is_some())),
             &metrics::VOLATILE_REVALIDATION,
         )
     }
@@ -186,7 +186,7 @@ mod tests {
         for renewal in [Renewal::Renewed, Renewal::NoBirthTime, Renewal::Failed] {
             renewal.record(&details);
         }
-        let mut observation = Revalidation::new(&details, Some((true, true)));
+        let mut observation = Revalidation::new(&details, Some(&UpstreamMetadata::default()));
         observation.responded(StatusCode::NOT_MODIFIED);
         drop(observation);
         assert_eq!(

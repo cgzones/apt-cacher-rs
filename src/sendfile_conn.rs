@@ -2076,9 +2076,8 @@ async fn sendfile_unfinished_transfer(
             }
             // Wait for the sender to notify us of new data on disk. The
             // splice backend awaits its demoted file-serve only through
-            // `splice::commit::ClientSettlement::settle`, which exists only
-            // past the barrier drop that ends this wait (see
-            // `await_progress`).
+            // `splice::commit::settle_client`, which runs only past the
+            // barrier drop that ends this wait (see `await_progress`).
             let progress = await_progress(
                 &mut receiver,
                 &status,

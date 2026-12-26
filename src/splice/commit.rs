@@ -9,9 +9,10 @@
 //! [`CommitTail`] that step returns:
 //!
 //! - [`CommitTail::spawn`]: the streaming drive hands the tail to its own
-//!   task as soon as upstream finishes. The returned [`ClientSettlement`]
-//!   awaits any demoted writer on the connection task and sends its verdict
-//!   for reporting; neither the commit nor the client waits for the other.
+//!   task as soon as upstream finishes. The returned future settles the
+//!   client: it awaits any demoted writer on the connection task and sends
+//!   the verdict for reporting. Neither the commit nor the client waits for
+//!   the other.
 //! - [`CommitTail::spawn_before_serving`]: the buffered volatile path spawns
 //!   the same task *before* it writes the response and hands the client's
 //!   fate to the returned [`ClientVerdict`] once it has served it.
@@ -25,8 +26,8 @@
 //! still owes bytes, and its guaranteed wake-up is the watch sender's drop
 //! inside `DownloadBarrier::begin_rename`. Awaiting the task while a
 //! `DownloadBarrier` is still owned would therefore deadlock. That is why the
-//! only await is [`ClientSettlement::settle`]: its token is returned only by
-//! `CommitTail::spawn`, after `begin_rename` ran and the commit was spawned.
+//! only await is in the future [`CommitTail::spawn`] returns: by then
+//! `begin_rename` ran and the commit is spawned.
 //! Cancellation drops the verdict sender, so the commit continues and the
 //! reporter treats the delivery as lost.
 
@@ -158,17 +159,6 @@ pub(super) struct Committed {
     elapsed: Duration,
 }
 
-/// The connection's remaining work, returned only after the commit is
-/// spawned and the download's watch sender has been dropped. Owns no cache
-/// resources: a slow or cancelled client cannot hold up the commit.
-#[must_use = "settle the client before reusing its connection"]
-pub(super) struct ClientSettlement {
-    end: ClientEnd,
-    served: Served,
-    rates: RateTimestamps,
-    verdict: ClientVerdict,
-}
-
 /// Where a spawned tail's client verdict goes: the tail commits first, then
 /// waits for this before it reports. Dropping it unsent (a cancelled
 /// connection) makes the tail report the delivery as lost.
@@ -196,23 +186,21 @@ struct ClientReport {
     client: CompletionClient,
 }
 
-impl ClientSettlement {
-    /// Await the demoted writer before the connection reads its next request:
-    /// that writer owns a dup of the same socket.
-    ///
-    /// Returns whether the client was fully served.
-    pub(super) async fn settle(self) -> bool {
-        let Self {
-            end,
-            served,
-            mut rates,
-            verdict,
-        } = self;
-        let client = settle(end, served, &mut rates).await;
-        let succeeded = matches!(client, CompletionClient::Served(_));
-        verdict.send(rates, client);
-        succeeded
-    }
+/// Await the demoted writer before the connection reads its next request:
+/// that writer owns a dup of the same socket. Holds no cache resources, so a
+/// slow or cancelled client cannot hold up the commit.
+///
+/// Returns whether the client was fully served.
+async fn settle_client(
+    end: ClientEnd,
+    served: Served,
+    mut rates: RateTimestamps,
+    verdict: ClientVerdict,
+) -> bool {
+    let client = settle(end, served, &mut rates).await;
+    let succeeded = matches!(client, CompletionClient::Served(_));
+    verdict.send(rates, client);
+    succeeded
 }
 
 /// A cancelled connection supplies no verdict. Keep the last known byte
@@ -245,18 +233,17 @@ impl CommitTail {
     /// until its `fsync` + verify + rename drains. The hyper backend has the
     /// same exposure, and capping it would only push the wait back onto
     /// whatever holds the cap.
+    ///
+    /// The tail is spawned before this returns. The returned future is the
+    /// connection's remaining work ([`settle_client`]): await it before
+    /// reusing the connection.
     pub(super) fn spawn(
         self,
         rates: RateTimestamps,
         end: ClientEnd,
         served: Served,
-    ) -> ClientSettlement {
-        ClientSettlement {
-            end,
-            served,
-            rates,
-            verdict: self.spawn_before_serving(rates),
-        }
+    ) -> impl Future<Output = bool> {
+        settle_client(end, served, rates, self.spawn_before_serving(rates))
     }
 
     /// [`Self::spawn`] for a caller that has not served its client yet: the
@@ -328,8 +315,8 @@ impl CommitTail {
     }
 }
 
-/// The fold behind [`ClientSettlement::settle`], kept free of the tail so
-/// it can be unit-tested with a spawned stand-in for the file-serve task.
+/// The fold behind [`settle_client`], unit-tested with a spawned stand-in
+/// for the file-serve task.
 async fn settle(end: ClientEnd, served: Served, rates: &mut RateTimestamps) -> CompletionClient {
     match end {
         ClientEnd::Served => CompletionClient::Served(served),
@@ -552,15 +539,15 @@ mod tests {
     #[tokio::test]
     async fn settlement_reports_bytes_without_waiting_for_the_commit() {
         let (report, receiver) = oneshot::channel();
-        let settlement = ClientSettlement {
-            end: ClientEnd::Demoted(tokio::task::spawn(async { TransferOutcome::complete(7) })),
-            served: SERVED,
-            rates: rates(),
-            verdict: ClientVerdict { report },
-        };
+        let settlement = settle_client(
+            ClientEnd::Demoted(tokio::task::spawn(async { TransferOutcome::complete(7) })),
+            SERVED,
+            rates(),
+            ClientVerdict { report },
+        );
         // No receiver is polled until settlement completes, like a commit
         // still waiting for fsync. The client must not wait for reporting.
-        assert!(settlement.settle().await, "the demoted writer completed");
+        assert!(settlement.await, "the demoted writer completed");
         let report = receive_client_report(receiver, rates()).await;
         assert_served(&report.client);
         assert_eq!(report.rates.client_bytes_sent, 7);
@@ -576,13 +563,13 @@ mod tests {
         });
         let mut rates = rates();
         rates.client_bytes_sent = 3;
-        let settlement = ClientSettlement {
-            end: ClientEnd::Demoted(handle),
-            served: SERVED,
+        let settlement = settle_client(
+            ClientEnd::Demoted(handle),
+            SERVED,
             rates,
-            verdict: ClientVerdict { report },
-        };
-        let task = tokio::task::spawn(settlement.settle());
+            ClientVerdict { report },
+        );
+        let task = tokio::task::spawn(settlement);
         task.abort();
         assert!(task.await.expect_err("settlement cancelled").is_cancelled());
         let report = receive_client_report(receiver, rates).await;
@@ -594,16 +581,16 @@ mod tests {
     #[tokio::test]
     async fn failed_commit_does_not_cancel_client_settlement() {
         let (report, receiver) = oneshot::channel();
-        let settlement = ClientSettlement {
-            end: ClientEnd::Demoted(tokio::task::spawn(async { TransferOutcome::complete(7) })),
-            served: SERVED,
-            rates: rates(),
-            verdict: ClientVerdict { report },
-        };
+        let settlement = settle_client(
+            ClientEnd::Demoted(tokio::task::spawn(async { TransferOutcome::complete(7) })),
+            SERVED,
+            rates(),
+            ClientVerdict { report },
+        );
         // A failed commit drops the receiver. The socket must still finish
         // its response before the connection can be reused.
         drop(receiver);
-        assert!(settlement.settle().await, "the demoted writer completed");
+        assert!(settlement.await, "the demoted writer completed");
     }
     #[tokio::test]
     async fn demoted_task_cancellation_and_panic_preserve_distinct_outcomes() {

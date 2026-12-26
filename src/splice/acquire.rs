@@ -273,7 +273,7 @@ pub(super) async fn standard_upstream_connect(
         let attempt = backoff.attempt();
         // A permanent failure repeats identically on every retry, so it skips
         // the budget.
-        let permanent = err.transience == Transience::Permanent;
+        let permanent = err.transience != Transience::Transient;
         let next = if permanent {
             Err(RetryStop::Permanent)
         } else {
@@ -283,7 +283,7 @@ pub(super) async fn standard_upstream_connect(
             Ok(delay) => delay,
             Err(limit) => {
                 if let Some(decision) = decision {
-                    if err.certificate_rejected {
+                    if err.transience == Transience::CertificateRejected {
                         // Terminal because the policy chose HTTPS; the remembered
                         // scheme stays, as it is what keeps the next request from
                         // falling back (mirroring the hyper backend).

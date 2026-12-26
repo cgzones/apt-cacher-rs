@@ -83,7 +83,7 @@ use crate::upstream_head::{
 use crate::{
     AppState,
     active_downloads::{Admission, Declined, StatusCell},
-    cache_metadata::{self, write_upstream_metadata},
+    cache_metadata::{self, UpstreamMetadata, write_upstream_metadata},
     cache_paths::CachePath,
     client_counter,
     content_type::{content_type_for_cached_file, warn_on_content_type_mismatch},
@@ -112,14 +112,6 @@ use volatile::handle_volatile_buffered_download;
 // `EAGAIN | EWOULDBLOCK` an unreachable-pattern error: the
 // `Err(Errno::EAGAIN)` arms throughout this module cover both.
 static_assert!(nix::errno::Errno::EAGAIN as i32 == nix::errno::Errno::EWOULDBLOCK as i32);
-
-/// Conditional headers for revalidating a stale cached volatile file.
-/// `if_modified_since` is the stored upstream `Last-Modified`, absent when
-/// none was stored.
-struct VolatileCondHeaders {
-    if_modified_since: Option<String>,
-    if_none_match: Option<ETag>,
-}
 
 /// The splice-only answers of the client side ([`ClientConn`]).
 impl ClientConn<'_> {
@@ -158,7 +150,7 @@ async fn serve_volatile_304_via_sendfile(
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
     stale: StaleCopy,
-    update: cache_metadata::UpstreamMetadata,
+    update: UpstreamMetadata,
     client_range: RangeRequestHeaders<'_>,
     mut ibarrier: InitBarrier,
 ) -> Result<SpliceProxyOutcome, SpliceProxyError> {
@@ -337,7 +329,7 @@ struct HeadValidators {
 ///
 /// `Ok(None)` means a rejection was already written to the client: the
 /// `503 Disk quota reached` (tagged `quota_phase`), the 500 for a
-/// `Resumable` partial that does not hold exactly `resume_offset` bytes, or
+/// `Resumable` partial that no longer holds exactly its offset's bytes, or
 /// the `416` (tagged `phase_416`; a `Fresh` partial stays behind empty,
 /// which the next attempt treats as no partial at all and replaces with a
 /// new file -- `partial_file::create_partial_file` -- so its creation date
@@ -355,7 +347,6 @@ async fn prepare_cache_target(
     conn_details: &ConnectionDetails,
     upstream_resp: &UpstreamResponse,
     partial: partial_file::PartialDownload,
-    resume_offset: u64,
     total_content_length: NonZero<u64>,
     prev_file_size: u64,
     mut ibarrier: InitBarrier,
@@ -396,12 +387,13 @@ async fn prepare_cache_target(
     // download's partial on disk for a later resume; the volatile scratch file
     // is removed on drop instead. A resumed `206` keeps the partial's validators
     // it does not repeat (`inherit_resumed`).
-    let download_meta = cache_metadata::UpstreamMetadata::from_upstream(
+    let download_meta = UpstreamMetadata::from_upstream(
         upstream_resp.etag.as_deref(),
         upstream_resp.last_modified.as_deref(),
     )
     .inherit_resumed(partial.resumed_validators());
     let target_file = partial.target_file();
+    let resume_offset = partial.offset();
     let (mut ibarrier, (download_file, reader, guard, reservation, last_modified, cache_time)) =
         ibarrier
             .run(async |_barrier| {
@@ -559,20 +551,6 @@ impl RateTimestamps {
     }
 }
 
-/// Check for a partial download file to resume (permanent files only).
-///
-/// See [`partial_file::PartialDownload`] for the open-once and keep-on-drop
-/// rules both backends resume under.
-async fn open_partial_resume(
-    ibarrier: &InitBarrier,
-    conn_details: &ConnectionDetails,
-) -> Result<partial_file::PartialDownload, CacheError> {
-    if conn_details.cached_flavor() != CachedFlavor::Permanent {
-        return Ok(partial_file::PartialDownload::Scratch);
-    }
-    partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::SpliceProxy).await
-}
-
 /// The stale cached copy a volatile revalidation was sent for, opened and
 /// stat-ed once by [`read_volatile_validators`]. It travels through the
 /// planner as `DownloadPlan`'s cached copy, so an upstream `304` serves this
@@ -589,13 +567,12 @@ struct StaleCopy {
     path: CachePath,
 }
 
-/// Volatile revalidation: build the conditional headers from the stale
-/// cached copy's stored validators. Returns the headers and the open cached
-/// copy; `None` for a permanent file and for a volatile file that is not in
-/// the cache yet.
+/// Volatile revalidation: the stale cached copy's stored validators, which
+/// the conditional headers are built from, and the open copy itself; `None`
+/// for a permanent file and for a volatile file that is not in the cache yet.
 fn read_volatile_validators(
     conn_details: &ConnectionDetails,
-) -> Result<Option<(VolatileCondHeaders, StaleCopy)>, DownloadFailure> {
+) -> Result<Option<(Arc<UpstreamMetadata>, StaleCopy)>, DownloadFailure> {
     if conn_details.cached_flavor() != CachedFlavor::Volatile {
         return Ok(None);
     }
@@ -620,18 +597,9 @@ fn read_volatile_validators(
     // only dates the last fetch or revalidation (`touch_volatile_mtime`), so
     // a copy replayed or lagging behind the upstream would keep drawing
     // 304s. Without a stored date, `If-None-Match` alone asks.
-    let key = conn_details.key();
-    let cache_metadata::UpstreamMetadata {
-        etag,
-        last_modified,
-    } = &*cache_metadata::store().resolve(&key, file.file(), &cache_path);
-    let if_modified_since = last_modified.as_ref().map(|date| date.time().format());
-    let if_none_match = etag.clone();
+    let validators = cache_metadata::store().resolve(&conn_details.key(), file.file(), &cache_path);
     Ok(Some((
-        VolatileCondHeaders {
-            if_modified_since,
-            if_none_match,
-        },
+        validators,
         StaleCopy {
             file,
             path: cache_path,
@@ -652,7 +620,7 @@ async fn plan_upstream_response(
     host_authority: &str,
     upstream_path: &str,
     resume: &mut partial_file::PartialDownload,
-    volatile_cond: Option<&VolatileCondHeaders>,
+    validators: Option<&UpstreamMetadata>,
     stale: Option<StaleCopy>,
 ) -> Result<(UpstreamExchange, DownloadPlan<StaleCopy>), DownloadFailure> {
     let (mut exchange, redirect) = if exchange.response.is_redirect() {
@@ -662,7 +630,7 @@ async fn plan_upstream_response(
             exchange,
             conn_details,
             upstream_path,
-            resume.fetch_mode(conn_details.cached_flavor(), volatile_cond),
+            resume.fetch_mode(conn_details.cached_flavor(), validators),
         ))
         .await?
     } else {
@@ -1115,27 +1083,25 @@ pub(crate) async fn splice_proxy(
 
     let (mut ibarrier, (resume, exchange, plan, prev_file_size)) = ibarrier
         .run(async |barrier| {
-            let mut resume = open_partial_resume(barrier, conn_details).await?;
-            let (volatile_cond, stale) = read_volatile_validators(conn_details)?.unzip();
+            let mut resume = partial_file::prepare_partial_resume(
+                barrier,
+                conn_details.cached_flavor(),
+                partial_file::ResumeLog::SpliceProxy,
+            )
+            .await?;
+            let (validators, stale) = read_volatile_validators(conn_details)?.unzip();
             // The size a download's commit frees by replacing the stale copy,
             // read before the planner takes the copy.
             let prev_file_size = stale.as_ref().map_or(0, |copy| copy.file.metadata().len());
-            let mut revalidation = crate::volatile_metrics::Revalidation::new(
-                conn_details,
-                volatile_cond.as_ref().map(|headers| {
-                    (
-                        headers.if_none_match.is_some(),
-                        headers.if_modified_since.is_some(),
-                    )
-                }),
-            );
+            let validators = validators.as_deref();
+            let mut revalidation =
+                crate::volatile_metrics::Revalidation::new(conn_details, validators);
             let exchange = standard_upstream_connect(
                 conn_details.upstream_endpoint(),
                 UpstreamRequest {
                     authority: &host_authority,
                     path: upstream_path,
-                    conditions: resume
-                        .fetch_mode(conn_details.cached_flavor(), volatile_cond.as_ref()),
+                    conditions: resume.fetch_mode(conn_details.cached_flavor(), validators),
                 },
                 None,
             )
@@ -1147,7 +1113,7 @@ pub(crate) async fn splice_proxy(
                 &host_authority,
                 upstream_path,
                 &mut resume,
-                volatile_cond.as_ref(),
+                validators,
                 stale,
             )
             .await
@@ -1208,7 +1174,7 @@ pub(crate) async fn splice_proxy(
                 client,
                 conn_details,
                 stale,
-                cache_metadata::UpstreamMetadata::from_upstream(
+                UpstreamMetadata::from_upstream(
                     upstream_resp.etag.as_deref(),
                     upstream_resp.last_modified.as_deref(),
                 ),
@@ -1262,8 +1228,8 @@ pub(crate) async fn splice_proxy(
         DownloadPlan::Download {
             total: ContentLength::Exact(total),
             body: ContentLength::Exact(body),
-            resume_offset,
         } => {
+            let resume_offset = resume.offset();
             if resume_offset > 0 {
                 #[expect(clippy::cast_precision_loss, reason = "only for display purpose")]
                 let remaining_percent = body.get() as f32 / total.get() as f32 * 100.0;
@@ -1329,7 +1295,6 @@ pub(crate) async fn splice_proxy(
         conn_details,
         &upstream_resp,
         resume,
-        resume_offset,
         total_content_length,
         prev_file_size,
         ibarrier,
@@ -1486,8 +1451,8 @@ pub(crate) async fn splice_proxy(
         .await
         .map_err(SpliceProxyError::ReportedAfterHeader)?;
 
-    // The commit runs on its own task; the settlement waits only for this
-    // socket's writer.
+    // The commit runs on its own task; this waits only for this socket's
+    // writer.
     let client_succeeded = tail
         .spawn(
             rates,
@@ -1497,7 +1462,6 @@ pub(crate) async fn splice_proxy(
                 ranged: range_plan.is_ranged(),
             },
         )
-        .settle()
         .await;
 
     if !client_succeeded {

@@ -686,13 +686,12 @@ pub(crate) enum DownloadPlan<C> {
     /// [`ResponseRejection::record_metrics`].
     Reject(ResponseRejection),
     /// Cache and serve the body.  `total` is the whole object, `body` the
-    /// bytes on the wire (they differ only on a resume), `resume_offset` the
-    /// bytes already on disk.  `ContentLength::Unknown` only occurs for
-    /// volatile files without a `Content-Length`.
+    /// bytes on the wire.  They differ only on a resume, by the partial's
+    /// offset.  `ContentLength::Unknown` only occurs for volatile files
+    /// without a `Content-Length`.
     Download {
         total: ContentLength,
         body: ContentLength,
-        resume_offset: u64,
     },
 }
 
@@ -801,7 +800,6 @@ fn plan_resumed_206<C>(
     Ok(DownloadPlan::Download {
         total: ContentLength::Exact(total),
         body: ContentLength::Exact(span),
-        resume_offset: range.start(),
     })
 }
 
@@ -833,7 +831,6 @@ pub(crate) fn plan_fresh_download<C>(
             CachedFlavor::Volatile => DownloadPlan::Download {
                 total: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
                 body: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
-                resume_offset: 0,
             },
             CachedFlavor::Permanent => DownloadPlan::Reject(ResponseRejection::NoContentLength),
         };
@@ -852,7 +849,6 @@ pub(crate) fn plan_fresh_download<C>(
     DownloadPlan::Download {
         total: ContentLength::Exact(content_length),
         body: ContentLength::Exact(content_length),
-        resume_offset: 0,
     }
 }
 
@@ -991,11 +987,10 @@ mod tests {
         )
     }
 
-    fn exact_download(total: u64, body: u64, resume_offset: u64) -> DownloadPlan<Cached> {
+    fn exact_download(total: u64, body: u64) -> DownloadPlan<Cached> {
         DownloadPlan::Download {
             total: ContentLength::Exact(NonZero::new(total).unwrap()),
             body: ContentLength::Exact(NonZero::new(body).unwrap()),
-            resume_offset,
         }
     }
 
@@ -1019,11 +1014,11 @@ mod tests {
         let h = head(200, Some(1234), None);
         assert_eq!(
             fresh(&h, CachedFlavor::Permanent, None, NO_CAP),
-            exact_download(1234, 1234, 0)
+            exact_download(1234, 1234)
         );
         assert_eq!(
             fresh(&h, CachedFlavor::Volatile, Some(Cached), NO_CAP),
-            exact_download(1234, 1234, 0)
+            exact_download(1234, 1234)
         );
     }
 
@@ -1037,7 +1032,7 @@ mod tests {
                 None,
                 cap
             ),
-            exact_download(1234, 1234, 0)
+            exact_download(1234, 1234)
         );
         assert_eq!(
             fresh(
@@ -1062,7 +1057,6 @@ mod tests {
             DownloadPlan::Download {
                 total: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
                 body: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
-                resume_offset: 0,
             }
         );
     }
@@ -1147,7 +1141,7 @@ mod tests {
         // The same head re-planned fresh is a normal download.
         assert_eq!(
             plan_fresh_download::<Cached>(&h, CachedFlavor::Permanent, None, NO_CAP),
-            exact_download(100, 100, 0)
+            exact_download(100, 100)
         );
     }
 
@@ -1165,13 +1159,10 @@ mod tests {
         let h = head(206, Some(60), Some("bytes 40-99/100"));
         assert_eq!(
             resumed(&h, 40, Some(100), NO_CAP),
-            Ok(exact_download(100, 60, 40))
+            Ok(exact_download(100, 60))
         );
         // Unknown expected total (xattr missing) accepts any consistent total.
-        assert_eq!(
-            resumed(&h, 40, None, NO_CAP),
-            Ok(exact_download(100, 60, 40))
-        );
+        assert_eq!(resumed(&h, 40, None, NO_CAP), Ok(exact_download(100, 60)));
         // Resuming the very last byte.
         assert_eq!(
             resumed(
@@ -1180,7 +1171,7 @@ mod tests {
                 Some(100),
                 NO_CAP
             ),
-            Ok(exact_download(100, 1, 99))
+            Ok(exact_download(100, 1))
         );
     }
 
@@ -1231,7 +1222,7 @@ mod tests {
         for etag in [None, Some(IF_RANGE)] {
             assert_eq!(
                 resumed(&UpstreamHead { etag, ..fitting }, 40, Some(100), NO_CAP),
-                Ok(exact_download(100, 60, 40)),
+                Ok(exact_download(100, 60)),
                 "etag {etag:?}"
             );
         }
@@ -1410,7 +1401,6 @@ mod tests {
             DownloadPlan::Download {
                 total: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
                 body: ContentLength::Unknown(VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER),
-                resume_offset: 0,
             }
         );
     }

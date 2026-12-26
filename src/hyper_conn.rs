@@ -1706,16 +1706,11 @@ async fn serve_new_file_worker(
         !miss.is_stale() || flavor == CachedFlavor::Volatile,
         "only volatile files can require revalidation"
     );
-    let mut partial = if flavor == CachedFlavor::Permanent {
-        partial_file::prepare_partial_resume(ibarrier, partial_file::ResumeLog::Unprefixed).await?
-    } else {
-        partial_file::PartialDownload::Scratch
-    };
+    let mut partial =
+        partial_file::prepare_partial_resume(ibarrier, flavor, partial_file::ResumeLog::Unprefixed)
+            .await?;
 
-    let mut revalidation = Revalidation::new(
-        conn_details,
-        revalidate.map(|meta| (meta.etag.is_some(), meta.last_modified.is_some())),
-    );
+    let mut revalidation = Revalidation::new(conn_details, revalidate);
     let upstream = upstream_uri(req.uri(), &conn_details.upstream_authority());
     let (mut exchange, redirect) = fetch_upstream(
         &appstate.https_client,
@@ -1935,11 +1930,8 @@ async fn serve_new_file_worker(
             drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)));
         }
-        DownloadPlan::Download {
-            total,
-            body,
-            resume_offset,
-        } => {
+        DownloadPlan::Download { total, body } => {
+            let resume_offset = partial.offset();
             if resume_offset > 0
                 && let (ContentLength::Exact(total_nz), ContentLength::Exact(remaining_nz)) =
                     (total, body)

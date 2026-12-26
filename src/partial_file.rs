@@ -246,7 +246,7 @@ impl PartialDownload {
 }
 
 /// Open any existing partial download for `ibarrier`'s target and decide
-/// whether it can be safely resumed.
+/// whether it can be safely resumed. A volatile file has none.
 ///
 /// Strong-validator requirement: a partial is only resumable when it carries
 /// a stored upstream `ETag` that is strong (no `W/`).  RFC 9110 §13.1.5
@@ -267,8 +267,12 @@ impl PartialDownload {
 /// On `Err` the partial path is left untouched on the filesystem.
 pub(crate) async fn prepare_partial_resume(
     ibarrier: &InitBarrier,
+    flavor: CachedFlavor,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, CacheError> {
+    if flavor != CachedFlavor::Permanent {
+        return Ok(PartialDownload::Scratch);
+    }
     let path = partial_path_for_barrier(CachePaths::global(), ibarrier);
     let quota = global_cache_quota().clone();
     prepare_partial_resume_at(

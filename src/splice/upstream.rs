@@ -573,33 +573,22 @@ fn peek_socket(fd: RawFd) -> nix::Result<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Transience {
     Transient,
+    #[cfg(feature = "tls_rustls")]
     Permanent,
+    /// `Permanent` because the TLS handshake rejected the upstream's
+    /// certificate (`error::is_tls_certificate_rejection`), which gets its
+    /// own warning when Auto or Always requires HTTPS.
+    CertificateRejected,
 }
 
 pub(super) struct ConnectError {
     pub(super) transience: Transience,
     pub(super) err: std::io::Error,
-    /// The TLS handshake failed because the upstream's certificate was
-    /// rejected (`error::is_tls_certificate_rejection`). A permanent failure
-    /// that gets its own warning when Auto or Always requires HTTPS.
-    pub(super) certificate_rejected: bool,
 }
 
 impl ConnectError {
-    fn new(transience: Transience, err: std::io::Error) -> Self {
-        Self {
-            transience,
-            err,
-            certificate_rejected: false,
-        }
-    }
-
-    fn certificate_rejection(err: std::io::Error) -> Self {
-        Self {
-            transience: Transience::Permanent,
-            err,
-            certificate_rejected: true,
-        }
+    const fn new(transience: Transience, err: std::io::Error) -> Self {
+        Self { transience, err }
     }
 
     /// DNS/TCP failure, timeout, or a network error mid-handshake -- retry may help.
@@ -657,7 +646,7 @@ pub(super) async fn connect_upstream(
         if scheme.is_some() || scheme_cache::https_verified_before(endpoint.into()) {
             return Err((Scheme::Https, err));
         }
-        if err.certificate_rejected {
+        if err.transience == Transience::CertificateRejected {
             warn_once_or_info!(
                 "splice proxy: HTTPS certificate of endpoint {} failed verification; falling back to plain HTTP (list its host in `http_only_mirrors` to silence this, or fix the mirror's certificate):  {}",
                 endpoint.format_authority(),
@@ -744,16 +733,18 @@ async fn tls_connect(tcp: TcpStream, host: &WireHost) -> Result<TlsStream, Conne
             // its message, and only the original error tells a certificate
             // rejection or another deterministic failure (`InvalidData`)
             // from a transport error.
-            let certificate_rejected = is_tls_certificate_rejection(&err);
-            let wrapped = std::io::Error::new(
-                err.kind(),
-                format!("failed to complete TLS handshake:  {err}"),
-            );
-            if certificate_rejected {
-                ConnectError::certificate_rejection(wrapped)
+            let transience = if is_tls_certificate_rejection(&err) {
+                Transience::CertificateRejected
             } else {
-                ConnectError::new(classify_tls_error(err.kind()), wrapped)
-            }
+                classify_tls_error(err.kind())
+            };
+            ConnectError::new(
+                transience,
+                std::io::Error::new(
+                    err.kind(),
+                    format!("failed to complete TLS handshake:  {err}"),
+                ),
+            )
         })?;
     debug!("splice proxy: TLS handshake completed with {host}");
     Ok(tls_stream)
@@ -773,11 +764,12 @@ async fn tls_connect(tcp: TcpStream, host: &WireHost) -> Result<TlsStream, Conne
         // other failure is classified conservatively (transient, keep
         // retrying) rather than guessed from the message.
         .map_err(|err| {
-            if is_tls_certificate_rejection(&err) {
-                ConnectError::certificate_rejection(std::io::Error::other(err))
+            let transience = if is_tls_certificate_rejection(&err) {
+                Transience::CertificateRejected
             } else {
-                ConnectError::transient(std::io::Error::other(err))
-            }
+                Transience::Transient
+            };
+            ConnectError::new(transience, std::io::Error::other(err))
         })?;
     debug!("splice proxy: TLS handshake completed with {host}");
     Ok(tls_stream)

@@ -45,14 +45,11 @@ use crate::upstream_head::{
 };
 use crate::{
     build_info::{APP_USER_AGENT, APP_VIA},
-    cache_metadata::{self, ValidatorGates},
+    cache_metadata::{self, UpstreamMetadata, ValidatorGates},
     global_config, log_once, metrics,
 };
 
-use super::{
-    VolatileCondHeaders,
-    upstream::{ResponseBody, TLS_READ_BUF_SIZE, UpstreamConn},
-};
+use super::upstream::{ResponseBody, TLS_READ_BUF_SIZE, UpstreamConn};
 
 /// Maximum body worth draining solely to reuse an upstream connection.
 pub(super) const MAX_ERROR_BODY_DRAIN: usize = 64 * 1024;
@@ -81,8 +78,7 @@ impl HeadError {
 }
 
 /// Exactly one upstream request mode, shared with the response planner.
-pub(super) type RequestConditions<'a> =
-    crate::upstream_head::FetchMode<'a, &'a VolatileCondHeaders>;
+pub(super) type RequestConditions<'a> = crate::upstream_head::FetchMode<'a, &'a UpstreamMetadata>;
 
 #[derive(Clone, Copy)]
 pub(super) struct UpstreamRequest<'a> {
@@ -128,12 +124,17 @@ fn format_http_request(request: UpstreamRequest<'_>) -> String {
         Ok(())
     });
     let volatile_headers = std::fmt::from_fn(|f| {
-        if let RequestConditions::Revalidate(vc) = conditions {
+        if let RequestConditions::Revalidate(UpstreamMetadata {
+            etag,
+            last_modified,
+        }) = conditions
+        {
+            let modified_since = last_modified.as_ref().map(|date| date.time().format());
             write!(
                 f,
                 "{}Cache-Control: max-age=300\r\n{}",
-                OptHeader("If-Modified-Since", vc.if_modified_since.as_deref()),
-                OptHeader("If-None-Match", vc.if_none_match.as_deref())
+                OptHeader("If-Modified-Since", modified_since),
+                OptHeader("If-None-Match", etag.as_deref())
             )?;
         }
         Ok(())
@@ -1278,24 +1279,12 @@ mod tests {
 
     #[test]
     fn request_wire_preserves_optional_header_conditions_and_order() {
-        let empty = VolatileCondHeaders {
-            if_modified_since: None,
-            if_none_match: None,
-        };
-        let modified = VolatileCondHeaders {
-            if_modified_since: Some("Wed, 21 Oct 2015 07:28:00 GMT".into()),
-            if_none_match: None,
-        };
-        let tagged = VolatileCondHeaders {
-            if_modified_since: None,
-            if_none_match: <crate::http_etag::ETag as crate::xattr_helpers::XattrValue>::parse(
-                "\"index-v2\"",
-            ),
-        };
-        let both = VolatileCondHeaders {
-            if_modified_since: modified.if_modified_since.clone(),
-            if_none_match: tagged.if_none_match.clone(),
-        };
+        let date = Some("Wed, 21 Oct 2015 07:28:00 GMT");
+        let etag = Some("\"index-v2\"");
+        let empty = UpstreamMetadata::default();
+        let modified = UpstreamMetadata::from_upstream(None, date);
+        let tagged = UpstreamMetadata::from_upstream(etag, None);
+        let both = UpstreamMetadata::from_upstream(etag, date);
         let preamble = format!(
             "GET /debian/dists/stable/InRelease?mirror=1 HTTP/1.1\r\n\
              Host: [2001:db8::1]:8080\r\n\
