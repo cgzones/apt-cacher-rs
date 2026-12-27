@@ -324,13 +324,13 @@ pub(crate) fn decompressed_limit(compressed_size: Option<NonZero<u64>>) -> NonZe
 pub(crate) enum PackagesInput {
     File(std::fs::File),
     #[cfg(any(not(feature = "hyper"), test))]
-    Bytes(Vec<u8>),
+    Bytes(bytes::Bytes),
 }
 
 enum InputReader {
     File(tokio::fs::File),
     #[cfg(any(not(feature = "hyper"), test))]
-    Bytes(io::Cursor<Vec<u8>>),
+    Bytes(io::Cursor<bytes::Bytes>),
 }
 
 impl From<PackagesInput> for InputReader {
@@ -465,7 +465,7 @@ mod tests {
                 biased;
                 async {
                     let mut reader = packages_reader(
-                        PackagesInput::Bytes(vec![b'x'; 512 * 1024]),
+                        PackagesInput::Bytes(vec![b'x'; 512 * 1024].into()),
                         PackagesCompression::Raw,
                         MAX_DECOMPRESSED_PACKAGES_SIZE,
                         1024,

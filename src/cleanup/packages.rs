@@ -425,7 +425,7 @@ mod tests {
                 compression,
                 name: Quoted("packages".to_owned()),
                 len: bytes.len() as u64,
-                input: PackagesInput::Bytes(bytes),
+                input: PackagesInput::Bytes(bytes.into()),
             },
         }
     }
@@ -703,7 +703,7 @@ mod tests {
                     file.set_len(oversized.len).expect("extend sparse");
                 }
                 PackagesInput::Bytes(bytes) => {
-                    bytes.resize(usize::try_from(oversized.len).expect("fits"), 0);
+                    *bytes = vec![0; usize::try_from(oversized.len).expect("fits")].into();
                 }
             }
             let (result, left) = reduce_keys(oversized, root, &keys).await;

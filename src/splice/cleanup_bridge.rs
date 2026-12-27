@@ -5,11 +5,13 @@
 //!
 //! An upstream fetch is a download like any other, so `max_object_size`
 //! bounds it below the buffering cap (`packages_file_cap`); a cached copy is
-//! bounded by the buffering cap alone.
+//! bounded by the buffering cap alone. Neither path writes the cache, so an
+//! upstream copy registers its digests here ([`ingest_uncached_index`]).
 
 use crate::cache_paths::CachePath;
 use std::{num::NonZero, time::SystemTime};
 
+use bytes::Bytes;
 use http::{StatusCode, Uri, uri::PathAndQuery};
 use tokio::io::AsyncReadExt as _;
 use tracing::{debug, error};
@@ -20,7 +22,7 @@ use crate::cleanup::{FetchFailure, IndexAnswer};
 use crate::error::{ErrorReport, UpstreamFetchError};
 use crate::fs_open::{CacheAccessFailure, CacheFile, PositionalReader, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
-use crate::integrity::note_cached_index_touch;
+use crate::integrity::{ingest_uncached_index, note_cached_index_touch};
 use crate::limits::{VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
 use crate::log_once::{self, Logged};
 use crate::transfer_error::UpstreamError;
@@ -31,7 +33,7 @@ use super::acquire::{UpstreamExchange, request_index};
 
 /// A cache anomaly, answered like the hyper backend's `serve_volatile_file`
 /// answers it: a 500, which ends cleanup's format cascade.
-const CACHE_FAILURE: IndexAnswer<Vec<u8>> = IndexAnswer::Status(StatusCode::INTERNAL_SERVER_ERROR);
+const CACHE_FAILURE: IndexAnswer<Bytes> = IndexAnswer::Status(StatusCode::INTERNAL_SERVER_ERROR);
 
 /// Read cleanup's index from the already-open cache file, if fresh.
 ///
@@ -43,7 +45,7 @@ async fn read_cached_index(
     cache_path: &CachePath,
     max_bytes: NonZero<u64>,
     now: SystemTime,
-) -> Option<IndexAnswer<Vec<u8>>> {
+) -> Option<IndexAnswer<Bytes>> {
     let file = match file.into_regular(cache_path) {
         Ok(file) => file,
         Err(CacheAccessFailure(_)) => return Some(CACHE_FAILURE),
@@ -77,7 +79,7 @@ async fn read_cached_index(
                 HumanFmt::Time(elapsed),
                 HumanFmt::Time(VOLATILE_CACHE_MAX_AGE)
             );
-            Some(IndexAnswer::Complete(body))
+            Some(IndexAnswer::Complete(body.into()))
         }
         Err(err) => {
             metrics::CACHE_IO_FAILURE.increment();
@@ -101,7 +103,7 @@ pub(crate) async fn cleanup_index_fetch(
     conn_details: &ConnectionDetails,
     uri: &Uri,
     max_bytes: NonZero<u64>,
-) -> Result<IndexAnswer<Vec<u8>>, FetchFailure> {
+) -> Result<IndexAnswer<Bytes>, FetchFailure> {
     let cache_path = conn_details.cache_file_path();
     match CacheFile::open_read(&cache_path).await {
         Ok(Some(file)) => {
@@ -123,7 +125,11 @@ pub(crate) async fn cleanup_index_fetch(
             return Ok(CACHE_FAILURE);
         }
     }
-    cleanup_upstream_fetch(conn_details, uri, max_bytes).await
+    let answer = cleanup_upstream_fetch(conn_details, uri, max_bytes).await?;
+    if let IndexAnswer::Complete(body) = &answer {
+        ingest_uncached_index(conn_details, uri.path(), body).await;
+    }
+    Ok(answer)
 }
 
 /// Refuse an upstream response as the serving paths do: counted, logged, and
@@ -131,7 +137,7 @@ pub(crate) async fn cleanup_index_fetch(
 fn reject_upstream_response(
     reason: ResponseRejection,
     conn_details: &ConnectionDetails,
-) -> IndexAnswer<Vec<u8>> {
+) -> IndexAnswer<Bytes> {
     /// One gate per reason, as in the serving paths.
     static GATES: RejectGates = RejectGates::new();
 
@@ -160,7 +166,7 @@ async fn cleanup_upstream_fetch(
     conn_details: &ConnectionDetails,
     upstream_uri: &Uri,
     max_bytes: NonZero<u64>,
-) -> Result<IndexAnswer<Vec<u8>>, FetchFailure> {
+) -> Result<IndexAnswer<Bytes>, FetchFailure> {
     let mirror = &conn_details.mirror;
     let upstream_path = upstream_uri
         .path_and_query()
@@ -240,7 +246,7 @@ async fn cleanup_upstream_fetch(
         });
 
     match body {
-        Ok(body) => Ok(IndexAnswer::Complete(body)),
+        Ok(body) => Ok(IndexAnswer::Complete(body.into())),
         Err(err) => {
             let reported = err.conclude(Some(mirror), |err| {
                 Logged::debug(format_args!(
@@ -377,7 +383,7 @@ mod tests {
         let file = CacheFile::from(std::fs::File::open(&path).expect("open"));
         assert!(matches!(
             read_cached_index(file, &path, crate::nonzero!(5), modified).await,
-            Some(IndexAnswer::Complete(body)) if body == b"12345"
+            Some(IndexAnswer::Complete(body)) if body == b"12345"[..]
         ));
     }
 }

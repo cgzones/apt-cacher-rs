@@ -751,3 +751,46 @@ fn cleanup_index_fetch_from_cache_reingests_the_index() {
     // the deb must be checked against the digest cleanup's touch registered
     server.expect_log("Checksum mismatch", Duration::from_secs(5));
 }
+
+/// A client updating by pdiff fetches `InRelease` and patches, never the whole
+/// `Packages`: cleanup's fetch of it must register the digests in every
+/// build, also hyper-less ones, which do not cache the index.
+#[test]
+fn cleanup_registers_the_digests_a_pdiff_client_never_fetches() {
+    const PATCH: &[u8] = b"fake ed patch";
+    let packages = format!(
+        "Package: pdf\nFilename: pool/main/p/pdf/pdf_1.0_amd64.deb\nSHA256: {}\n\n",
+        sha256_hex(b"deb the index vouches for")
+    );
+    let release = format!(
+        "Origin: Test\nSHA256:\n {} {} main/binary-amd64/Packages\n",
+        sha256_hex(packages.as_bytes()),
+        packages.len()
+    );
+    let release_path = "/debian/dists/sid/InRelease";
+    let packages_path = "/debian/dists/sid/main/binary-amd64/Packages";
+    let patch_path = "/debian/dists/sid/main/binary-amd64/Packages.diff/\
+                      T-2024-09-24-2005.48-F-2024-09-23-2021.00.gz";
+    let deb_path = "/debian/pool/main/p/pdf/pdf_1.0_amd64.deb";
+    let mock = MockUpstream::routes();
+    mock.route(release_path, release.as_bytes());
+    mock.route(packages_path, packages.as_bytes());
+    mock.route(patch_path, PATCH);
+    mock.route(deb_path, b"TAMPERED deb");
+    let server = TestServer::for_mock("db_batch_flush_interval_secs = 1");
+
+    assert_served(&server, mock.url(release_path), release.as_bytes());
+    assert_served(&server, mock.url(patch_path), PATCH);
+    server.expect_log_count("Index ingestion completed", 1, Duration::from_secs(15));
+    // Without a cached deb, cleanup fetches no index.
+    server.seed_cache(&mock.cache_rel("debian/keep_1.0_amd64.deb"), b"keep");
+
+    server.run_cleanup_after_flush(1);
+    server.expect_log_count("Index ingestion completed", 2, Duration::from_secs(15));
+
+    let _body = server
+        .get(mock.url(deb_path))
+        .bytes()
+        .expect("drain deb body");
+    server.expect_log("Checksum mismatch", Duration::from_secs(5));
+}

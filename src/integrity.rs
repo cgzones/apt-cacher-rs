@@ -26,6 +26,9 @@
 //! an index from cache; `ingest_ledger` keeps that cheap for a warm index.
 //! At startup [`ingest_cached_indexes`] registers the indexes already
 //! cached, which a client whose lists are current never requests again.
+//! Cleanup's own fetches count too: a client updating by pdiff never
+//! requests a whole `Packages`. Hyper builds commit them, hyper-less ones
+//! call `ingest_uncached_index`.
 
 mod commit;
 mod registry;
@@ -214,6 +217,90 @@ pub(crate) fn note_cached_index_touch(
         cache_path,
     ) {
         metrics::INGEST_TOUCH_TRIGGERED.increment();
+    }
+}
+
+/// Register the digests of a `Packages` index cleanup fetched without caching
+/// it. Awaited rather than queued, so that `body` stays within the memory
+/// bound of cleanup's own buffering.
+#[cfg(not(feature = "hyper"))]
+pub(crate) async fn ingest_uncached_index(
+    conn_details: &ConnectionDetails,
+    raw_uri_path: &str,
+    body: &bytes::Bytes,
+) {
+    let config = global_config();
+    if !config.verify_checksums {
+        return;
+    }
+    if let Some(IngestKind::Packages {
+        compression: Some(compression),
+    }) = ingest_kind(
+        conn_details.resource_kind,
+        &conn_details.cache_name,
+        raw_uri_path,
+    ) {
+        ingest_packages_bytes(
+            global_checksum_registry(),
+            &conn_details.mirror,
+            raw_uri_path,
+            compression,
+            body,
+            config.buffer_size,
+        )
+        .await;
+    }
+}
+
+/// [`ingest_uncached_index`] on a given registry. Like a commit, refuses an
+/// index that contradicts the digest its `Release` registered.
+#[cfg(any(not(feature = "hyper"), test))]
+async fn ingest_packages_bytes(
+    registry: &ChecksumRegistry,
+    mirror: &Mirror,
+    raw_uri_path: &str,
+    compression: PackagesCompression,
+    body: &bytes::Bytes,
+    buffer_size: usize,
+) {
+    use sha2::Digest as _;
+
+    let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
+    let name = format!("`{}`", raw_uri_path.escape_debug());
+    let key = registry_path_from_uri(raw_uri_path);
+    if let Some(expected) = registry.lookup(authority, mirror_path, &key) {
+        let body = body.clone();
+        let hashed =
+            tokio::task::spawn_blocking(move || <[u8; 32]>::from(sha2::Sha256::digest(&body)));
+        // Only runtime shutdown cancels the job.
+        let Ok(digest) = hashed.await else {
+            return;
+        };
+        if digest != expected {
+            warn_once_or_debug!(
+                "Index {name} fetched by cleanup does not match the digest in the cached Release/InRelease of mirror {authority}/{mirror_path} (one of them is outdated); not registering its digests",
+            );
+            return;
+        }
+    }
+    let index = PackagesSource {
+        input: limits::PackagesInput::Bytes(body.clone()),
+        size: body.len() as u64,
+        compression,
+        name: name.clone(),
+    };
+    let registered = with_decode_permit(
+        &PACKAGES_INGEST_PERMITS,
+        register_packages(registry, authority, mirror_path, index, buffer_size, None),
+    )
+    .await;
+    match registered {
+        Ok(()) => debug!("Index ingestion completed for {name}"),
+        // Cleanup reads the same bytes next and reports the failure.
+        Err(err) => debug!(
+            "Failed to ingest index {name} for mirror {authority}/{mirror_path}; its remaining digests stay unregistered:  {}",
+            ErrorReport(&err)
+        ),
     }
 }
 
@@ -543,14 +630,8 @@ fn sniff_packages_compression(file: &std::fs::File) -> std::io::Result<PackagesC
     }
 }
 
-/// Stream a (possibly compressed) `Packages` file and insert every
-/// `(Filename, SHA256)` pair into `registry`. A `None` `compression` is
+/// [`register_packages`] for a cached file. A `None` `compression` is
 /// sniffed from the file's magic bytes.
-///
-/// Guards against decompression bombs: [`crate::limits::decompressed_limit`]
-/// caps total decompressed output, and line length is capped at
-/// [`crate::limits::MAX_INDEX_LINE_LEN`]. What was read before a cap (or
-/// any other error) stays registered.
 ///
 /// With `vouched`, check the reopened file before reading any bytes and
 /// stop at the first batch whose `Release` is no longer current.
@@ -565,7 +646,7 @@ async fn ingest_packages_file(
 ) -> Result<(), IngestError> {
     let owned_path = path.to_owned();
     let verified = vouched.map(|vouched| vouched.identity);
-    let (file, compressed_size, compression) = tokio::task::spawn_blocking(move || {
+    let (file, size, compression) = tokio::task::spawn_blocking(move || {
         let (file, metadata) = match open_regular_index(&owned_path) {
             Err(err) if verified.is_some() && err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(IngestError::ChangedSinceVerify);
@@ -585,22 +666,60 @@ async fn ingest_packages_file(
     })
     .await
     .map_err(std::io::Error::other)??;
-    limits::check_packages_file_size(compression, compressed_size)?;
-    let reader = limits::packages_reader(
-        limits::PackagesInput::File(file),
+    let index = PackagesSource {
+        input: limits::PackagesInput::File(file),
+        size,
         compression,
-        limits::decompressed_limit(NonZero::new(compressed_size)),
+        name: path.log_path().to_string(),
+    };
+    let as_of = vouched.map(|vouched| vouched.stamp);
+    register_packages(registry, authority, mirror_path, index, buffer_size, as_of).await
+}
+
+/// A `Packages` index for [`register_packages`] to decode.
+struct PackagesSource {
+    input: limits::PackagesInput,
+    /// Bytes in `input`.
+    size: u64,
+    compression: PackagesCompression,
+    /// Names the index in log lines, delimiters included.
+    name: String,
+}
+
+/// Stream a (possibly compressed) `Packages` index and insert every
+/// `(Filename, SHA256)` pair into `registry`.
+///
+/// Guards against decompression bombs: [`crate::limits::decompressed_limit`]
+/// caps total decompressed output, and line length is capped at
+/// [`crate::limits::MAX_INDEX_LINE_LEN`]. What was read before a cap (or
+/// any other error) stays registered.
+async fn register_packages(
+    registry: &ChecksumRegistry,
+    authority: &str,
+    mirror_path: &str,
+    index: PackagesSource,
+    buffer_size: usize,
+    as_of: Option<ReleaseStamp<'_>>,
+) -> Result<(), IngestError> {
+    let PackagesSource {
+        input,
+        size,
+        compression,
+        name,
+    } = index;
+    limits::check_packages_file_size(compression, size)?;
+    let reader = limits::packages_reader(
+        input,
+        compression,
+        limits::decompressed_limit(NonZero::new(size)),
         buffer_size,
     );
 
     let mut stanzas = StanzaStream::new(
         reader,
-        index_parser::Stanza::new_sha256_only().with_source(format!(
-            "{authority}/{mirror_path} index {}",
-            path.log_path(),
-        )),
+        index_parser::Stanza::new_sha256_only()
+            .with_source(format!("{authority}/{mirror_path} index {name}")),
     );
-    let as_of = vouched.map(|vouched| vouched.stamp);
     let mut pending = Vec::new();
     let flush = |slots: &mut Vec<Slot>| {
         if !registry.insert_packages(authority, mirror_path, as_of, slots) {
@@ -626,8 +745,7 @@ async fn ingest_packages_file(
                 // even if the Release was superseded in the meantime.
                 let _registered = flush(&mut pending);
                 warn_once_or_debug!(
-                    "Failed to read {} during Packages ingestion (may exceed size/line limits); aborting the ingest of this index:  {}",
-                    path.log_path(),
+                    "Failed to read {name} during Packages ingestion (may exceed size/line limits); aborting the ingest of this index:  {}",
                     ErrorReport(&err),
                 );
                 return Err(err.into());
@@ -1631,6 +1749,46 @@ mod tests {
             reg.lookup("deb.debian.org", "debian", "b_2_amd64.deb"),
             Some(sha_b)
         );
+    }
+
+    /// Cleanup's uncached copy registers unless its `Release` contradicts it.
+    #[tokio::test]
+    async fn an_uncached_index_registers_unless_its_release_contradicts_it() {
+        use sha2::Digest as _;
+
+        const PATH: &str = "/debian/dists/sid/main/binary-amd64/Packages.gz";
+        let deb_sha = [0x5a; 32];
+        let body = bytes::Bytes::from(gzip(hello_packages(deb_sha).as_bytes()));
+        let mirror = structured_mirror("uncached.test", "debian");
+        for (label, listed, registered) in [
+            ("no Release", None, true),
+            ("matching", Some(sha2::Sha256::digest(&body).into()), true),
+            ("contradicting", Some([0; 32]), false),
+        ] {
+            let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
+            if let Some(digest) = listed {
+                reg.insert(
+                    "uncached.test",
+                    "debian",
+                    PATH.trim_start_matches('/'),
+                    digest,
+                );
+            }
+            ingest_packages_bytes(
+                &reg,
+                &mirror,
+                PATH,
+                PackagesCompression::Gz,
+                &body,
+                64 * 1024,
+            )
+            .await;
+            assert_eq!(
+                reg.lookup("uncached.test", "debian", "hello_1.0_amd64.deb"),
+                registered.then_some(deb_sha),
+                "{label}"
+            );
+        }
     }
 
     #[tokio::test]
