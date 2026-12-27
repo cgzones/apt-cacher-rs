@@ -2039,7 +2039,7 @@ mod tests {
             let delivery =
                 spawn_file_serve(&client, &writer, 7, 6, &barrier, local_client()).unwrap();
             drop(client);
-            let (file, ..) = writer.finish().await.unwrap().into_parts();
+            let file = writer.finish().await.unwrap().file;
             drop(barrier);
             assert!(
                 lifetime.upgrade().is_none(),
@@ -2090,7 +2090,7 @@ mod tests {
             .await
             .unwrap();
         barrier.ping();
-        let (.., lease) = writer.finish().await.unwrap().into_parts();
+        let lease = writer.finish().await.unwrap().lease;
         let _rename = barrier.begin_rename(lease);
         assert_demotion_suffix(delivery, peer).await;
     }
@@ -2690,7 +2690,7 @@ mod tests {
         };
         drop(client);
 
-        let (.., lease) = writer.finish().await.unwrap().into_parts();
+        let lease = writer.finish().await.unwrap().lease;
         let _rename = barrier.begin_rename(lease);
         let mut delivered = [0; 4];
         peer.read_exact(&mut delivered).await.unwrap();
@@ -2775,7 +2775,7 @@ mod tests {
         };
         drop(client);
 
-        let (.., lease) = writer.finish().await.unwrap().into_parts();
+        let lease = writer.finish().await.unwrap().lease;
         let _rename = barrier.begin_rename(lease);
         let mut delivered = [0; 4];
         peer.read_exact(&mut delivered).await.unwrap();
@@ -2973,11 +2973,7 @@ mod tests {
         view.flush_if_due().await.unwrap();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"first");
         assert_eq!(view.batch().pending, 6);
-        let (_file, _digest, _lease) = writer
-            .finish()
-            .await
-            .expect("drained pending pipe batch")
-            .into_parts();
+        let _drained = writer.finish().await.expect("drained pending pipe batch");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"firstsecond");
     }
 
@@ -2994,11 +2990,7 @@ mod tests {
         view.flush_if_due().await.unwrap();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"first");
         assert_eq!(view.batch().pending, 6);
-        let (_file, _digest, _lease) = writer
-            .finish()
-            .await
-            .expect("drained pending pipe batch")
-            .into_parts();
+        let _drained = writer.finish().await.expect("drained pending pipe batch");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"firstsecond");
     }
 
@@ -3016,7 +3008,7 @@ mod tests {
             .write_owned(Bytes::from_static(b"body"))
             .await
             .unwrap();
-        let (_file, digest, _lease) = writer.finish().await.expect("drained writer").into_parts();
+        let digest = writer.finish().await.expect("drained writer").digest;
         let digest = digest.unwrap();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"prefix-body");
         assert_eq!(digest.bytes, 11);
@@ -3036,11 +3028,11 @@ mod tests {
         view.buffer_mut().sink.buf.extend_from_slice(b"pending");
         view.buffer_mut().queue(7);
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"");
-        let (_file, digest, _lease) = writer
+        let digest = writer
             .finish()
             .await
             .expect("drained pending buffer")
-            .into_parts();
+            .digest;
         let digest = digest.expect("userspace digest");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"pending");
         assert_eq!(digest.bytes, 7);
@@ -3125,7 +3117,7 @@ mod tests {
             "batches landed from a non-zero cursor: {landed_mid_buffer}"
         );
 
-        let (_file, digest, _lease) = writer.finish().await.expect("drained writer").into_parts();
+        let digest = writer.finish().await.expect("drained writer").digest;
         let digest = digest.expect("a fresh userspace transfer streams a digest");
         let mut expected = prefix.to_vec();
         expected.extend_from_slice(&body);
@@ -3156,7 +3148,7 @@ mod tests {
             .write_owned(Bytes::from_static(b"body"))
             .await
             .unwrap();
-        let (_file, digest, _lease) = writer.finish().await.expect("drained writer").into_parts();
+        let digest = writer.finish().await.expect("drained writer").digest;
         assert!(digest.is_none(), "a suffix is not a whole-file digest");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"resume-prefix-body");
     }
@@ -3173,7 +3165,7 @@ mod tests {
             .await
             .unwrap();
         writer.write_owned(Bytes::from_static(b"")).await.unwrap();
-        let (_file, digest, _lease) = writer.finish().await.expect("drained writer").into_parts();
+        let digest = writer.finish().await.expect("drained writer").digest;
         let digest = digest.unwrap();
         assert_eq!(digest.bytes, 10);
         assert_eq!(
