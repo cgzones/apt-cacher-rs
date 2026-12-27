@@ -341,17 +341,13 @@ pub(crate) enum ProbedSpace {
 }
 
 /// One `statvfs(3)` of the filesystem holding `path` through `slot`, waited
-/// for at most `limit`. Each caller needs a slot of its own and must
+/// for at most [`CHECK_TIMEOUT`]. Each caller needs a slot of its own and must
 /// coalesce its concurrent requests (a memo lock held across this call):
 /// otherwise an ordinary probe in flight reads as `StillBlocked`.
-pub(crate) async fn probe_filesystem_space(
-    slot: &'static ProbeSlot,
-    limit: Duration,
-    path: &Path,
-) -> ProbedSpace {
+pub(crate) async fn probe_filesystem_space(slot: &'static ProbeSlot, path: &Path) -> ProbedSpace {
     let owned = path.to_path_buf();
     match slot
-        .run(limit, move || nix::sys::statvfs::statvfs(&owned))
+        .run(CHECK_TIMEOUT, move || nix::sys::statvfs::statvfs(&owned))
         .await
     {
         Bounded::Done(result) => ProbedSpace::Measured(fs_space_from(path, Ok(result))),
@@ -366,7 +362,6 @@ pub(crate) async fn probe_filesystem_space(
 /// setting.
 async fn probe_filesystem(
     slot: &'static ProbeSlot,
-    limit: Duration,
     cache_dir: &Path,
     min_free: Option<NonZero<u64>>,
 ) -> (CheckResult, CheckResult) {
@@ -379,7 +374,7 @@ async fn probe_filesystem(
         };
         (disk_free, CheckResult::Pass)
     };
-    let space = match probe_filesystem_space(slot, limit, cache_dir).await {
+    let space = match probe_filesystem_space(slot, cache_dir).await {
         ProbedSpace::Measured(space) => space,
         ProbedSpace::TimedOut => return unmeasured(CheckResult::timed_out()),
         ProbedSpace::StillBlocked => return unmeasured(CheckResult::still_blocked()),
@@ -392,13 +387,9 @@ async fn probe_filesystem(
     (disk_free, check_inodes_free(space.and_then(|s| s.inodes)))
 }
 
-async fn check_cache_write(
-    slot: &'static ProbeSlot,
-    limit: Duration,
-    cache_dir: &Path,
-) -> CheckResult {
+async fn check_cache_write(slot: &'static ProbeSlot, cache_dir: &Path) -> CheckResult {
     let probe = cache_dir.join(PROBE_FILENAME);
-    match slot.run(limit, move || probe_write(&probe)).await {
+    match slot.run(CHECK_TIMEOUT, move || probe_write(&probe)).await {
         Bounded::Done(Ok(())) => CheckResult::Pass,
         Bounded::Done(Err(err)) => CheckResult::Fail(format!("{}", ErrorReport(&err))),
         Bounded::Lost(err) => CheckResult::Fail(format!("probe task lost: {}", ErrorReport(&err))),
@@ -474,8 +465,8 @@ async fn run_healthcheck(
 ) -> HealthReport {
     let (database, cache_write, (disk_free, inodes_free)) = tokio::join!(
         check_database(),
-        check_cache_write(&WRITE_PROBE, CHECK_TIMEOUT, cache_dir),
-        probe_filesystem(&STATVFS_PROBE, CHECK_TIMEOUT, cache_dir, min_disk_free)
+        check_cache_write(&WRITE_PROBE, cache_dir),
+        probe_filesystem(&STATVFS_PROBE, cache_dir, min_disk_free)
     );
     let quota = check_quota(quota.current_size(), quota.quota_limit());
     HealthReport {
@@ -609,26 +600,17 @@ mod tests {
         }
     }
 
-    /// Each test passes a slot of its own, so tests running in one process
-    /// cannot find each other's job in flight.
-    async fn probe_fs(
-        slot: &'static ProbeSlot,
-        dir: &Path,
-        min_free: Option<NonZero<u64>>,
-    ) -> (CheckResult, CheckResult) {
-        probe_filesystem(slot, CHECK_TIMEOUT, dir, min_free).await
-    }
-
     #[tokio::test]
     async fn filesystem_probe_uses_real_statvfs() {
         static SLOT: ProbeSlot = ProbeSlot::new();
         let dir = tempfile::tempdir().expect("tempdir");
         // 1 byte of required headroom passes on any writable filesystem, and
         // a real filesystem is never within 1000 inodes of exhaustion here.
-        let (disk_free, inodes_free) = probe_fs(&SLOT, dir.path(), Some(nonzero!(1_u64))).await;
+        let (disk_free, inodes_free) =
+            probe_filesystem(&SLOT, dir.path(), Some(nonzero!(1_u64))).await;
         assert_eq!(disk_free, CheckResult::Pass);
         assert_eq!(inodes_free, CheckResult::Pass);
-        let (disk_free, inodes_free) = probe_fs(
+        let (disk_free, inodes_free) = probe_filesystem(
             &SLOT,
             &dir.path().join("nonexistent"),
             Some(nonzero!(1_u64)),
@@ -645,7 +627,7 @@ mod tests {
     async fn filesystem_probe_checks_inodes_without_configured_minimum() {
         static SLOT: ProbeSlot = ProbeSlot::new();
         let dir = tempfile::tempdir().expect("tempdir");
-        let (disk_free, inodes_free) = probe_fs(&SLOT, dir.path(), None).await;
+        let (disk_free, inodes_free) = probe_filesystem(&SLOT, dir.path(), None).await;
         assert_eq!(disk_free, CheckResult::Pass);
         assert_eq!(inodes_free, CheckResult::Pass);
     }
@@ -663,15 +645,11 @@ mod tests {
         }
     }
 
-    async fn write_probe(slot: &'static ProbeSlot, dir: &Path) -> CheckResult {
-        check_cache_write(slot, CHECK_TIMEOUT, dir).await
-    }
-
     #[tokio::test]
     async fn cache_write_probe_passes_and_cleans_up() {
         static SLOT: ProbeSlot = ProbeSlot::new();
         let dir = tempfile::tempdir().expect("tempdir");
-        let r = write_probe(&SLOT, dir.path()).await;
+        let r = check_cache_write(&SLOT, dir.path()).await;
         assert_eq!(r, CheckResult::Pass);
         assert!(
             !dir.path().join(PROBE_FILENAME).exists(),
@@ -684,7 +662,7 @@ mod tests {
         static SLOT: ProbeSlot = ProbeSlot::new();
         let dir = tempfile::tempdir().expect("tempdir");
         let gone = dir.path().join("nonexistent");
-        let r = write_probe(&SLOT, &gone).await;
+        let r = check_cache_write(&SLOT, &gone).await;
         assert!(matches!(r, CheckResult::Fail(_)), "unexpected: {r:?}");
     }
 
@@ -695,7 +673,7 @@ mod tests {
         let target = dir.path().join("target");
         std::fs::write(&target, b"x").expect("write target");
         std::os::unix::fs::symlink(&target, dir.path().join(PROBE_FILENAME)).expect("symlink");
-        let r = write_probe(&SLOT, dir.path()).await;
+        let r = check_cache_write(&SLOT, dir.path()).await;
         assert!(!r.ok(), "O_NOFOLLOW must refuse a planted symlink");
     }
 
@@ -706,7 +684,7 @@ mod tests {
         let fifo = dir.path().join(PROBE_FILENAME);
         nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
 
-        let without_reader = write_probe(&SLOT, dir.path()).await;
+        let without_reader = check_cache_write(&SLOT, dir.path()).await;
         assert!(
             matches!(&without_reader, CheckResult::Fail(detail) if detail.contains("No such device or address")),
             "a writer open of a reader-less FIFO must fail with ENXIO: {without_reader:?}"
@@ -716,7 +694,7 @@ mod tests {
             .read(true)
             .open(&fifo)
             .expect("open the FIFO's read end");
-        let with_reader = write_probe(&SLOT, dir.path()).await;
+        let with_reader = check_cache_write(&SLOT, dir.path()).await;
         assert!(
             matches!(&with_reader, CheckResult::Fail(detail) if detail.contains("is not a regular file")),
             "a FIFO with a reader must be refused by type: {with_reader:?}"
@@ -778,17 +756,17 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(
-            probe_fs(&SLOT, dir.path(), Some(nonzero!(1_u64))).await,
+            probe_filesystem(&SLOT, dir.path(), Some(nonzero!(1_u64))).await,
             (CheckResult::still_blocked(), CheckResult::Pass)
         );
         assert_eq!(
-            probe_fs(&SLOT, dir.path(), None).await,
+            probe_filesystem(&SLOT, dir.path(), None).await,
             (CheckResult::Pass, CheckResult::Pass)
         );
         release.send(()).expect("the blocked job is still waiting");
         wait_for_release(&SLOT).await;
         assert_eq!(
-            probe_fs(&SLOT, dir.path(), Some(nonzero!(1_u64))).await,
+            probe_filesystem(&SLOT, dir.path(), Some(nonzero!(1_u64))).await,
             (CheckResult::Pass, CheckResult::Pass)
         );
     }

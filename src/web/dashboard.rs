@@ -191,7 +191,7 @@ const DISK_FREE_TTL: coarsetime::Duration = coarsetime::Duration::from_secs(1);
 /// holds one blocking-pool thread, not one per dashboard load.
 async fn free_disk_bytes(cache_dir: &Path) -> Option<u64> {
     memoized_free_bytes(&DISK_FREE_MEMO, cache_dir, || {
-        probe_filesystem_space(&DISK_FREE_PROBE, CHECK_TIMEOUT, cache_dir)
+        probe_filesystem_space(&DISK_FREE_PROBE, cache_dir)
     })
     .await
 }
