@@ -200,7 +200,7 @@ pub(crate) enum ActiveDownloadStatus {
         meta: Arc<UpstreamMetadata>,
     },
     /// The download's file renamed into the cache, or the cached file an
-    /// upstream 304 confirmed (`InitBarrier::finished`).
+    /// upstream 304 confirmed (`InitBarrier::revalidated`).
     Finished {
         file: Arc<SharedCacheFile>,
         path: CachePath,

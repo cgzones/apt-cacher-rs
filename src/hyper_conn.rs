@@ -79,15 +79,15 @@ use crate::{
         CacheAccessFailure, CacheFile, PositionalReader, RegularCacheFile, count_cache_failure,
         hint_sequential_read,
     },
-    global_cache_quota, global_config, global_webif_hosts,
+    global_config, global_webif_hosts,
     guards::{Consequence, DownloadBarrier, InitBarrier, Settled, WriterLease},
     humanfmt::HumanFmt,
     hyper_transport::{TransportConnector, is_transport_error},
-    integrity::{FinishedCacheFile, note_cached_index_touch, note_release_revalidated},
+    integrity::{FinishedCacheFile, note_cached_index_touch},
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
-    partial_file::{ResumeLog, TargetMetadata, log_resume},
+    partial_file::{ResumeLog, log_resume},
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
     proxy_body::{ProxyCacheBody, full_body, quick_response, quick_response_closing},
@@ -1885,20 +1885,12 @@ async fn serve_new_file_worker(
 
     let (total_content_length, body_content_length, resume_offset) = match plan {
         DownloadPlan::NotModified(cached) => {
-            note_cached_index_touch(conn_details, req.uri().path(), &cache_path);
-            note_release_revalidated(conn_details, req.uri().path());
-            let (updated, renewal) = cache_metadata::revalidate(
-                conn_details.key(),
-                &cached,
+            let (settled, cached, updated) = ibarrier.revalidated(
+                conn_details,
+                cached,
                 &cache_path,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
-            renewal.record(conn_details);
-
-            // Joiners serve this very file under these validators.
-            let (cached, shared) = cached.into_shared();
-            let settled = ibarrier.finished(shared, cache_path.clone(), Arc::clone(&updated));
-
             return Ok((
                 settled,
                 serve_cached_file(
@@ -2007,14 +1999,8 @@ async fn serve_new_file_worker(
         "resume_offset ({resume_offset}) + body ({body_content_length}) must equal total ({total_content_length})"
     );
 
-    let reservation = match global_cache_quota()
-        .acquire(
-            &conn_details.client,
-            total_content_length,
-            prev_file_size,
-            ibarrier.partial().reserved_partial(),
-            &conn_details.cache_name,
-        )
+    let reservation = match ibarrier
+        .reserve(&conn_details.client, total_content_length, prev_file_size)
         .await
     {
         Ok(reservation) => reservation,
@@ -2039,29 +2025,16 @@ async fn serve_new_file_worker(
         "path construction must not contain absolute components"
     );
 
-    // A resumed `206` keeps the partial's validators it does not repeat
-    // (`inherit_resumed`); read them before `open` consumes the partial.
-    let upstream_metadata = Arc::new(
-        UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified)
-            .inherit_resumed(ibarrier.partial().resumed_validators()),
+    let metadata = ibarrier.partial().target_metadata(
+        UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
+        total_content_length,
     );
     let (_parts, body) = fwd_response.into_parts();
-    // Persist the validators (and the expected total, so a resume can detect
-    // an upstream change) early, so they survive an interrupted download.
-    // Only a permanent `.partial` is ever resumed; a volatile scratch file
-    // is removed on failure, so it skips the size.
-    let flavor = conn_details.cached_flavor();
-    let expected_size = match (flavor, total_content_length) {
-        (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
-        (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
-    };
-    let target_metadata = TargetMetadata {
-        validators: Arc::clone(&upstream_metadata),
-        expected_size,
-    };
     let (tbarrier, body) = ibarrier
         .open(reservation, async |partial| {
-            let target = partial.into_target(filename, Some(target_metadata)).await?;
+            let target = partial
+                .into_target(filename, Some(metadata.clone()))
+                .await?;
             Ok((target, body))
         })
         .await?;
@@ -2083,7 +2056,7 @@ async fn serve_new_file_worker(
 
     let outpath = CachePath::clone(&tbarrier.target().guard);
     let (settled, dbarrier, (outfile, lease)) =
-        tbarrier.download(total_content_length, upstream_metadata);
+        tbarrier.download(total_content_length, metadata.validators);
     let mut status = dbarrier.status();
     let serveable = spawn_download(&mut status, conn_details, || {
         let cd = conn_details.clone();
@@ -2106,7 +2079,7 @@ async fn serve_new_file_worker(
     // joins it. `splice/mod.rs` gates on the same `should_nudge`.
     if should_nudge(
         config,
-        flavor,
+        conn_details.cached_flavor(),
         || appstate.active_downloads.upstream_slots(),
         total_content_length.upper(),
     ) {

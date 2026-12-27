@@ -5,7 +5,7 @@
 //! predecessor, so a download is ended exactly once:
 //!
 //! - [`InitBarrier`] (registered, nothing fetched) holds the partial the
-//!   download may resume. It ends at a sink, [`InitBarrier::finished`] (the
+//!   download may resume. It ends at a sink, [`InitBarrier::revalidated`] (the
 //!   file on disk stays valid) or [`InitBarrier::decline`] (joiners answer
 //!   what the originator answered), or [`InitBarrier::open`]s the file.
 //! - [`TargetBarrier`] (file open, nothing written) holds that file and the
@@ -63,10 +63,11 @@ use crate::{
     },
     cache_metadata::{self, UpstreamMetadata},
     cache_paths::CachePath,
-    cache_quota::QuotaReservation,
+    cache_quota::{QuotaExceeded, QuotaReservation},
+    client_info::ClientInfo,
     error::ErrorReport,
-    fs_open::{CacheFile, SharedCacheFile},
-    global_verify_throttle,
+    fs_open::{CacheFile, RegularCacheFile},
+    global_cache_quota, global_verify_throttle,
     humanfmt::HumanFmt,
     integrity::{self, CommitError, RenamePlan},
     mirror_health::{self, MirrorFault},
@@ -376,6 +377,21 @@ impl InitBarrier {
         &self.partial
     }
 
+    /// Reserve the quota for a file of `total` bytes, a resumed prefix
+    /// included, that replaces a cached copy of `prev_file_size`.
+    pub(crate) async fn reserve(
+        &self,
+        client: &ClientInfo,
+        total: ContentLength,
+        prev_file_size: u64,
+    ) -> Result<QuotaReservation, QuotaExceeded> {
+        let cache_name = &self.registration.key().cache_name;
+        let partial = self.partial.reserved_partial();
+        global_cache_quota()
+            .acquire(client, total, prev_file_size, partial, cache_name)
+            .await
+    }
+
     /// Open the file the body is written into. `step` turns the partial into
     /// it ([`PartialDownload::into_target`]), along with whatever else may
     /// fail before the download starts. On a failure all that `step` owns is
@@ -413,16 +429,24 @@ impl InitBarrier {
         reported
     }
 
-    /// Finalise the entry without going through `Download`: an upstream 304
-    /// confirmed the cached `file`, which joiners serve under the `meta` the
-    /// originator revalidated it with.
-    pub(crate) fn finished(
+    /// End the entry without a download: an upstream 304 confirmed the `cached`
+    /// copy. Renews its freshness and its validators from `update`; joiners
+    /// serve this very file under them, as the caller does.
+    pub(crate) fn revalidated(
         self,
-        file: Arc<SharedCacheFile>,
-        path: CachePath,
-        meta: Arc<UpstreamMetadata>,
-    ) -> Settled {
-        self.settle(|status| status.finish_revalidated(file, path, meta))
+        conn_details: &ConnectionDetails,
+        cached: RegularCacheFile,
+        path: &CachePath,
+        update: UpstreamMetadata,
+    ) -> (Settled, RegularCacheFile, Arc<UpstreamMetadata>) {
+        integrity::note_cached_index_touch(conn_details, &self.raw_uri_path, path);
+        integrity::note_release_revalidated(conn_details, &self.raw_uri_path);
+        let (meta, renewal) = cache_metadata::revalidate(conn_details.key(), &cached, path, update);
+        renewal.record(conn_details);
+        let (cached, shared) = cached.into_shared();
+        let settled = self
+            .settle(|status| status.finish_revalidated(shared, path.clone(), Arc::clone(&meta)));
+        (settled, cached, meta)
     }
 
     /// End the entry without a download: the upstream answered with nothing

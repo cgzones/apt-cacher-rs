@@ -60,9 +60,9 @@ use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
 use crate::index_parser::HashAlgo;
-use crate::integrity::{self, note_cached_index_touch, note_release_revalidated};
+use crate::integrity;
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
-use crate::partial_file::{DownloadTarget, PartialDownload, ResumeLog, log_resume};
+use crate::partial_file::{PartialDownload, ResumeLog, log_resume};
 use crate::precise_instant::PreciseInstant;
 use crate::rate_checker::RateChecker;
 use crate::relay_limiter;
@@ -83,12 +83,12 @@ use crate::upstream_head::{
 use crate::{
     AppState,
     active_downloads::{Admission, Declined, StatusReader},
-    cache_metadata::{self, UpstreamMetadata, write_upstream_metadata},
+    cache_metadata::{self, UpstreamMetadata},
     cache_paths::CachePath,
     client_counter,
     content_type::{content_type_for_cached_file, warn_on_content_type_mismatch},
-    global_cache_quota, global_config, metrics, mirror_perf, static_assert, verify_throttle,
-    warn_once_or_debug, warn_once_or_info, warn_once_or_info_logged,
+    global_config, metrics, mirror_perf, static_assert, verify_throttle, warn_once_or_debug,
+    warn_once_or_info, warn_once_or_info_logged,
 };
 
 pub(crate) use upstream::UpstreamEndpoint;
@@ -154,11 +154,7 @@ async fn serve_volatile_304_via_sendfile(
     ibarrier: InitBarrier,
 ) -> Result<SpliceProxyOutcome, SpliceProxyError> {
     let StaleCopy { file, path } = stale;
-    let (updated, renewal) = cache_metadata::revalidate(conn_details.key(), &file, &path, update);
-    renewal.record(conn_details);
-    // Joiners serve this very file under these validators.
-    let (file, shared) = file.into_shared();
-    let _settled = ibarrier.finished(shared, path.clone(), Arc::clone(&updated));
+    let (_settled, file, updated) = ibarrier.revalidated(conn_details, file, &path, update);
 
     // The pre-touch metadata serves as well as a fresh stat: the head's
     // timestamps come from `cache_file_http_date`, which reads btime, and
@@ -309,7 +305,7 @@ struct HeadValidators {
 
 /// Reserve the cache quota and open the file the body is written into: the
 /// quota reservation, the download file per the barrier's partial, the
-/// validator xattrs (plus the expected size on a permanent file), and the
+/// validator xattrs (plus the expected size on a partial), and the
 /// transitions from the `InitBarrier` to the `DownloadBarrier`.
 ///
 /// `prev_file_size` is the size of the cached copy the commit replaces (the
@@ -358,15 +354,9 @@ async fn prepare_cache_target(
     // `dest_path` is pure path construction.
     let dest_path = conn_details.cache_file_path();
     let filename = Path::new(&conn_details.cache_name);
-    let partial = ibarrier.partial();
-    let reservation = match global_cache_quota()
-        .acquire(
-            &conn_details.client,
-            ContentLength::Exact(total_content_length),
-            prev_file_size,
-            partial.reserved_partial(),
-            &conn_details.cache_name,
-        )
+    let total = ContentLength::Exact(total_content_length);
+    let reservation = match ibarrier
+        .reserve(&conn_details.client, total, prev_file_size)
         .await
     {
         Ok(reservation) => reservation,
@@ -378,20 +368,20 @@ async fn prepare_cache_target(
         }
     };
 
-    // A resumed `206` keeps the partial's validators it does not repeat
-    // (`inherit_resumed`).
-    let download_meta = UpstreamMetadata::from_upstream(
-        upstream_resp.etag.as_deref(),
-        upstream_resp.last_modified.as_deref(),
-    )
-    .inherit_resumed(partial.resumed_validators());
-    let target_file = partial.target_file();
+    let partial = ibarrier.partial();
     let resume_offset = partial.offset();
+    let metadata = partial.target_metadata(
+        UpstreamMetadata::from_upstream(
+            upstream_resp.etag.as_deref(),
+            upstream_resp.last_modified.as_deref(),
+        ),
+        total,
+    );
     let (tbarrier, (last_modified, cache_time)) = ibarrier
         .open(reservation, async |partial| {
             let target = partial.into_target(filename, None).await?;
             let dates: (LastModified, HttpDate) = if let Some(value) =
-                download_meta.last_modified.as_ref()
+                metadata.validators.last_modified.as_ref()
             {
                 (value.clone(), value.time())
             } else {
@@ -410,7 +400,7 @@ async fn prepare_cache_target(
         .await
         .map_err(SpliceProxyError::ReportedBeforeHeader)?;
     let validators = HeadValidators {
-        etag: download_meta.etag.clone(),
+        etag: metadata.validators.etag.clone(),
         last_modified,
     };
     let Some(range_plan) = resolve_client_range(
@@ -427,22 +417,11 @@ async fn prepare_cache_target(
             .map_err(SpliceProxyError::client(phase_416))?;
         return Ok(None);
     };
-    // Persist the validators and the expected total early, so they survive
-    // an interrupted download for resume. Only a permanent `.partial` is ever
-    // resumed (`partial_file::prepare_partial_resume`, the size's one
-    // reader); a volatile scratch file is removed on failure, so it skips
-    // that write.
-    let expected_size = match conn_details.cached_flavor() {
-        CachedFlavor::Permanent => Some(total_content_length.get()),
-        CachedFlavor::Volatile => None,
-    };
-    let DownloadTarget { writer, guard, .. } = tbarrier.target();
-    write_upstream_metadata(writer, guard, &download_meta, expected_size, target_file);
-    let download_path = CachePath::clone(guard);
-    let (_settled, dbarrier, (download_file, lease)) = tbarrier.download(
-        ContentLength::Exact(total_content_length),
-        Arc::new(download_meta),
-    );
+    let target = tbarrier.target();
+    metadata.persist(target);
+    let download_path = CachePath::clone(&target.guard);
+    let (_settled, dbarrier, (download_file, lease)) =
+        tbarrier.download(total, metadata.validators);
 
     let writer = CacheWriter::new(
         download_file,
@@ -1109,8 +1088,6 @@ pub(crate) async fn splice_proxy(
 
     let (total_content_length, body_content_length, resume_offset) = match plan {
         DownloadPlan::NotModified(stale) => {
-            note_cached_index_touch(conn_details, upstream_path, &stale.path);
-            note_release_revalidated(conn_details, upstream_path);
             debug!(
                 "splice proxy: upstream returned 304 for {} from mirror {}, serving cached file",
                 conn_details.cache_name, conn_details.mirror

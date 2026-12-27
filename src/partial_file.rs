@@ -18,10 +18,12 @@
 //! strong upstream `ETag`. Appending beyond the recorded length makes the file
 //! ineligible until its writer syncs again.
 
-use std::{fmt, num::NonZero, ops::Deref, path::Path};
+use std::{fmt, num::NonZero, ops::Deref, path::Path, sync::Arc};
 
 use tracing::{debug, error, info, warn};
 
+#[cfg(feature = "splice")]
+use crate::cache_metadata::write_upstream_metadata;
 use crate::{
     cache_layout::{CacheEntryKey, CachedFlavor, ConnectionDetails},
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
@@ -40,16 +42,33 @@ use crate::{
     metrics,
     partial_claim::PartialClaim,
     transfer_error::CacheError,
-    upstream_head::{FetchMode, ResumeState},
+    upstream_head::{ContentLength, FetchMode, ResumeState},
     warn_once_or_info,
     xattr_helpers::{self, SyncedSize},
 };
 
-/// Validators to persist when Hyper acquires its output file. Splice waits
-/// for its range decision before writing the same attributes.
+/// The metadata of a download ([`PartialDownload::target_metadata`]),
+/// persisted on its file before the first byte, so that it survives an
+/// interruption: by [`PartialDownload::into_target`], or later by splice.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetMetadata {
-    pub(crate) validators: std::sync::Arc<UpstreamMetadata>,
-    pub(crate) expected_size: Option<u64>,
+    pub(crate) validators: Arc<UpstreamMetadata>,
+    expected_size: Option<u64>,
+    target: TargetFile,
+}
+
+impl TargetMetadata {
+    /// For splice, which changes no attribute before its range decision.
+    #[cfg(feature = "splice")]
+    pub(crate) fn persist(&self, target: &DownloadTarget) {
+        write_upstream_metadata(
+            &target.writer,
+            &target.guard,
+            &self.validators,
+            self.expected_size,
+            self.target,
+        );
+    }
 }
 
 /// Hand over a target file acquired in a blocking job, persisting `initial`
@@ -58,11 +77,11 @@ fn finish_target(
     file: std::fs::File,
     guard: DownloadPath,
     initial: Option<TargetMetadata>,
-    target: TargetFile,
 ) -> Result<DownloadTarget, CacheError> {
     if let Some(TargetMetadata {
         validators,
         expected_size,
+        target,
     }) = initial
         && xattr_helpers::xattr_supported()
     {
@@ -128,12 +147,29 @@ impl PartialDownload {
         Ok(())
     }
 
-    /// The validators the partial's first attempt stored, while the download
-    /// still resumes it, for [`UpstreamMetadata::inherit_resumed`].
-    pub(crate) fn resumed_validators(&self) -> Option<&UpstreamMetadata> {
-        match self {
-            Self::Resumable(ResumablePartial { stored, .. }) => Some(stored),
-            Self::Fresh(_) | Self::Scratch => None,
+    /// Settle the metadata of the download the upstream answered with, from
+    /// its checked validators and the whole file's length.
+    pub(crate) fn target_metadata(
+        &self,
+        upstream: UpstreamMetadata,
+        total: ContentLength,
+    ) -> TargetMetadata {
+        // Only a resumed partial can carry xattrs of an earlier attempt; the
+        // others are created with `O_EXCL`.
+        let (resumed, target) = match self {
+            Self::Resumable(ResumablePartial { stored, .. }) => (Some(stored), TargetFile::Resumed),
+            Self::Fresh(_) | Self::Scratch => (None, TargetFile::New),
+        };
+        // Lets a resume detect an upstream change; a scratch file is never
+        // resumed.
+        let expected_size = match (self, total) {
+            (Self::Resumable(_) | Self::Fresh(_), ContentLength::Exact(total)) => Some(total.get()),
+            (Self::Scratch, _) | (_, ContentLength::Unknown(_)) => None,
+        };
+        TargetMetadata {
+            validators: Arc::new(upstream.inherit_resumed(resumed)),
+            expected_size,
+            target,
         }
     }
 
@@ -174,16 +210,6 @@ impl PartialDownload {
             Self::Resumable(ResumablePartial { guard, offset, .. }) => guard
                 .claim()
                 .map(|claim| ReservedPartial::new(claim.clone(), offset.get())),
-        }
-    }
-
-    /// Only a resumed partial can carry xattrs of an earlier attempt; a
-    /// `Fresh` partial and a scratch file are created with `O_EXCL`.
-    #[cfg(feature = "splice")]
-    pub(crate) fn target_file(&self) -> TargetFile {
-        match self {
-            Self::Resumable(_) => TargetFile::Resumed,
-            Self::Fresh(_) | Self::Scratch => TargetFile::New,
         }
     }
 
@@ -231,7 +257,7 @@ impl PartialDownload {
                         format!("file has {nlink} hard links instead of one"),
                     ));
                 }
-                finish_target(file, guard, initial, TargetFile::Resumed)
+                finish_target(file, guard, initial)
             })
             .await
             .unwrap_or_else(|err| Err(job_failed("prepare partial resume", err))),
@@ -684,7 +710,7 @@ const PARTIAL_FILE_MODE: u32 = 0o640;
 #[derive(Debug)]
 pub(crate) struct DownloadTarget {
     pub(crate) writer: CacheFile,
-    pub(crate) reader: std::sync::Arc<SharedCacheFile>,
+    pub(crate) reader: Arc<SharedCacheFile>,
     pub(crate) guard: DownloadPath,
 }
 
@@ -728,7 +754,7 @@ pub(crate) async fn create_scratch_file(
             match create_exclusive(&path) {
                 Ok(file) => {
                     let guard = DownloadPath::scratch(path);
-                    return finish_target(file, guard, initial, TargetFile::New);
+                    return finish_target(file, guard, initial);
                 }
                 Err(err)
                     if err.kind() == tokio::io::ErrorKind::AlreadyExists && tries < MAX_RETRIES =>
@@ -901,7 +927,7 @@ async fn create_partial_file(
     tokio::task::spawn_blocking(move || {
         let mut guard = guard;
         let file = file_ops(&mut guard)?;
-        finish_target(file, guard, initial, TargetFile::New)
+        finish_target(file, guard, initial)
     })
     .await
     .unwrap_or_else(|err| Err(job_failed("create partial cache file", err)))
@@ -996,6 +1022,25 @@ mod tests {
             ResumeLog::SpliceProxy.lead("found").to_string(),
             "splice proxy: found"
         );
+    }
+
+    #[test]
+    fn only_a_resumable_download_persists_its_exact_total() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = partial_path(&dir);
+        let fresh = PartialDownload::Fresh(DownloadPath::keeping(
+            claim(&path),
+            CacheQuota::new(0, None),
+        ));
+        let exact = ContentLength::Exact(crate::nonzero!(4096));
+        for (partial, total, expected) in [
+            (&fresh, exact, Some(4096)),
+            (&fresh, ContentLength::Unknown(crate::nonzero!(4096)), None),
+            (&PartialDownload::Scratch, exact, None),
+        ] {
+            let metadata = partial.target_metadata(UpstreamMetadata::default(), total);
+            assert_eq!(metadata.expected_size, expected, "{total}");
+        }
     }
 
     #[tokio::test]
@@ -1716,12 +1761,18 @@ mod tests {
 
         let mut resume = prepare(&path).await.expect("the partial reopens");
         assert_resume_request(&resume, None);
+        let nothing_repeated = UpstreamMetadata::default();
+        let total = ContentLength::Exact(crate::nonzero!(4096));
         assert_eq!(
-            resume.resumed_validators(),
-            Some(&UpstreamMetadata::from_upstream(
-                Some("\"strong\""),
-                Some(stored_lm)
-            ))
+            resume.target_metadata(nothing_repeated.clone(), total),
+            TargetMetadata {
+                validators: Arc::new(UpstreamMetadata::from_upstream(
+                    Some("\"strong\""),
+                    Some(stored_lm)
+                )),
+                expected_size: Some(4096),
+                target: TargetFile::Resumed,
+            }
         );
 
         // A rejected resume (416 upstream) downgrades to a fresh download on
@@ -1733,8 +1784,12 @@ mod tests {
             "discard_resume yields Fresh"
         );
         assert_eq!(
-            resume.resumed_validators(),
-            None,
+            resume.target_metadata(nothing_repeated, total),
+            TargetMetadata {
+                validators: Arc::default(),
+                expected_size: Some(4096),
+                target: TargetFile::New,
+            },
             "a discarded partial's validators describe nothing the download serves"
         );
         assert!(!path.exists(), "the stale partial is unlinked");
