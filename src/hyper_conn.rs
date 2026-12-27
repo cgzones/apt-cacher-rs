@@ -2255,14 +2255,16 @@ async fn fetch_current_of(
             .await
             .map_err(RequestFailure::into_failure)?;
 
-    let mut content = Vec::new();
     match exchange.response.status() {
         StatusCode::OK => {}
         // Without validators sent, a 304 confirms nothing.
         StatusCode::NOT_MODIFIED if conditional => {
-            if cached.metadata().len() > max_bytes {
+            let size = cached.metadata().len();
+            if size > max_bytes {
                 return Err(too_large().into());
             }
+            // Each growth of the buffer would cost a blocking-pool round trip.
+            let mut content = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
             PositionalReader::new(cached, 0)
                 .take(max_bytes)
                 .read_to_end(&mut content)
@@ -2281,6 +2283,7 @@ async fn fetch_current_of(
         return Err(too_large().into());
     }
     let mut body = MaybeRated::new(body, RateChecker::from_config(config));
+    let mut content = Vec::new();
     while let Some(frame) = body.frame().await {
         if let Ok(chunk) = frame.map_err(rated_body_error)?.into_data() {
             metrics::BYTES_DOWNLOADED_UPSTREAM.increment_by(chunk.len() as u64);
