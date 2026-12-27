@@ -23,6 +23,7 @@ disallowed-methods = [
     { path = "std::result::Result::unwrap_unchecked", reason = "handle Err or document the invariant with expect" },
     { path = "std::result::Result::unwrap_err_unchecked", reason = "handle Ok or document the invariant with expect_err" },
     { path = "std::path::Path::display", reason = "format CachePath directly or use log_path() for borrowed filesystem paths" },
+    { path = "std::fs::Metadata::created", reason = "always fails on musl, where std does not use statx(2); use crate::statx::birth_time or birth_time_at" },
     { path = "std::fs::File::options", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "std::fs::OpenOptions::new", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },
     { path = "tokio::fs::File::options", reason = "cache-path opens must set O_NOFOLLOW", replacement = "crate::fs_open::nofollow_options" },

@@ -53,6 +53,7 @@ pub(crate) fn statx<P: ?Sized + NixPath>(
 /// always fails and the birth time costs a syscall of its own. Every reader
 /// goes through here or [`birth_time_at`]: a 304 may only move a cached
 /// file's mtime if the content date is read from the birth time everywhere.
+#[expect(clippy::disallowed_methods, reason = "glibc only")]
 pub(crate) fn birth_time(file: impl AsFd, metadata: &Metadata) -> io::Result<SystemTime> {
     if cfg!(target_env = "gnu") {
         metadata.created()
@@ -62,6 +63,7 @@ pub(crate) fn birth_time(file: impl AsFd, metadata: &Metadata) -> io::Result<Sys
 }
 
 /// [`birth_time`] of the file whose `lstat` by `path` is `metadata`.
+#[expect(clippy::disallowed_methods, reason = "glibc only")]
 pub(crate) fn birth_time_at(path: &Path, metadata: &Metadata) -> io::Result<SystemTime> {
     if cfg!(target_env = "gnu") {
         metadata.created()
@@ -145,6 +147,7 @@ mod tests {
     /// Runs the non-glibc path on glibc too, against `std`'s own statx.
     #[cfg(target_env = "gnu")]
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "glibc only")]
     fn statx_birth_time_matches_std() {
         let file = tempfile::NamedTempFile::new().expect("create temp file");
         let metadata = file.as_file().metadata().expect("stat");
