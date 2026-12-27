@@ -881,8 +881,10 @@ fn cleanup_does_not_register_an_index_its_release_contradicts() {
         refused("InRelease: upstream protocol failure: empty body"),
         "failed refetch"
     );
-    let asked = upstream.expect("republished").recorded_paths();
-    assert!(!asked.iter().any(|path| path == RELEASE), "{asked:?}");
+    let mut asked = upstream.expect("republished").recorded_paths();
+    asked.retain(|path| path == IN_RELEASE || path == RELEASE);
+    // By the client, then once by cleanup, whatever the index's format.
+    assert_eq!(asked, [IN_RELEASE, IN_RELEASE], "failed refetch");
 
     // Nothing was asked that a 304 could confirm.
     let outcome = cleanup_after_republishing("", RELEASE, |mock, server, _old, new| {

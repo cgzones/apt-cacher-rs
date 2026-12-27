@@ -348,7 +348,10 @@ mod via_hyper {
         name: Quoted<String>,
         appstate: &AppState,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {
-        if conn_details.resource_kind == ResourceKind::Packages && global_config().verify_checksums
+        // Once per cascade, which starts with `.xz`.
+        if compression == PackagesCompression::Xz
+            && conn_details.resource_kind == ResourceKind::Packages
+            && global_config().verify_checksums
         {
             refresh_release(&conn_details, uri.path(), appstate).await;
         }
