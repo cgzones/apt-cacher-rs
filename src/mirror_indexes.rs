@@ -242,13 +242,9 @@ pub(crate) fn assess(indexes: &MirrorIndexes) -> Option<IndexAge> {
 /// `debian/dists/bookworm-updates` is `bookworm-updates` for `debian`.
 #[must_use]
 fn distribution_of<'a>(mirror_path: &str, release_dir: &'a str) -> Option<&'a str> {
-    let below = if mirror_path.is_empty() {
-        release_dir
-    } else {
-        release_dir.strip_prefix(mirror_path)?.strip_prefix('/')?
-    };
-    below
-        .strip_prefix("dists/")
+    release_dir
+        .strip_prefix(mirror_path)?
+        .strip_prefix("/dists/")
         .filter(|distribution| !distribution.is_empty())
 }
 
@@ -336,7 +332,6 @@ mod tests {
             ),
             Some("bookworm-security/updates")
         );
-        assert_eq!(distribution_of("", "dists/noble"), Some("noble"));
         assert_eq!(distribution_of("debian", "debianx/dists/sid"), None);
         assert_eq!(distribution_of("debian", "debian/pool/sid"), None);
         assert_eq!(distribution_of("debian", "debian/dists/"), None);

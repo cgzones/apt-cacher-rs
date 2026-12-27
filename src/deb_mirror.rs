@@ -791,9 +791,6 @@ fn parse_flat_resource(path: &str) -> Option<ResourceFile<'_>> {
         );
         return None;
     };
-    if mirror_path.is_empty() {
-        return None;
-    }
 
     // By-hash: `<base>/by-hash/<ALGO>/<hex>`; the digest shape and algorithm
     // directory name are cross-checked. On structural mismatch fall through to
@@ -1136,9 +1133,6 @@ fn path_starts_with_segment(path: &str, prefix: &str) -> bool {
 /// sibling paths on that host (which may include `mirror_path` itself; self
 /// is filtered out by the segment-alignment check).
 ///
-/// The empty-`mirror_path` case denotes a host-root mirror that nests every
-/// other path on the host.
-///
 /// Sorted input lets the lookup skip directly to the prefix region via
 /// `partition_point`.  Within that region, lexicographic order can still
 /// interleave non-segment-aligned siblings (e.g. `debian-security` between
@@ -1147,13 +1141,6 @@ fn path_starts_with_segment(path: &str, prefix: &str) -> bool {
 /// only ends the scan, since entries sharing the byte prefix are contiguous.
 #[must_use]
 fn derive_nested_paths(mirror_path: &str, host_paths_sorted: &[&str]) -> Vec<String> {
-    if mirror_path.is_empty() {
-        return host_paths_sorted
-            .iter()
-            .filter(|p| !p.is_empty())
-            .map(|p| (*p).to_owned())
-            .collect();
-    }
     let start = host_paths_sorted.partition_point(|p| *p <= mirror_path);
     host_paths_sorted[start..]
         .iter()
@@ -1201,14 +1188,10 @@ pub(crate) fn nested_paths_per_row(mirrors: &[MirrorEntry]) -> Vec<Vec<String>> 
 
 /// The mirror-path equivalent of the directory `rel` (relative to the mirror
 /// directory of `mirror_path`), the `candidate` [`nested_mirror_relation`]
-/// matches: `<mirror_path>/<rel>`, or `rel` alone for a host-root mirror.
+/// matches: `<mirror_path>/<rel>`.
 #[must_use]
-pub(crate) fn mirror_relative_path<'a>(mirror_path: &str, rel: &'a str) -> Cow<'a, str> {
-    if mirror_path.is_empty() {
-        Cow::Borrowed(rel)
-    } else {
-        Cow::Owned(format!("{mirror_path}/{rel}"))
-    }
+pub(crate) fn mirror_relative_path(mirror_path: &str, rel: &str) -> String {
+    format!("{mirror_path}/{rel}")
 }
 
 /// How a directory found inside a mirror's tree relates to the mirrors
@@ -1262,14 +1245,11 @@ pub(crate) fn nested_mirror_relation(
 /// `api/packages/85/debian/pool/php-zts/main`
 ///   -> ("api/packages/85/debian", "pool/php-zts/main/")
 ///
-/// Returns `None` when there is no `/pool/` segment or no archive root before
-/// it, in which case strict reconciliation does not apply (issue #162 Phase 2).
+/// Returns `None` when there is no `/pool/` segment, in which case strict
+/// reconciliation does not apply (issue #162 Phase 2).
 #[must_use]
 pub(crate) fn flat_pool_archive_root(mirror_path: &str) -> Option<(&str, String)> {
     let (archive_root, pool_tail) = mirror_path.split_once("/pool/")?;
-    if archive_root.is_empty() {
-        return None;
-    }
     let pool_tail = pool_tail.trim_end_matches('/');
     let prefix = if pool_tail.is_empty() {
         "pool/".to_owned()
@@ -2952,12 +2932,6 @@ mod tests {
                     "debian/security",
                 ],
                 &["debian/foo", "debian/security"],
-            ),
-            // A host-root mirror nests every other path.
-            (
-                "",
-                &["", "debian", "debian/security"],
-                &["debian", "debian/security"],
             ),
             // Self is excluded.
             ("debian", &["debian"], &[]),

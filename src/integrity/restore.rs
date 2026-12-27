@@ -143,11 +143,7 @@ async fn ingest_cached_distribution(
 ) -> usize {
     let authority = mirror.format_authority();
     let mirror_path = mirror.path();
-    let release_dir = if mirror_path.is_empty() {
-        format!("dists/{distribution}")
-    } else {
-        format!("{mirror_path}/dists/{distribution}")
-    };
+    let release_dir = format!("{mirror_path}/dists/{distribution}");
     let mut restored = vec![false; scopes.len()];
     for attempt in 0..=DISTRIBUTION_RESTARTS {
         // Count evictions from before the read, including the loss of a
