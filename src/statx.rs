@@ -69,7 +69,7 @@ fn statx_birth_time(file: BorrowedFd<'_>) -> io::Result<SystemTime> {
     birth_time_of(&stat)
 }
 
-/// Fails if `path` no longer names the inode `metadata` describes: a rename
+/// `NotFound` if `path` no longer names the inode `metadata` describes: a rename
 /// keeps the birth time, so the replacement's can be older.
 fn statx_birth_time_at(path: &Path, metadata: &Metadata) -> io::Result<SystemTime> {
     let stat = statx_retry(
@@ -80,7 +80,10 @@ fn statx_birth_time_at(path: &Path, metadata: &Metadata) -> io::Result<SystemTim
     )?;
     let dev = makedev(stat.stx_dev_major.into(), stat.stx_dev_minor.into());
     if (dev, stat.stx_ino) != (metadata.dev(), metadata.ino()) {
-        return Err(io::Error::other("replaced since it was inspected"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "replaced since it was inspected",
+        ));
     }
     birth_time_of(&stat)
 }
@@ -165,7 +168,7 @@ mod tests {
         let other = tempfile::NamedTempFile::new().expect("create temp file");
         std::fs::rename(other.path(), listed.path()).expect("replace");
         let err = statx_birth_time_at(listed.path(), &metadata).expect_err("another inode");
-        assert_eq!(err.kind(), io::ErrorKind::Other, "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
     }
 
     #[test]

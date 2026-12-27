@@ -41,15 +41,20 @@ pub(super) enum Retention {
 }
 
 /// The reference time for the age-based sweep of a cached file: birthtime,
-/// falling back to mtime where no birthtime can be read.
-fn age_reference_time(meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
-    birth_time_at(path, meta).unwrap_or_else(|created_err| {
-        info_once!(
-            "Failed to get create timestamp for file {path}; falling back to the modify timestamp:  {}",
-            ErrorReport(&created_err)
-        );
-        mtime_of(meta)
-    })
+/// falling back to mtime where no birthtime can be read. `None` if the file is
+/// seen to be gone or replaced since `meta` was read.
+fn age_reference_time(meta: &std::fs::Metadata, path: &CachePath) -> Option<SystemTime> {
+    match birth_time_at(path, meta) {
+        Ok(created) => Some(created),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            info_once!(
+                "Failed to get create timestamp for file {path}; falling back to the modify timestamp:  {}",
+                ErrorReport(&err)
+            );
+            Some(mtime_of(meta))
+        }
+    }
 }
 
 /// Which age-based sweep a file is aged out by: each keeps its own log
@@ -73,17 +78,17 @@ impl AgeSweep {
     /// Only where the birthtime can be read: without it the touch is
     /// skipped (`Renewal::NoBirthTime`), both times are the unchanged mtime,
     /// and a revalidated index still ages from its last content change.
-    fn reference_time(self, meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
-        let created = age_reference_time(meta, path);
-        match self {
+    fn reference_time(self, meta: &std::fs::Metadata, path: &CachePath) -> Option<SystemTime> {
+        let created = age_reference_time(meta, path)?;
+        Some(match self {
             Self::Candidates => created,
             Self::Index => created.max(mtime_of(meta)),
-        }
+        })
     }
 
     /// Whether the regular file at `path` is at least `keep_span` old at
-    /// `now`, by [`Self::reference_time`]. A file with a future timestamp is
-    /// kept.
+    /// `now`, by [`Self::reference_time`]. A file with a future timestamp, or
+    /// seen to be gone or replaced since `meta` was read, is kept.
     fn is_due(
         self,
         path: &CachePath,
@@ -91,7 +96,10 @@ impl AgeSweep {
         keep_span: Duration,
         now: SystemTime,
     ) -> bool {
-        let created = self.reference_time(meta, path);
+        let Some(created) = self.reference_time(meta, path) else {
+            debug!("Cache entry {path} vanished or was replaced during the sweep; skipping it");
+            return false;
+        };
 
         match now.duration_since(created) {
             Ok(existing_for) if existing_for < keep_span => {
@@ -520,6 +528,30 @@ mod tests {
             Duration::from_hours(1),
             now,
         ));
+    }
+
+    /// On glibc the lstat carries the birthtime, so nothing looks again.
+    #[cfg(not(target_env = "gnu"))]
+    #[test]
+    fn a_candidate_replaced_since_its_stat_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hello_1.0_amd64.deb");
+        std::fs::write(&path, b"old").expect("write");
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        let is_due = || {
+            let later = SystemTime::now() + Duration::from_hours(24);
+            AgeSweep::Candidates.is_due(
+                &path.as_path().into(),
+                &meta,
+                Duration::from_hours(1),
+                later,
+            )
+        };
+        assert!(is_due());
+        let other = dir.path().join("other");
+        std::fs::write(&other, b"new").expect("write");
+        std::fs::rename(&other, &path).expect("replace");
+        assert!(!is_due());
     }
 
     /// The unlink racing a concurrent removal, after the lstat.
