@@ -169,7 +169,7 @@ const VERIFY_BATCH_SIZE: usize = 32;
 ///
 /// An unreadable or malformed index is an `Err` rather than a partial
 /// reduction: reconciling against a partial reference set would grace-sweep
-/// still-referenced debs. (`integrity::ingest_packages_file` deliberately
+/// still-referenced debs. (`integrity::register_packages` deliberately
 /// degrades instead.)
 pub(super) async fn reduce_file_list(
     index: FetchedPackages,
