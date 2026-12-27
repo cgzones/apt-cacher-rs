@@ -48,7 +48,7 @@ pub(crate) const MAX_UPSTREAM_READ_BUFFER: usize = 128 * 1024;
 
 /// Absolute ceiling (bytes) on the decompressed output of a `Packages` file,
 /// and so on a raw one, which cleanup buffers whole (a memfd in hyper builds,
-/// a `Vec` in hyper-less ones) for up to ten mirrors at once. Debian's largest,
+/// on the heap in hyper-less ones) for up to ten mirrors at once. Debian's largest,
 /// `main/binary-amd64/Packages`, decompresses to well under 100 MiB.
 pub(crate) const MAX_DECOMPRESSED_PACKAGES_SIZE: NonZero<u64> = nonzero!(256 * 1024 * 1024);
 
