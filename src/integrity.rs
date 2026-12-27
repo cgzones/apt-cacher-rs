@@ -43,7 +43,6 @@ pub(crate) use restore::ingest_cached_indexes;
 
 use std::borrow::Cow;
 use std::fs::Metadata;
-use std::num::NonZero;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -59,7 +58,7 @@ use crate::{
     http_range::HttpDate,
     index_parser::{self, ReleaseHeader, StanzaStream},
     ingest_ledger::{Claim, IngestLedger, Outcome, Unclaimed},
-    limits::{self, PackagesCompression},
+    limits::{self, PackagesBody, PackagesCompression},
     log_value::LogPathExt as _,
     mem_usage::Footprint,
     metrics,
@@ -310,15 +309,22 @@ async fn ingest_packages_bytes(
             });
         }
     }
-    let index = PackagesSource {
+    let index = PackagesBody {
         input: limits::PackagesInput::Bytes(body.clone()),
-        size: body.len() as u64,
+        len: body.len() as u64,
         compression,
-        name: name.clone(),
     };
     let registered = with_decode_permit(
         &PACKAGES_INGEST_PERMITS,
-        register_packages(registry, authority, mirror_path, index, buffer_size, None),
+        register_packages(
+            registry,
+            authority,
+            mirror_path,
+            index,
+            &name,
+            buffer_size,
+            None,
+        ),
     )
     .await;
     match registered {
@@ -697,7 +703,7 @@ async fn ingest_packages_file(
 ) -> Result<(), IngestError> {
     let owned_path = path.to_owned();
     let verified = vouched.map(|vouched| vouched.identity);
-    let (file, size, compression) = tokio::task::spawn_blocking(move || {
+    let index = tokio::task::spawn_blocking(move || {
         let (file, metadata) = match open_regular_index(&owned_path) {
             Err(err) if verified.is_some() && err.kind() == std::io::ErrorKind::NotFound => {
                 return Err(IngestError::ChangedSinceVerify);
@@ -713,34 +719,32 @@ async fn ingest_packages_file(
             Some(known) => known,
             None => sniff_packages_compression(&file)?,
         };
-        Ok((file, metadata.len(), compression))
+        Ok(PackagesBody {
+            input: limits::PackagesInput::File(file),
+            len: metadata.len(),
+            compression,
+        })
     })
     .await
     .map_err(std::io::Error::other)??;
-    let index = PackagesSource {
-        input: limits::PackagesInput::File(file),
-        size,
-        compression,
-        name: path.log_path().to_string(),
-    };
     let as_of = vouched.map(|vouched| vouched.stamp);
-    register_packages(registry, authority, mirror_path, index, buffer_size, as_of).await
-}
-
-/// A `Packages` index for [`register_packages`] to decode.
-struct PackagesSource {
-    input: limits::PackagesInput,
-    /// Bytes in `input`.
-    size: u64,
-    compression: PackagesCompression,
-    /// Names the index in log lines, delimiters included.
-    name: String,
+    register_packages(
+        registry,
+        authority,
+        mirror_path,
+        index,
+        &path.log_path(),
+        buffer_size,
+        as_of,
+    )
+    .await
 }
 
 /// Stream a (possibly compressed) `Packages` index and insert every
-/// `(Filename, SHA256)` pair into `registry`.
+/// `(Filename, SHA256)` pair into `registry`. `name` is the index in log
+/// lines, delimiters included.
 ///
-/// Guards against decompression bombs: [`crate::limits::decompressed_limit`]
+/// Guards against decompression bombs: [`PackagesBody::into_reader`]
 /// caps total decompressed output, and line length is capped at
 /// [`crate::limits::MAX_INDEX_LINE_LEN`]. What was read before a cap (or
 /// any other error) stays registered.
@@ -748,23 +752,12 @@ async fn register_packages(
     registry: &ChecksumRegistry,
     authority: &str,
     mirror_path: &str,
-    index: PackagesSource,
+    index: PackagesBody,
+    name: &(dyn std::fmt::Display + Sync),
     buffer_size: usize,
     as_of: Option<ReleaseStamp<'_>>,
 ) -> Result<(), IngestError> {
-    let PackagesSource {
-        input,
-        size,
-        compression,
-        name,
-    } = index;
-    limits::check_packages_file_size(compression, size)?;
-    let reader = limits::packages_reader(
-        input,
-        compression,
-        limits::decompressed_limit(NonZero::new(size)),
-        buffer_size,
-    );
+    let reader = index.into_reader(buffer_size)?;
 
     let mut stanzas = StanzaStream::new(
         reader,
@@ -959,6 +952,7 @@ mod tests {
         test_support::{events_during, gzip, structured_mirror},
     };
     use std::io::Write as _;
+    use std::num::NonZero;
     use std::path::PathBuf;
 
     fn assert_invalid_data(err: &IngestError) {

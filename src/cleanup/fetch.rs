@@ -25,7 +25,7 @@ use crate::{
     client_info::ClientInfo,
     deb_mirror::{Mirror, Origin, OriginFields},
     error::{ErrorReport, UpstreamFetchError},
-    limits::{PackagesCompression, PackagesInput},
+    limits::{PackagesBody, PackagesCompression},
     log_value::Quoted,
     precise_instant::PreciseInstant,
     transfer_error::Severity,
@@ -183,14 +183,10 @@ pub(crate) enum IndexAnswer<B> {
 /// A complete `Packages` index, buffered and ready to decode.
 #[derive(Debug)]
 pub(super) struct FetchedPackages {
-    pub(super) compression: PackagesCompression,
+    /// Hyper's memfd, rewound to offset 0, or the bridge's bytes.
+    pub(super) body: PackagesBody,
     /// Identifies the origin's index in the reduce's log lines.
     pub(super) name: Quoted<String>,
-    /// The whole index: hyper's memfd, rewound to offset 0, or the bridge's
-    /// bytes.
-    pub(super) input: PackagesInput,
-    /// Bytes in `input`; the size every cap is checked against.
-    pub(super) len: u64,
 }
 
 /// The leaf name, details and path of the requests for the `InRelease` and the
@@ -332,7 +328,9 @@ mod via_hyper {
         global_config,
         hyper_conn::{fetch_current, process_cache_request},
         integrity::ingest_fetched_release,
-        limits::{MAX_RELEASE_SIZE, PackagesCompression, PackagesInput, packages_file_cap},
+        limits::{
+            MAX_RELEASE_SIZE, PackagesBody, PackagesCompression, PackagesInput, packages_file_cap,
+        },
         proxy_body::ProxyCacheBody,
         transfer_error::DeliveryFailure,
     };
@@ -397,10 +395,12 @@ mod via_hyper {
         }
 
         Ok(IndexAnswer::Complete(FetchedPackages {
-            compression,
+            body: PackagesBody {
+                input: PackagesInput::File(file),
+                len,
+                compression,
+            },
             name,
-            input: PackagesInput::File(file),
-            len,
         }))
     }
 
@@ -604,7 +604,7 @@ mod via_bridge {
     use crate::{
         AppState,
         cache_layout::ConnectionDetails,
-        limits::{PackagesCompression, PackagesInput, packages_file_cap},
+        limits::{PackagesBody, PackagesCompression, PackagesInput, packages_file_cap},
         splice::cleanup_index_fetch,
     };
 
@@ -618,10 +618,12 @@ mod via_bridge {
         Ok(
             match cleanup_index_fetch(&conn_details, &uri, packages_file_cap(compression)).await? {
                 IndexAnswer::Complete(body) => IndexAnswer::Complete(FetchedPackages {
-                    compression,
+                    body: PackagesBody {
+                        len: body.len() as u64,
+                        input: PackagesInput::Bytes(body),
+                        compression,
+                    },
                     name,
-                    len: body.len() as u64,
-                    input: PackagesInput::Bytes(body),
                 }),
                 IndexAnswer::Status(status) => IndexAnswer::Status(status),
             },

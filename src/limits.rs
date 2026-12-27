@@ -309,7 +309,7 @@ pub(crate) fn check_packages_file_size(
 /// The effective decompressed-output ceiling for a `Packages` file of
 /// `compressed_size` bytes. `None` - an empty file - yields the absolute cap.
 #[must_use]
-pub(crate) fn decompressed_limit(compressed_size: Option<NonZero<u64>>) -> NonZero<u64> {
+fn decompressed_limit(compressed_size: Option<NonZero<u64>>) -> NonZero<u64> {
     match compressed_size {
         Some(size) => {
             MAX_DECOMPRESSED_PACKAGES_SIZE.min(size.saturating_mul(MAX_DECOMPRESSION_RATIO))
@@ -367,28 +367,50 @@ impl AsyncRead for InputReader {
     }
 }
 
-/// Wrap a `Packages` index in its decompression layer with the
-/// decompression-bomb guard applied, ready for [`read_line_capped`].
-///
-/// `limit` bounds the *decompressed* byte count (see [`decompressed_limit`]).
-/// A second [`LimitedReader`] below the decoder holds a `.gz`/`.xz` input to
-/// [`packages_file_cap`] as it is read: the callers check the size they stat
-/// first, and this layer holds the bytes actually read to the same bound,
-/// since a decoder does work per input byte that yields no output (xz's
-/// empty blocks), which no output cap sees.
-pub(crate) fn packages_reader(
-    input: PackagesInput,
-    compression: PackagesCompression,
-    limit: NonZero<u64>,
-    buffer_size: usize,
-) -> Box<dyn AsyncBufRead + Unpin + Send> {
-    let input_cap = packages_file_cap(compression);
-    wrap_packages(input, compression, limit, input_cap, buffer_size)
+/// A whole `Packages` index, ready to decode.
+#[derive(Debug)]
+pub(crate) struct PackagesBody {
+    pub(crate) input: PackagesInput,
+    /// Bytes in `input`; the size every cap is checked against.
+    pub(crate) len: u64,
+    pub(crate) compression: PackagesCompression,
 }
 
-/// [`packages_reader`] with the compressed-input cap as a parameter, so the
-/// tests can cross it without a 128 MiB fixture. Raw input has no
-/// compressed side; `limit` bounds it.
+impl PackagesBody {
+    /// Wrap the index in its decompression layer with the decompression-bomb
+    /// guards applied, ready for [`read_line_capped`]. Fails if `len` exceeds
+    /// [`packages_file_cap`].
+    ///
+    /// [`decompressed_limit`] bounds the *decompressed* byte count. A second
+    /// [`LimitedReader`] below the decoder holds the bytes actually read from
+    /// a `.gz`/`.xz` input to the cap `len` was checked against, since a
+    /// decoder does work per input byte that yields no output (xz's empty
+    /// blocks), which no output cap sees.
+    pub(crate) fn into_reader(
+        self,
+        buffer_size: usize,
+    ) -> io::Result<Box<dyn AsyncBufRead + Unpin + Send>> {
+        let Self {
+            input,
+            len,
+            compression,
+        } = self;
+        check_packages_file_size(compression, len)?;
+        let limit = decompressed_limit(NonZero::new(len));
+        let input_cap = packages_file_cap(compression);
+        Ok(wrap_packages(
+            input,
+            compression,
+            limit,
+            input_cap,
+            buffer_size,
+        ))
+    }
+}
+
+/// [`PackagesBody::into_reader`] with the caps as parameters, so the tests
+/// can cross them without a 128 MiB fixture. Raw input has no compressed
+/// side; `limit` bounds it.
 fn wrap_packages(
     input: PackagesInput,
     compression: PackagesCompression,
@@ -464,12 +486,12 @@ mod tests {
             let (observed_sibling, ()) = tokio::join! {
                 biased;
                 async {
-                    let mut reader = packages_reader(
-                        PackagesInput::Bytes(vec![b'x'; 512 * 1024].into()),
-                        PackagesCompression::Raw,
-                        MAX_DECOMPRESSED_PACKAGES_SIZE,
-                        1024,
-                    );
+                    let index = PackagesBody {
+                        input: PackagesInput::Bytes(vec![b'x'; 512 * 1024].into()),
+                        len: 512 * 1024,
+                        compression: PackagesCompression::Raw,
+                    };
+                    let mut reader = index.into_reader(1024).expect("below the cap");
                     loop {
                         let len = reader.fill_buf().await.expect("read memory index").len();
                         if len == 0 {

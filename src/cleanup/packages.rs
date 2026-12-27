@@ -1,6 +1,5 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::num::NonZero;
 
 use hashbrown::HashSet;
 use tracing::{debug, error, warn};
@@ -11,7 +10,7 @@ use crate::{
     deb_mirror::Mirror,
     error::ErrorReport,
     index_parser::{Digest, Stanza, StanzaStream, structured_lookup_key},
-    limits::{PackagesCompression, check_packages_file_size, decompressed_limit, packages_reader},
+    limits::PackagesCompression,
     log_value::Quoted,
     metrics,
     mirror_health::{self, MirrorFault},
@@ -180,18 +179,12 @@ pub(super) async fn reduce_file_list(
     debug_assert!(!file_list.is_empty(), "avoid unnecessary work");
 
     let FetchedPackages {
-        compression,
+        body,
         name: filename,
-        input,
-        len,
     } = index;
 
-    if let Err(source) = check_packages_file_size(compression, len) {
-        return Err(ReduceError::TooLarge { filename, source });
-    }
-
-    let Some(compressed_size) = NonZero::new(len) else {
-        return match compression {
+    if body.len == 0 {
+        return match body.compression {
             // A raw Packages file with zero stanzas is legal (e.g. a
             // freshly-created component with no published debs).
             PackagesCompression::Raw => Ok(()),
@@ -199,14 +192,12 @@ pub(super) async fn reduce_file_list(
                 Err(ReduceError::ZeroSizeCompressed { filename })
             }
         };
-    };
+    }
 
-    let reader = packages_reader(
-        input,
-        compression,
-        decompressed_limit(Some(compressed_size)),
-        buffer_size,
-    );
+    let reader = match body.into_reader(buffer_size) {
+        Ok(reader) => reader,
+        Err(source) => return Err(ReduceError::TooLarge { filename, source }),
+    };
 
     // `filename` is the synthetic index name, so name the mirror as well.
     let mut stanzas = StanzaStream::new(
@@ -253,7 +244,7 @@ mod tests {
     use super::*;
 
     use crate::{
-        limits::{MAX_COMPRESSED_PACKAGES_SIZE, MAX_INDEX_LINE_LEN, PackagesInput},
+        limits::{MAX_COMPRESSED_PACKAGES_SIZE, MAX_INDEX_LINE_LEN, PackagesBody, PackagesInput},
         test_support::{gzip, structured_mirror},
     };
 
@@ -264,10 +255,12 @@ mod tests {
     ) -> FetchedPackages {
         let len = file.metadata().expect("stat fixture").len();
         FetchedPackages {
-            compression,
+            body: PackagesBody {
+                input: PackagesInput::File(file),
+                len,
+                compression,
+            },
             name: Quoted(name.to_owned()),
-            input: PackagesInput::File(file),
-            len,
         }
     }
 
@@ -422,10 +415,12 @@ mod tests {
                 fetched(compression, file, "packages")
             }
             Via::Bytes => FetchedPackages {
-                compression,
+                body: PackagesBody {
+                    len: bytes.len() as u64,
+                    input: PackagesInput::Bytes(bytes.into()),
+                    compression,
+                },
                 name: Quoted("packages".to_owned()),
-                len: bytes.len() as u64,
-                input: PackagesInput::Bytes(bytes.into()),
             },
         }
     }
@@ -697,13 +692,13 @@ mod tests {
             // All zeroes (no xz header), so a decode attempt would fail as a
             // read instead.
             let mut oversized = index_via(via, PackagesCompression::Xz, Vec::new());
-            oversized.len = MAX_COMPRESSED_PACKAGES_SIZE.get() + 1;
-            match &mut oversized.input {
+            oversized.body.len = MAX_COMPRESSED_PACKAGES_SIZE.get() + 1;
+            match &mut oversized.body.input {
                 PackagesInput::File(file) => {
-                    file.set_len(oversized.len).expect("extend sparse");
+                    file.set_len(oversized.body.len).expect("extend sparse");
                 }
                 PackagesInput::Bytes(bytes) => {
-                    *bytes = vec![0; usize::try_from(oversized.len).expect("fits")].into();
+                    *bytes = vec![0; usize::try_from(oversized.body.len).expect("fits")].into();
                 }
             }
             let (result, left) = reduce_keys(oversized, root, &keys).await;
