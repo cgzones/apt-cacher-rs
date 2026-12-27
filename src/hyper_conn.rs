@@ -996,19 +996,28 @@ fn serve_cached_file(
     response
 }
 
-/// `req` is borrowed, not consumed: this call sits at the tail of
-/// [`serve_new_file_worker`], whose future is already close to
-/// `clippy::large_futures` (see its definition). Moving the request in would
-/// store it inline in that future -- measured at 864 bytes.
-#[must_use]
-async fn serve_downloading_file(
-    conn_details: ConnectionDetails,
-    req: &Request<Empty<()>>,
-    mut status: StatusReader,
-    role: Role,
-) -> Response<ProxyCacheBody> {
-    let joined = await_serveable(&mut status, &conn_details).await;
-    serve_joined(joined, conn_details, req, status, role)
+/// Spawn the task `download` makes, and return what its originator serves. The
+/// file is taken first: a tiny download can be over, and its file rejected,
+/// before the originator runs again.
+///
+/// Not `async`: joiners know of the download already, and an originator whose
+/// client left would drop it at an `.await`.
+fn spawn_download<F>(
+    status: &mut StatusReader,
+    conn_details: &ConnectionDetails,
+    download: impl FnOnce() -> F,
+) -> Result<Serveable, JoinFailure>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    use futures_util::FutureExt as _;
+
+    // Unconstrained, or it would yield where the task's budget is used up.
+    let serveable = tokio::task::unconstrained(await_serveable(status, conn_details))
+        .now_or_never()
+        .expect("the download has started");
+    tokio::task::spawn(download());
+    serveable
 }
 
 /// Answer a joiner from what [`await_serveable`] made of the download: its
@@ -2075,11 +2084,10 @@ async fn serve_new_file_worker(
     let outpath = CachePath::clone(&tbarrier.target().guard);
     let (settled, dbarrier, (outfile, lease)) =
         tbarrier.download(total_content_length, upstream_metadata);
-    let status = dbarrier.status();
-
-    {
+    let mut status = dbarrier.status();
+    let serveable = spawn_download(&mut status, conn_details, || {
         let cd = conn_details.clone();
-        tokio::task::spawn(async move {
+        async move {
             download_file(
                 &cd,
                 warn_on_override,
@@ -2090,8 +2098,8 @@ async fn serve_new_file_worker(
                 (upstream_request_sent, head_timing.head_at),
             )
             .await;
-        });
-    }
+        }
+    });
 
     // The parallel-download hack: hand the client a `Retry-After` nudge and
     // let the spawned `download_file` above finish on its own; the retry
@@ -2110,7 +2118,13 @@ async fn serve_new_file_worker(
 
     Ok((
         settled,
-        serve_downloading_file(conn_details.clone(), req, status, Role::Originator).await,
+        serve_joined(
+            serveable,
+            conn_details.clone(),
+            req,
+            status,
+            Role::Originator,
+        ),
     ))
 }
 
@@ -2531,14 +2545,15 @@ async fn dispatch_client_request(
         #[cfg(feature = "sendfile")]
         Some(HandoffPlan::JoinDownload {
             conn_details,
-            status,
+            mut status,
         }) => {
             let req = strip_request_body(client, req);
             debug!(
                 "Serving file {} already in download from mirror {} for client {}...",
                 conn_details.cache_name, conn_details.mirror, conn_details.client
             );
-            return serve_downloading_file(conn_details, &req, status, Role::Joiner).await;
+            let joined = await_serveable(&mut status, &conn_details).await;
+            return serve_joined(joined, conn_details, &req, status, Role::Joiner);
         }
         #[cfg(all(feature = "sendfile", not(feature = "splice")))]
         Some(HandoffPlan::Passthrough(passthrough)) => {
@@ -3858,6 +3873,48 @@ mod tests {
             Role::Joiner,
         );
         (response.into_body(), writer)
+    }
+
+    /// The download is rejected as soon as it can run, and the originator's task
+    /// has no budget left, so it would yield at the first `.await`.
+    #[tokio::test]
+    async fn an_originator_serves_a_download_rejected_before_it_runs_again() {
+        use super::{Arc, CachePath, ContentLength, Serveable, UpstreamMetadata, spawn_download};
+        use crate::{
+            active_downloads::{AbortReason, ActiveDownloadStatus, StatusWriter},
+            nonzero,
+            test_support::connection_details,
+        };
+        use futures_util::FutureExt as _;
+        use std::task::Poll;
+        use tokio::task::coop::poll_proceed;
+
+        let (writer, mut status) = StatusWriter::unregistered(ActiveDownloadStatus::Download {
+            file: shared_cache_file(b"rejected"),
+            path: CachePath::from("tiny.deb"),
+            content_length: ContentLength::Exact(nonzero!(8)),
+            meta: Arc::new(UpstreamMetadata::default()),
+        });
+        let details = connection_details("tiny.deb");
+        let (ran, has_run) = tokio::sync::oneshot::channel();
+        let download = || {
+            assert!(writer.abort(AbortReason::Discarded {
+                checksum_mismatch: false,
+            }));
+            async move { ran.send(()).unwrap() }
+        };
+
+        let serveable = std::future::poll_fn(|cx| {
+            while let Poll::Ready(budget) = poll_proceed(cx) {
+                budget.made_progress();
+            }
+            Poll::Ready(())
+        })
+        .map(|()| spawn_download(&mut status, &details, download))
+        .await;
+
+        assert!(matches!(serveable, Ok(Serveable::InProgress { .. })));
+        has_run.await.expect("the download runs");
     }
 
     #[tokio::test]

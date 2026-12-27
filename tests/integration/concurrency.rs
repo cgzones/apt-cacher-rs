@@ -243,7 +243,7 @@ fn joining_client_range_on_downloading_file() {
 
     // Which backend answers is fixed at build time, not by timing: the
     // sendfile joiner (which `splice` builds on) honours a joiner's Range
-    // (206), while hyper's growing-file joiner (`serve_downloading_file`,
+    // (206), while hyper's growing-file joiner (`serve_unfinished_file`,
     // the `Channel` mechanism) ignores the client Range and streams the full
     // body (200).
     let status_b = resp_b.status();
