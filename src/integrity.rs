@@ -28,7 +28,8 @@
 //! cached, which a client whose lists are current never requests again.
 //! Cleanup's own fetches count too: a client updating by pdiff never
 //! requests a whole `Packages`. Hyper builds commit them, hyper-less ones
-//! call `ingest_uncached_index`.
+//! call `ingest_uncached_index` (and `ingest_uncached_release` when the
+//! registered `Release` is outdated).
 
 mod commit;
 mod registry;
@@ -220,18 +221,33 @@ pub(crate) fn note_cached_index_touch(
     }
 }
 
+/// An index that contradicted the registered `Release`.
+#[cfg(any(not(feature = "hyper"), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Contradicted {
+    digest: [u8; 32],
+    /// [`ChecksumRegistry::date_loss_count`] before the comparison.
+    date_losses: u64,
+}
+
 /// Register the digests of a `Packages` index cleanup fetched without caching
 /// it. Awaited rather than queued, so that `body` stays within the memory
 /// bound of cleanup's own buffering.
+///
+/// `refused` is an earlier refusal of the same `body`. After one, only a
+/// `Release` listing the index will do, and only while the scope keeps its
+/// `Release` dates: an eviction may have dropped the digest that contradicted
+/// the index, or the date that would hold off an older `Release`.
 #[cfg(not(feature = "hyper"))]
 pub(crate) async fn ingest_uncached_index(
     conn_details: &ConnectionDetails,
     raw_uri_path: &str,
     body: &bytes::Bytes,
-) {
+    refused: Option<Contradicted>,
+) -> Result<(), Contradicted> {
     let config = global_config();
     if !config.verify_checksums {
-        return;
+        return Ok(());
     }
     if let Some(IngestKind::Packages {
         compression: Some(compression),
@@ -247,9 +263,11 @@ pub(crate) async fn ingest_uncached_index(
             compression,
             body,
             config.buffer_size,
+            refused,
         )
-        .await;
+        .await?;
     }
+    Ok(())
 }
 
 /// [`ingest_uncached_index`] on a given registry. Like a commit, refuses an
@@ -262,25 +280,34 @@ async fn ingest_packages_bytes(
     compression: PackagesCompression,
     body: &bytes::Bytes,
     buffer_size: usize,
-) {
+    refused: Option<Contradicted>,
+) -> Result<(), Contradicted> {
     use sha2::Digest as _;
 
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     let name = format!("`{}`", raw_uri_path.escape_debug());
     let key = registry_path_from_uri(raw_uri_path);
-    if let Some(expected) = registry.lookup(authority, mirror_path, &key) {
+    let date_losses = registry.date_loss_count(authority, mirror_path);
+    let listed = registry.lookup(authority, mirror_path, &key);
+    if let Some(refused) = refused {
+        if listed != Some(refused.digest)
+            || registry.date_loss_count(authority, mirror_path) != refused.date_losses
+        {
+            return Err(refused);
+        }
+    } else if let Some(listed) = listed {
         let body = body.clone();
         let hashed =
             tokio::task::spawn_blocking(move || <[u8; 32]>::from(sha2::Sha256::digest(&body)));
         // Only runtime shutdown cancels the job.
         let Ok(digest) = hashed.await else {
-            return;
+            return Ok(());
         };
-        if digest != expected {
-            warn_once_or_debug!(
-                "Index {name} fetched by cleanup does not match the digest in the cached Release/InRelease of mirror {authority}/{mirror_path} (one of them is outdated); not registering its digests",
-            );
-            return;
+        if digest != listed {
+            return Err(Contradicted {
+                digest,
+                date_losses,
+            });
         }
     }
     let index = PackagesSource {
@@ -302,6 +329,31 @@ async fn ingest_packages_bytes(
             ErrorReport(&err)
         ),
     }
+    Ok(())
+}
+
+/// Register the `Packages` digests of a `Release`/`InRelease` cleanup fetched
+/// without caching it, unless a newer one is registered. Not recorded in
+/// `mirror_indexes`, which covers what clients are served.
+#[cfg(not(feature = "hyper"))]
+pub(crate) fn ingest_uncached_release(mirror: &Mirror, raw_uri_path: &str, body: &[u8]) {
+    let Some(release_dir) = release_dir_from_uri_path(raw_uri_path) else {
+        return;
+    };
+    let Ok(content) = str::from_utf8(body) else {
+        debug!(
+            "Not registering index `{}` for mirror {mirror}; it is not UTF-8",
+            raw_uri_path.escape_debug()
+        );
+        return;
+    };
+    insert_release(
+        global_checksum_registry(),
+        mirror.format_authority(),
+        mirror.path(),
+        &release_dir,
+        content,
+    );
 }
 
 /// The upstream answered a revalidation of a cached `Release`/`InRelease`
@@ -848,13 +900,36 @@ fn cached_release_header(content: &str) -> ReleaseHeader {
     header
 }
 
-/// Parse a `Release` / `InRelease` file and insert its `Packages*` entries
+/// Parse a `Release` / `InRelease` text and insert its `Packages*` entries
 /// (the only `Release`-listed resources the proxy verifies, layer C) into
 /// the registry. `release_dir` is the host-relative directory the file
 /// lives in; its entry paths are relative to it.
 ///
-/// An older `Date:` than the directory's registered one registers nothing
-/// and still returns `Ok`.
+/// An older `Date:` than the directory's registered one registers nothing.
+fn insert_release(
+    registry: &ChecksumRegistry,
+    authority: &str,
+    mirror_path: &str,
+    release_dir: &str,
+    content: &str,
+) -> ReleaseHeader {
+    let header = cached_release_header(content);
+    let dir = release_dir.trim_end_matches('/');
+    let slots: Vec<Slot> = index_parser::parse_release_checksums(content, |rel| {
+        let leaf = rel.rsplit_once('/').map_or(rel, |(_, leaf)| leaf);
+        PackagesCompression::from_filename(leaf).is_some()
+    })
+    .map(|(rel, digest)| Slot::index(dir, rel, digest))
+    .collect();
+    if !registry.insert_release(authority, mirror_path, release_dir, header.date, &slots) {
+        debug!(
+            "Not registering a Release/InRelease for mirror {authority}/{mirror_path}; a newer one of `{release_dir}` is already registered",
+        );
+    }
+    header
+}
+
+/// [`insert_release`] of a cached file; `Ok` also for a superseded one.
 ///
 /// Returns what the file said about its age for `mirror_indexes`, with the
 /// file's mtime as the time the mirror last served or confirmed it (a
@@ -867,20 +942,7 @@ async fn ingest_release_file(
     release_dir: &str,
 ) -> std::io::Result<DistributionIndex> {
     let (content, mtime) = read_release(path).await?;
-    let header = cached_release_header(&content);
-    let dir = release_dir.trim_end_matches('/');
-    let slots: Vec<Slot> = index_parser::parse_release_checksums(&content, |rel| {
-        let leaf = rel.rsplit_once('/').map_or(rel, |(_, leaf)| leaf);
-        PackagesCompression::from_filename(leaf).is_some()
-    })
-    .map(|(rel, digest)| Slot::index(dir, rel, digest))
-    .collect();
-    if !registry.insert_release(authority, mirror_path, release_dir, header.date, &slots) {
-        debug!(
-            "Not registering index {} for mirror {authority}/{mirror_path}; a newer Release/InRelease of `{release_dir}` is already registered",
-            path.log_path(),
-        );
-    }
+    let header = insert_release(registry, authority, mirror_path, release_dir, &content);
     Ok(DistributionIndex {
         header,
         // Truncated, not rounded up like a validator: `DistributionIndex::expired`
@@ -1760,10 +1822,24 @@ mod tests {
         let deb_sha = [0x5a; 32];
         let body = bytes::Bytes::from(gzip(hello_packages(deb_sha).as_bytes()));
         let mirror = structured_mirror("uncached.test", "debian");
-        for (label, listed, registered) in [
-            ("no Release", None, true),
-            ("matching", Some(sha2::Sha256::digest(&body).into()), true),
-            ("contradicting", Some([0; 32]), false),
+        let digest = <[u8; 32]>::from(sha2::Sha256::digest(&body));
+        let contradicted = Contradicted {
+            digest,
+            date_losses: 0,
+        };
+        let refused = Some(contradicted);
+        for (label, refused_before, listed, registered) in [
+            ("no Release", None, None, true),
+            ("matching", None, Some(digest), true),
+            ("contradicting", None, Some([0; 32]), false),
+            ("refused, now unlisted", refused, None, false),
+            ("refused, now matching", refused, Some(digest), true),
+            (
+                "refused, still contradicting",
+                refused,
+                Some([0; 32]),
+                false,
+            ),
         ] {
             let reg = ChecksumRegistry::new(NonZero::new(100).expect("non-zero"), Vec::new());
             if let Some(digest) = listed {
@@ -1774,21 +1850,71 @@ mod tests {
                     digest,
                 );
             }
-            ingest_packages_bytes(
+            let outcome = ingest_packages_bytes(
                 &reg,
                 &mirror,
                 PATH,
                 PackagesCompression::Gz,
                 &body,
                 64 * 1024,
+                refused_before,
             )
             .await;
+            let expected = if registered {
+                Ok(())
+            } else {
+                Err(contradicted)
+            };
+            assert_eq!(outcome, expected, "{label}");
             assert_eq!(
                 reg.lookup("uncached.test", "debian", "hello_1.0_amd64.deb"),
                 registered.then_some(deb_sha),
                 "{label}"
             );
         }
+    }
+
+    /// Once an eviction dropped the newer date, an older `Release` registers
+    /// again; it must not vouch for an index the newer one contradicted.
+    #[tokio::test]
+    async fn an_older_release_cannot_vouch_after_the_newer_date_was_evicted() {
+        use sha2::Digest as _;
+
+        const HOST: &str = "uncached-evicted.test";
+        const DIR: &str = "debian/dists/sid";
+        const PATH: &str = "/debian/dists/sid/main/binary-amd64/Packages";
+        let deb_sha = [0x5a; 32];
+        let body = bytes::Bytes::from(hello_packages(deb_sha));
+        let digest = sha2::Sha256::digest(&body).into();
+        let mirror = structured_mirror(HOST, "debian");
+        let reg = ChecksumRegistry::new(NonZero::new(2).expect("non-zero"), Vec::new());
+        let ingest = async |refused| {
+            let raw = PackagesCompression::Raw;
+            ingest_packages_bytes(&reg, &mirror, PATH, raw, &body, 64 * 1024, refused).await
+        };
+        let index = |digest| Slot::index(DIR, "main/binary-amd64/Packages", digest);
+
+        let newer = [
+            index([0; 32]),
+            Slot::index(DIR, "main/binary-arm64/Packages", [0; 32]),
+        ];
+        assert!(reg.insert_release(HOST, "debian", DIR, Some(200), &newer));
+        let refused = ingest(None).await.expect_err("contradicted");
+
+        reg.insert_packages(
+            "a.test",
+            "debian",
+            None,
+            &["a", "b"].map(|name| Slot::for_key(name, [1; 32])),
+        );
+        assert!(reg.insert_release(HOST, "debian", DIR, Some(100), &[index(digest)]));
+        assert_eq!(
+            reg.lookup(HOST, "debian", PATH.trim_start_matches('/')),
+            Some(digest),
+            "the older Release registered"
+        );
+        assert_eq!(ingest(Some(refused)).await, Err(refused));
+        assert_eq!(reg.lookup(HOST, "debian", "hello_1.0_amd64.deb"), None);
     }
 
     #[tokio::test]

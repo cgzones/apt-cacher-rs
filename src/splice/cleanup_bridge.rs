@@ -6,7 +6,7 @@
 //! An upstream fetch is a download like any other, so `max_object_size`
 //! bounds it below the buffering cap (`packages_file_cap`); a cached copy is
 //! bounded by the buffering cap alone. Neither path writes the cache, so an
-//! upstream copy registers its digests here ([`ingest_uncached_index`]).
+//! upstream copy registers its digests here ([`register_digests`]).
 
 use crate::cache_paths::CachePath;
 use std::{num::NonZero, time::SystemTime};
@@ -17,17 +17,18 @@ use tokio::io::AsyncReadExt as _;
 use tracing::{debug, error};
 
 use crate::cache_conditional::volatile_file_freshness;
-use crate::cache_layout::ConnectionDetails;
+use crate::cache_layout::{ConnectionDetails, ResourceKind, dists_release_cache_name};
 use crate::cleanup::{FetchFailure, IndexAnswer};
+use crate::deb_mirror::Origin;
 use crate::error::{ErrorReport, UpstreamFetchError};
 use crate::fs_open::{CacheAccessFailure, CacheFile, PositionalReader, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
-use crate::integrity::{ingest_uncached_index, note_cached_index_touch};
-use crate::limits::{VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
+use crate::integrity::{ingest_uncached_index, ingest_uncached_release, note_cached_index_touch};
+use crate::limits::{MAX_RELEASE_SIZE, VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
 use crate::log_once::Logged;
 use crate::transfer_error::UpstreamError;
 use crate::upstream_head::{BodyFraming, RejectGates, ResponseRejection};
-use crate::{global_config, metrics, warn_once_or_info};
+use crate::{global_config, metrics, warn_once_or_debug, warn_once_or_info};
 
 use super::acquire::{UpstreamExchange, request_index};
 
@@ -125,11 +126,69 @@ pub(crate) async fn cleanup_index_fetch(
             return Ok(CACHE_FAILURE);
         }
     }
-    let answer = cleanup_upstream_fetch(conn_details, uri, max_bytes).await?;
+    let upstream_path = uri
+        .path_and_query()
+        .map_or_else(|| uri.path(), PathAndQuery::as_str);
+    let answer = cleanup_upstream_fetch(conn_details, upstream_path, max_bytes).await?;
     if let IndexAnswer::Complete(body) = &answer {
-        ingest_uncached_index(conn_details, uri.path(), body).await;
+        register_digests(conn_details, uri.path(), body).await;
     }
     Ok(answer)
+}
+
+/// Register the digests of the `Packages` index `body` just fetched, unless
+/// the mirror's `Release` contradicts it.
+///
+/// The registered `Release` is that of the last client update and may be
+/// outdated, so an index contradicting it is judged by the current one,
+/// fetched here. `Release` is tried even after a 200 for `InRelease`, which
+/// may be an error page.
+async fn register_digests(conn_details: &ConnectionDetails, uri_path: &str, body: &Bytes) {
+    let Err(refused) = ingest_uncached_index(conn_details, uri_path, body, None).await else {
+        return;
+    };
+    let mirror = &conn_details.mirror;
+    // Cleanup's `ConnectionDetails` carry no origin fields.
+    let origin = Origin::from_path(
+        uri_path,
+        mirror.host().clone(),
+        mirror.port(),
+        &conn_details.client,
+    )
+    .expect("cleanup routed the path of a structured index before fetching it");
+    let distribution = &origin.fields.distribution;
+    let mut outcomes = Vec::with_capacity(2);
+    for leaf in ["InRelease", "Release"] {
+        let release_path = format!("/{}/dists/{distribution}/{leaf}", mirror.path());
+        let release_details = ConnectionDetails {
+            cache_name: dists_release_cache_name(distribution, leaf),
+            resource_kind: ResourceKind::Release,
+            ..conn_details.clone()
+        };
+        match cleanup_upstream_fetch(&release_details, &release_path, MAX_RELEASE_SIZE).await {
+            Ok(IndexAnswer::Complete(release)) => {
+                ingest_uncached_release(mirror, &release_path, &release);
+                if ingest_uncached_index(conn_details, uri_path, body, Some(refused))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                outcomes.push(format!("{leaf}: no usable match"));
+            }
+            Ok(IndexAnswer::Status(status)) => outcomes.push(format!("{leaf}: {status}")),
+            // Don't wait for a stalled mirror twice.
+            Err(failure) => {
+                outcomes.push(format!("{leaf}: {failure}"));
+                break;
+            }
+        }
+    }
+    warn_once_or_debug!(
+        "Not registering the digests of index {} fetched by cleanup from mirror {mirror}; it did not match the registered Release/InRelease, and refetching that did not help ({}). Downloads of packages only this index lists may stay unverified",
+        conn_details.cache_name,
+        outcomes.join(", ")
+    );
 }
 
 /// Refuse an upstream response as the serving paths do: counted, logged, and
@@ -155,13 +214,10 @@ fn upstream_failure(reported: &UpstreamError) -> FetchFailure {
 
 async fn cleanup_upstream_fetch(
     conn_details: &ConnectionDetails,
-    upstream_uri: &Uri,
+    upstream_path: &str,
     max_bytes: NonZero<u64>,
 ) -> Result<IndexAnswer<Bytes>, FetchFailure> {
     let mirror = &conn_details.mirror;
-    let upstream_path = upstream_uri
-        .path_and_query()
-        .map_or_else(|| upstream_uri.path(), PathAndQuery::as_str);
     let host_authority = mirror.format_authority();
     let exchange = match request_index(conn_details, upstream_path).await {
         Ok(v) => v,
