@@ -56,7 +56,12 @@ pub(super) fn rewrite_relay_headers(
     let conn_action = framing.client_action(requested_action, conn_version);
     let mut headers = [httparse::EMPTY_HEADER; MAX_UPSTREAM_HEADERS];
     let mut parsed = httparse::Response::new(&mut headers);
-    if parsed.parse(raw_headers).is_err() {
+    let reparsed = parsed.parse(raw_headers);
+    debug_assert!(
+        matches!(reparsed, Ok(httparse::Status::Complete(_))),
+        "`parse_upstream_response` accepted this head"
+    );
+    if reparsed.is_err() {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
             "failed to re-parse upstream headers for rewrite",
@@ -82,6 +87,7 @@ pub(super) fn rewrite_relay_headers(
         // Field values are opaque bytes: obs-text is permitted by RFC 9110.
         // Keep rejecting control bytes that could introduce a new field.
         if h.value.iter().any(|&b| b < 0x20 && b != b'\t' || b == 0x7f) {
+            debug_assert!(false, "httparse refuses control bytes in a value");
             return Err(std::io::Error::new(
                 ErrorKind::InvalidData,
                 "invalid control byte in header",
