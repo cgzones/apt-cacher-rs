@@ -314,7 +314,7 @@ pub(crate) async fn handle_sendfile_connection(
                         };
                         let (reclaimed, unread) = single.into_parts();
                         stream = reclaimed;
-                        buf = reassemble_unparsed(&unparsed, unread, pipelined);
+                        buf = reassemble_unparsed(client, &unparsed, unread, pipelined);
                         continue;
                     }
 
@@ -2288,12 +2288,26 @@ impl MaybePrependedStream {
 /// The connection's read buffer after a single-request handoff: what hyper
 /// read but did not parse, then the prepended bytes it never read, then the
 /// pipelined requests held back from it -- stream order. All but the last
-/// are empty unless hyper stopped short of the request it was given.
+/// are empty: hyper answered the request, so it consumed the whole head, and
+/// the stream holds nothing else.
 #[cfg(feature = "hyper")]
-fn reassemble_unparsed(unparsed: &[u8], unread: BytesMut, pipelined: BytesMut) -> BytesMut {
+fn reassemble_unparsed(
+    client: ClientInfo,
+    unparsed: &[u8],
+    unread: BytesMut,
+    pipelined: BytesMut,
+) -> BytesMut {
+    debug_assert!(
+        unparsed.is_empty() && unread.is_empty(),
+        "hyper consumed the request it answered"
+    );
     if unparsed.is_empty() && unread.is_empty() {
         return pipelined;
     }
+    warn_once_or_info!(
+        "hyper left {} bytes of an answered request from client {client}; reading them as the start of its next request",
+        unparsed.len() + unread.len()
+    );
     let mut buf = BytesMut::from(unparsed);
     buf.unsplit(unread);
     buf.unsplit(pipelined);
