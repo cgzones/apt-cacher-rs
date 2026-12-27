@@ -319,6 +319,10 @@ const LOG_BATCH_WINDOW: Duration = Duration::from_millis(1);
 /// Gathered lines are written out early beyond this size.
 const LOG_BATCH_BYTES: usize = 64 * 1024;
 
+/// How long the panic hook lets the log worker write before the process aborts
+/// and takes the gathered lines with it.
+const PANIC_LOG_GRACE: Duration = Duration::from_millis(50);
+
 /// Writes the lines the log worker drains between two flushes together, not
 /// with a `write(2)` each.
 #[derive(Debug)]
@@ -778,6 +782,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
     #[expect(clippy::print_stderr, reason = "print to stderr for panic hook")]
     std::panic::set_hook(Box::new(move |info| {
         error!("Panic: {info}");
+        // Before `eprintln!`: with a broken stderr that panics, which aborts.
+        if cfg!(panic = "abort") {
+            std::thread::sleep(PANIC_LOG_GRACE);
+        }
         eprintln!("{info}");
     }));
 
