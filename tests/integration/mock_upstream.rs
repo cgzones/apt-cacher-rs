@@ -489,8 +489,17 @@ fn fixed_reply(spec: ResponseSpec) -> impl Fn(&MockRequest, usize) -> Reply {
     move |_, _| Reply::Respond(spec.clone())
 }
 
-/// Path -> body table for [`MockUpstream::routes`].
-type RouteTable = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+/// Path -> answer table for [`MockUpstream::routes`].
+type RouteTable = Arc<Mutex<HashMap<String, Route>>>;
+
+#[derive(Clone)]
+enum Route {
+    Body(Vec<u8>),
+    /// A 304 to a request with `If-Modified-Since`, else the body.
+    Unmodified(Vec<u8>),
+    /// A 304 whatever the request.
+    Always304,
+}
 
 // ---------------------------------------------------------------------------
 // The handle
@@ -587,7 +596,21 @@ impl MockUpstream {
     /// Register (or replace) the body served for an exact request path by a
     /// [`Self::routes`] mock. Takes effect for the next request.
     pub(crate) fn route(&self, path: &str, body: &[u8]) {
-        self.routes.lock().insert(path.to_owned(), body.to_vec());
+        self.set_route(path, Route::Body(body.to_vec()));
+    }
+
+    /// [`Self::route`] answering 304 to a request with `If-Modified-Since`.
+    pub(crate) fn route_unmodified(&self, path: &str, body: &[u8]) {
+        self.set_route(path, Route::Unmodified(body.to_vec()));
+    }
+
+    /// [`Self::route`] answering 304 even to an unconditional request.
+    pub(crate) fn route_always_304(&self, path: &str) {
+        self.set_route(path, Route::Always304);
+    }
+
+    fn set_route(&self, path: &str, route: Route) {
+        self.routes.lock().insert(path.to_owned(), route);
     }
 
     fn new(addr: SocketAddr) -> Self {
@@ -712,9 +735,14 @@ impl MockUpstream {
         let routes = RouteTable::default();
         let table = Arc::clone(&routes);
         let mut this = Self::serve(move |req, _| {
-            let body = table.lock().get(req.path()).cloned();
-            let spec = match body {
-                Some(body) => ResponseSpec::new(200, body),
+            let route = table.lock().get(req.path()).cloned();
+            let not_modified = || ResponseSpec::new(304, Vec::new()).without_content_length();
+            let spec = match route {
+                Some(Route::Always304) => not_modified(),
+                Some(Route::Unmodified(_)) if req.header("if-modified-since").is_some() => {
+                    not_modified()
+                }
+                Some(Route::Body(body) | Route::Unmodified(body)) => ResponseSpec::new(200, body),
                 None => ResponseSpec::new(404, Vec::new()),
             };
             Reply::Linger(spec.header("Connection: close"))

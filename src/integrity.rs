@@ -28,8 +28,8 @@
 //! cached, which a client whose lists are current never requests again.
 //! Cleanup's own fetches count too: a client updating by pdiff never
 //! requests a whole `Packages`. Hyper builds commit them, hyper-less ones
-//! call `ingest_uncached_index` (and `ingest_uncached_release` when the
-//! registered `Release` is outdated).
+//! call `ingest_uncached_index`. The registered `Release` may be outdated by
+//! then, so cleanup refreshes it with [`ingest_fetched_release`].
 
 mod commit;
 mod registry;
@@ -335,8 +335,7 @@ async fn ingest_packages_bytes(
 /// Register the `Packages` digests of a `Release`/`InRelease` cleanup fetched
 /// without caching it, unless a newer one is registered. Not recorded in
 /// `mirror_indexes`, which covers what clients are served.
-#[cfg(not(feature = "hyper"))]
-pub(crate) fn ingest_uncached_release(mirror: &Mirror, raw_uri_path: &str, body: &[u8]) {
+pub(crate) fn ingest_fetched_release(mirror: &Mirror, raw_uri_path: &str, body: &[u8]) {
     let Some(release_dir) = release_dir_from_uri_path(raw_uri_path) else {
         return;
     };

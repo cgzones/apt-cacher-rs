@@ -121,7 +121,7 @@ impl CacheFile {
     /// Counts any other failed open and leaves reporting to the caller. A
     /// job cancelled by runtime shutdown is an error that counts nothing: no
     /// file operation failed.
-    #[cfg(any(test, all(feature = "splice", not(feature = "hyper"))))]
+    #[cfg(any(test, feature = "hyper", feature = "splice"))]
     pub(crate) async fn open_read(path: &Path) -> std::io::Result<Option<Self>> {
         let path = path.to_owned();
         match tokio::task::spawn_blocking(move || Self::open_read_inline(&path)).await? {

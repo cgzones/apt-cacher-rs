@@ -796,45 +796,82 @@ fn cleanup_registers_the_digests_a_pdiff_client_never_fetches() {
 }
 
 /// The registry's `Release` is the one of the last client update. When the
-/// mirror has published since, cleanup judges the index it fetched by the
-/// current one. (A hyper build rejects the index at commit.)
-#[cfg(all(feature = "splice", not(feature = "hyper")))]
+/// mirror has published since, cleanup judges the index it fetches by the
+/// current one.
 #[test]
 fn cleanup_registers_a_newer_index_the_current_release_lists() {
     const IN_RELEASE: &str = "/debian/dists/sid/InRelease";
     const RELEASE: &str = "/debian/dists/sid/Release";
     let verified = (true, None);
 
-    let outcome = cleanup_after_republishing("", IN_RELEASE, |mock, _old, new| {
+    let outcome = cleanup_after_republishing("", IN_RELEASE, |mock, _server, _old, new| {
         mock.route(IN_RELEASE, new.as_bytes());
     });
     assert_eq!(outcome, verified, "InRelease");
 
-    let outcome = cleanup_after_republishing("", RELEASE, |mock, _old, new| {
+    let outcome = cleanup_after_republishing("", RELEASE, |mock, _server, _old, new| {
         mock.route(RELEASE, new.as_bytes());
     });
     assert_eq!(outcome, verified, "only a Release");
 
-    let outcome = cleanup_after_republishing("", RELEASE, |mock, _old, new| {
+    let outcome = cleanup_after_republishing("", RELEASE, |mock, _server, _old, new| {
         mock.route(IN_RELEASE, b"<html>not found</html>");
         mock.route(RELEASE, new.as_bytes());
     });
     assert_eq!(outcome, verified, "error page for InRelease");
+
+    // What cleanup asked with: only hyper builds revalidate a cached copy.
+    let assert_asked_since = |mock: Option<MockUpstream>, date: &str| {
+        let requests = mock.expect("republished").recorded_requests();
+        let last = requests.iter().rfind(|req| req.is_get_of(IN_RELEASE));
+        let since = last.expect("requested").header("if-modified-since");
+        assert_eq!(since, cfg!(feature = "hyper").then_some(date));
+    };
+
+    // Cached but never registered, as when the ingest queue was full.
+    let mut upstream = None;
+    let outcome = cleanup_after_republishing("", RELEASE, |mock, server, _old, new| {
+        let cached = mock.cache_rel("debian/dists/sid_InRelease");
+        server.seed_stale_volatile(&cached, new.as_bytes());
+        mock.route_unmodified(IN_RELEASE, new.as_bytes());
+        upstream = Some(mock.clone());
+    });
+    assert_eq!(outcome, verified, "304 for an unregistered InRelease");
+    assert_asked_since(upstream, MOCK_LAST_MODIFIED);
+
+    // The date of the file at hand, not the one remembered for its name.
+    let own_date = "Sat, 19 Sep 2026 08:00:00 GMT";
+    let mut upstream = None;
+    let outcome = cleanup_after_republishing("", IN_RELEASE, |mock, server, _old, new| {
+        let cached = server
+            .cache_dir()
+            .join(mock.cache_rel("debian/dists/sid_InRelease"));
+        let key = "user.apt_cacher_rs.last_modified";
+        xattr::set(&cached, key, own_date.as_bytes()).expect("set Last-Modified xattr");
+        mock.route(IN_RELEASE, new.as_bytes());
+        upstream = Some(mock.clone());
+    });
+    assert_eq!(outcome, verified, "file with its own date");
+    assert_asked_since(upstream, own_date);
 }
 
 /// An index the current `Release` does not vouch for either is not
 /// registered, even once the registry no longer holds the contradicting digest.
-#[cfg(all(feature = "splice", not(feature = "hyper")))]
 #[test]
 fn cleanup_does_not_register_an_index_its_release_contradicts() {
     const IN_RELEASE: &str = "/debian/dists/sid/InRelease";
-    let refused = |outcomes: &str| (false, Some(outcomes.to_owned()));
+    const RELEASE: &str = "/debian/dists/sid/Release";
+    // A hyper build refuses at commit, with its own warning.
+    let refused = |outcomes: &str| {
+        let outcomes = (!cfg!(feature = "hyper")).then(|| outcomes.to_owned());
+        (false, outcomes)
+    };
     let contradicted = refused("InRelease: no usable match, Release: 404 Not Found");
 
-    let outcome = cleanup_after_republishing("", IN_RELEASE, |_mock, _old, _new| {});
+    let outcome = cleanup_after_republishing("", IN_RELEASE, |_mock, _server, _old, _new| {});
     assert_eq!(outcome, contradicted, "unchanged Release");
 
-    let outcome = cleanup_after_republishing("", IN_RELEASE, |mock, _old, _new| {
+    let outcome = cleanup_after_republishing("", IN_RELEASE, |mock, _server, _old, _new| {
         mock.route(IN_RELEASE, b"");
     });
     assert_eq!(
@@ -843,24 +880,49 @@ fn cleanup_does_not_register_an_index_its_release_contradicts() {
         "failed refetch"
     );
 
-    // The second entry evicts the first, the one contradicting the index.
-    let small = "verify_checksums_max_entries = 1";
-    let outcome = cleanup_after_republishing(small, IN_RELEASE, |mock, old, _new| {
-        let other = format!("{old} {} 1 main/binary-arm64/Packages\n", "11".repeat(32));
-        mock.route(IN_RELEASE, other.as_bytes());
+    // Nothing was asked that a 304 could confirm.
+    let outcome = cleanup_after_republishing("", RELEASE, |mock, server, _old, new| {
+        let cached = server.seed_cache(
+            &mock.cache_rel("debian/dists/sid_InRelease"),
+            new.as_bytes(),
+        );
+        xattr::remove(&cached, "user.apt_cacher_rs.last_modified").expect("remove xattr");
+        mock.route_always_304(IN_RELEASE);
     });
-    assert_eq!(outcome, contradicted, "evicted digest");
+    assert_eq!(
+        outcome,
+        refused("InRelease: 304 Not Modified, Release: no usable match"),
+        "unsolicited 304"
+    );
+
+    let one_slot = "max_upstream_downloads = 1";
+    let outcome = cleanup_after_republishing(one_slot, IN_RELEASE, |mock, _server, _old, _new| {
+        mock.route(IN_RELEASE, &vec![b'x'; 9 * 1024 * 1024]);
+    });
+    let oversized = "InRelease: upstream body limit: content-length exceeds the body buffering cap";
+    assert_eq!(outcome, refused(oversized), "oversized refetch");
+
+    // The second entry evicts the first, the one contradicting the index. (A
+    // hyper build's commit knows no digest then, as for any download.)
+    if cfg!(not(feature = "hyper")) {
+        let small = "verify_checksums_max_entries = 1";
+        let outcome = cleanup_after_republishing(small, IN_RELEASE, |mock, _server, old, _new| {
+            let other = format!("{old} {} 1 main/binary-arm64/Packages\n", "11".repeat(32));
+            mock.route(IN_RELEASE, other.as_bytes());
+        });
+        assert_eq!(outcome, contradicted, "evicted digest");
+    }
 }
 
 /// Fetch `client_release` as a client, publish a new `Packages`, let `republish`
 /// (given the old `Release` text and one listing the new index) update the
 /// rest, and run a cleanup. Returns whether a `.deb` only the new index lists
-/// was then verified, and the refetch outcomes a refusal logged.
-#[cfg(all(feature = "splice", not(feature = "hyper")))]
+/// was then verified, and the refetch outcomes a refusal logged (hyper-less
+/// builds).
 fn cleanup_after_republishing(
     config: &str,
     client_release: &str,
-    republish: impl FnOnce(&MockUpstream, &str, &str),
+    republish: impl FnOnce(&MockUpstream, &TestServer, &str, &str),
 ) -> (bool, Option<String>) {
     let stanza = |deb_name: &str, body: &[u8]| {
         format!(
@@ -898,15 +960,35 @@ fn cleanup_after_republishing(
     assert_served(&server, mock.url(&by_hash), empty);
     assert_served(&server, mock.url(client_release), old_release.as_bytes());
     server.expect_log_count("Index ingestion completed", 2, Duration::from_secs(15));
+    // An error page some client was served for the sibling file.
+    let (leaf, sibling) = if client_release.ends_with("/InRelease") {
+        ("InRelease", "Release")
+    } else {
+        ("Release", "InRelease")
+    };
+    let sibling_rel = mock.cache_rel(&format!("debian/dists/sid_{sibling}"));
+    server.seed_stale_volatile(&sibling_rel, b"<html>not found</html>");
     let kept_rel = mock.cache_rel("debian/kept_1_amd64.deb");
     server.seed_cache(&kept_rel, kept);
     // Something for the reconcile to report on.
     server.seed_cache(&mock.cache_rel("debian/unlisted_1_amd64.deb"), b"unlisted");
 
     mock.route(packages_path, new.as_bytes());
-    republish(&mock, &old_release, &new_release);
+    republish(&mock, &server, &old_release, &new_release);
     server.run_cleanup_after_flush(1);
+    // Besides the two before: the index was registered or refused.
+    server.expect_log_any_count(
+        &[
+            "Index ingestion completed",
+            "Checksum mismatch for sid_main",
+            "Not registering the digests of index",
+        ],
+        3,
+        Duration::from_secs(15),
+    );
     server.assert_cached(&kept_rel, kept);
+    let release_rel = mock.cache_rel(&format!("debian/dists/sid_{leaf}"));
+    server.assert_cached(&release_rel, old_release.as_bytes());
     // A refusal must not stop the reconcile.
     server.expect_log("unreferenced deb files for mirror", Duration::from_secs(5));
     let refusal = server.log_snapshot().iter().find_map(|line| {

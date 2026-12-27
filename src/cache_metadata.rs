@@ -123,6 +123,32 @@ impl UpstreamMetadata {
     }
 }
 
+/// The validators stored on `file` itself, and whether both reads succeeded.
+/// The store's entry for the same key can already describe a newer file that
+/// replaced this one.
+pub(crate) fn read_stored(file: &CacheFile, path: &Path) -> (UpstreamMetadata, bool) {
+    // One blocking section for both attributes.  The support check is
+    // repeated here, above `try_read`'s own: on a cache filesystem
+    // without xattrs, entering the section would cost a
+    // worker->blocking transition (and a multi-thread runtime) per cold
+    // resolve.
+    if !xattr_helpers::xattr_supported() {
+        return (UpstreamMetadata::default(), true);
+    }
+    let (etag, last_modified) = tokio::task::block_in_place(|| {
+        (
+            xattr_helpers::try_read::<ETag>(file, path),
+            xattr_helpers::try_read::<LastModified>(file, path),
+        )
+    });
+    let complete = etag.is_ok() && last_modified.is_ok();
+    let meta = UpstreamMetadata {
+        etag: etag.ok().flatten(),
+        last_modified: last_modified.ok().flatten(),
+    };
+    (meta, complete)
+}
+
 /// Persist a 304's validator updates before publishing the refreshed entry.
 /// Absent fields retain the values of the selected stored representation.
 pub(crate) fn revalidate(
@@ -495,37 +521,12 @@ impl CacheMetadataStore {
             return Arc::clone(entry);
         }
 
-        // One blocking section for both attributes.  The support check is
-        // repeated here, above `try_read`'s own: on a cache filesystem
-        // without xattrs, entering the section would cost a
-        // worker->blocking transition (and a multi-thread runtime) per cold
-        // resolve.
-        let (etag_res, last_modified_res) = if xattr_helpers::xattr_supported() {
-            tokio::task::block_in_place(|| {
-                (
-                    xattr_helpers::try_read::<ETag>(file, path),
-                    xattr_helpers::try_read::<LastModified>(file, path),
-                )
-            })
-        } else {
-            (Ok(None), Ok(None))
-        };
-
+        let (meta, complete) = read_stored(file, path);
+        let meta = Arc::new(meta);
         // A transient error is not negative-cached (module docs).
-        let (etag, last_modified) = match (etag_res, last_modified_res) {
-            (Ok(etag), Ok(last_modified)) => (etag, last_modified),
-            (etag_res, last_modified_res) => {
-                return Arc::new(UpstreamMetadata {
-                    etag: etag_res.ok().flatten(),
-                    last_modified: last_modified_res.ok().flatten(),
-                });
-            }
-        };
-
-        let meta = Arc::new(UpstreamMetadata {
-            etag,
-            last_modified,
-        });
+        if !complete {
+            return meta;
+        }
 
         // A concurrent `set` may have published while we were reading
         // xattrs, and what we read is then older than it.

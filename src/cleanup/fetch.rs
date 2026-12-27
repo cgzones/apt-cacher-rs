@@ -5,7 +5,8 @@
 //! - hyper builds call `hyper_conn::process_cache_request`, the real serving
 //!   path, and stream the body into a memfd. A complete body proves nothing
 //!   about the cache commit: the adapter never waits for it or reads the
-//!   final cache path.
+//!   final cache path. The commit refuses an index the registered `Release`
+//!   contradicts, so the mirror's current one is registered first.
 //! - hyper-less builds call `splice::cleanup_index_fetch`, which reads a fresh
 //!   cached copy or the uncached upstream body into memory.
 //!
@@ -20,7 +21,7 @@ use tracing::{debug, error};
 
 use crate::{
     AppState, Never,
-    cache_layout::{ConnectionDetails, ResourceKind, dists_cache_name},
+    cache_layout::{ConnectionDetails, ResourceKind, dists_cache_name, dists_release_cache_name},
     client_info::ClientInfo,
     deb_mirror::{Mirror, Origin, OriginFields},
     error::{ErrorReport, UpstreamFetchError},
@@ -192,6 +193,34 @@ pub(super) struct FetchedPackages {
     pub(super) len: u64,
 }
 
+/// The leaf name, details and path of the requests for the `InRelease` and the
+/// `Release` covering the structured index `conn_details` fetches from
+/// `index_path`.
+pub(crate) fn release_requests(
+    conn_details: &ConnectionDetails,
+    index_path: &str,
+) -> [(&'static str, ConnectionDetails, String); 2] {
+    let mirror = &conn_details.mirror;
+    // Cleanup's `ConnectionDetails` carry no origin fields.
+    let origin = Origin::from_path(
+        index_path,
+        mirror.host().clone(),
+        mirror.port(),
+        &conn_details.client,
+    )
+    .expect("`check_routed` accepted the path of a structured index");
+    let distribution = &origin.fields.distribution;
+    ["InRelease", "Release"].map(|leaf| {
+        let details = ConnectionDetails {
+            cache_name: dists_release_cache_name(distribution, leaf),
+            resource_kind: ResourceKind::Release,
+            ..conn_details.clone()
+        };
+        let path = format!("/{}/dists/{distribution}/{leaf}", mirror.path());
+        (leaf, details, path)
+    })
+}
+
 /// Fetch the index at `base_uri` + extension, trying `.xz`, `.gz`, raw in
 /// turn. A complete body wins. Only 404, 403 and 410 allow a retry. If
 /// all formats return one of these statuses, report any 403 in preference
@@ -295,13 +324,15 @@ mod via_hyper {
     use tokio::io::{AsyncWriteExt as _, BufWriter};
     use tracing::{debug, error};
 
-    use super::{FetchFailure, FetchedPackages, IndexAnswer, Quoted};
+    use super::{FetchFailure, FetchedPackages, IndexAnswer, Quoted, release_requests};
     use crate::{
         AppState,
-        cache_layout::ConnectionDetails,
+        cache_layout::{ConnectionDetails, ResourceKind},
         error::{ErrorReport, UpstreamFetchError},
-        hyper_conn::process_cache_request,
-        limits::{PackagesCompression, PackagesInput, packages_file_cap},
+        global_config,
+        hyper_conn::{fetch_current, process_cache_request},
+        integrity::ingest_fetched_release,
+        limits::{MAX_RELEASE_SIZE, PackagesCompression, PackagesInput, packages_file_cap},
         proxy_body::ProxyCacheBody,
         transfer_error::DeliveryFailure,
     };
@@ -317,6 +348,11 @@ mod via_hyper {
         name: Quoted<String>,
         appstate: &AppState,
     ) -> Result<IndexAnswer<FetchedPackages>, FetchFailure> {
+        if conn_details.resource_kind == ResourceKind::Packages && global_config().verify_checksums
+        {
+            refresh_release(&conn_details, uri.path(), appstate).await;
+        }
+
         let req = Request::get(uri)
             .body(Empty::new())
             .expect("Request should be valid");
@@ -363,6 +399,26 @@ mod via_hyper {
             input: PackagesInput::File(file),
             len,
         }))
+    }
+
+    /// Register the digests of the mirror's current `InRelease` and `Release`
+    /// covering the index at `index_path`.
+    ///
+    /// The registered ones date from the last client update, and the commit
+    /// would refuse an index published since. A file not cached is one no client
+    /// uses. Best effort: without a refresh, the commit judges by what is
+    /// registered.
+    async fn refresh_release(
+        conn_details: &ConnectionDetails,
+        index_path: &str,
+        appstate: &AppState,
+    ) {
+        for (_leaf, details, path) in release_requests(conn_details, index_path) {
+            let client = &appstate.https_client;
+            if let Some(body) = fetch_current(client, &details, &path, MAX_RELEASE_SIZE).await {
+                ingest_fetched_release(&details.mirror, &path, &body);
+            }
+        }
     }
 
     /// Why buffering a Packages response into its memfd failed.

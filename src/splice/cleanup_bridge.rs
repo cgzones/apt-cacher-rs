@@ -17,13 +17,12 @@ use tokio::io::AsyncReadExt as _;
 use tracing::{debug, error};
 
 use crate::cache_conditional::volatile_file_freshness;
-use crate::cache_layout::{ConnectionDetails, ResourceKind, dists_release_cache_name};
-use crate::cleanup::{FetchFailure, IndexAnswer};
-use crate::deb_mirror::Origin;
+use crate::cache_layout::ConnectionDetails;
+use crate::cleanup::{FetchFailure, IndexAnswer, release_requests};
 use crate::error::{ErrorReport, UpstreamFetchError};
 use crate::fs_open::{CacheAccessFailure, CacheFile, PositionalReader, hint_sequential_read};
 use crate::humanfmt::HumanFmt;
-use crate::integrity::{ingest_uncached_index, ingest_uncached_release, note_cached_index_touch};
+use crate::integrity::{ingest_fetched_release, ingest_uncached_index, note_cached_index_touch};
 use crate::limits::{MAX_RELEASE_SIZE, VOLATILE_CACHE_MAX_AGE, content_length_within_cap};
 use crate::log_once::Logged;
 use crate::transfer_error::UpstreamError;
@@ -148,26 +147,11 @@ async fn register_digests(conn_details: &ConnectionDetails, uri_path: &str, body
         return;
     };
     let mirror = &conn_details.mirror;
-    // Cleanup's `ConnectionDetails` carry no origin fields.
-    let origin = Origin::from_path(
-        uri_path,
-        mirror.host().clone(),
-        mirror.port(),
-        &conn_details.client,
-    )
-    .expect("cleanup routed the path of a structured index before fetching it");
-    let distribution = &origin.fields.distribution;
     let mut outcomes = Vec::with_capacity(2);
-    for leaf in ["InRelease", "Release"] {
-        let release_path = format!("/{}/dists/{distribution}/{leaf}", mirror.path());
-        let release_details = ConnectionDetails {
-            cache_name: dists_release_cache_name(distribution, leaf),
-            resource_kind: ResourceKind::Release,
-            ..conn_details.clone()
-        };
+    for (leaf, release_details, release_path) in release_requests(conn_details, uri_path) {
         match cleanup_upstream_fetch(&release_details, &release_path, MAX_RELEASE_SIZE).await {
             Ok(IndexAnswer::Complete(release)) => {
-                ingest_uncached_release(mirror, &release_path, &release);
+                ingest_fetched_release(mirror, &release_path, &release);
                 if ingest_uncached_index(conn_details, uri_path, body, Some(refused))
                     .await
                     .is_ok()

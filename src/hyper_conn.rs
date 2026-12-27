@@ -16,6 +16,7 @@ use std::{
     borrow::Cow,
     convert::Infallible,
     fmt,
+    num::NonZero,
     path::Path,
     sync::{
         Arc,
@@ -736,6 +737,13 @@ fn upstream_body_error(error: hyper::Error) -> UpstreamError {
     UpstreamError::transport("read upstream response body", error)
 }
 
+fn rated_body_error(error: RateCheckedBodyErr<hyper::Error>) -> UpstreamError {
+    match error {
+        RateCheckedBodyErr::RateTimeout(rate) => UpstreamError::rate(rate),
+        RateCheckedBodyErr::Inner(error) => upstream_body_error(error),
+    }
+}
+
 fn retain_relay_headers(headers: &mut http::HeaderMap) {
     // Keep the Connection values alive while retain mutates the map.
     let connections: Vec<_> = headers.get_all(CONNECTION).iter().cloned().collect();
@@ -1224,10 +1232,7 @@ async fn download_file_worker(
     barrier: &mut DownloadBarrier,
 ) -> Result<(PreciseInstant, FinishedCacheFile, WriterLease), DownloadFailure> {
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| match error {
-            RateCheckedBodyErr::RateTimeout(rate) => UpstreamError::rate(rate),
-            RateCheckedBodyErr::Inner(error) => upstream_body_error(error),
-        })?;
+        let frame = frame.map_err(rated_body_error)?;
         if let Ok(chunk) = frame.into_data() {
             let count = chunk.len() as u64;
             *bytes += count;
@@ -2156,6 +2161,119 @@ pub(crate) async fn process_cache_request(
             cache_access_failure()
         }
     }
+}
+
+/// The mirror's current version of a cached file, for cleanup's own use: the
+/// cached copy if the mirror confirms it. `None` if nothing is cached or the
+/// fetch fails (logged). Neither replaces the cached copy nor takes a download
+/// slot, which cleanup's next fetch may need.
+pub(crate) async fn fetch_current(
+    client: &HttpClient,
+    conn_details: &ConnectionDetails,
+    path: &str,
+    max_bytes: NonZero<u64>,
+) -> Option<Vec<u8>> {
+    let mirror = &conn_details.mirror;
+    let cache_path = conn_details.cache_file_path();
+    let cached = match CacheFile::open_read(&cache_path).await {
+        Ok(file) => file?.into_regular(&cache_path).ok()?,
+        Err(err) => {
+            error!(
+                "Cleanup failed to open cached file {cache_path}; not checking it for a newer version:  {}",
+                ErrorReport(&err)
+            );
+            return None;
+        }
+    };
+
+    match fetch_current_of(client, conn_details, path, max_bytes, cached, &cache_path).await {
+        Ok(content) => content,
+        Err(failure) => {
+            let context = format_args!(
+                "Cleanup failed to check {} from mirror {mirror} for a newer version; continuing without it",
+                conn_details.cache_name
+            );
+            if let DownloadFailure::Upstream(err) = failure {
+                let _reported = err.conclude(Some(mirror), |err| {
+                    warn_once_or_info_logged!("{context}:  {}", ErrorReport(err))
+                });
+            } else {
+                let _reported = failure.conclude(mirror, context);
+            }
+            None
+        }
+    }
+}
+
+/// [`fetch_current`] of the opened `cached`; `None` for an answer without
+/// content, such as a 404.
+async fn fetch_current_of(
+    client: &HttpClient,
+    conn_details: &ConnectionDetails,
+    path: &str,
+    max_bytes: NonZero<u64>,
+    cached: RegularCacheFile,
+    cache_path: &CachePath,
+) -> Result<Option<Vec<u8>>, DownloadFailure> {
+    let config = global_config();
+    let max_bytes = config
+        .max_object_size
+        .map_or(max_bytes, |cap| cap.min(max_bytes))
+        .get();
+    let too_large = || UpstreamError::body_limit(format!("body exceeds {max_bytes} bytes"));
+
+    let mirror = &conn_details.mirror;
+    let uri = Uri::try_from(format!("http://{}{path}", mirror.format_authority()))
+        .expect("the path of a routed request");
+    // Not the store's: a client may have replaced the file since it was
+    // opened, and a 304 must confirm the content read below.
+    let (validators, _complete) = cache_metadata::read_stored(cached.file(), cache_path);
+    let conditional = validators != UpstreamMetadata::default();
+    let mode = FetchMode::Revalidate(&validators);
+    let (exchange, _redirect) =
+        fetch_upstream(client, &uri, mode, mirror, &conn_details.cache_name)
+            .await
+            .map_err(RequestFailure::into_failure)?;
+
+    let mut content = Vec::new();
+    match exchange.response.status() {
+        StatusCode::OK => {}
+        // Without validators sent, a 304 confirms nothing.
+        StatusCode::NOT_MODIFIED if conditional => {
+            if cached.metadata().len() > max_bytes {
+                return Err(too_large().into());
+            }
+            PositionalReader::new(cached, 0)
+                .take(max_bytes)
+                .read_to_end(&mut content)
+                .await
+                .map_err(|err| CacheError::counted_io("read cache file", cache_path, err))?;
+            return Ok(Some(content));
+        }
+        status => {
+            debug!("Cleanup got no current version of {uri} ({status})");
+            return Ok(None);
+        }
+    }
+
+    let body = exchange.response.into_body();
+    if body.size_hint().lower() > max_bytes {
+        return Err(too_large().into());
+    }
+    let mut body = MaybeRated::new(body, RateChecker::from_config(config));
+    while let Some(frame) = body.frame().await {
+        if let Ok(chunk) = frame.map_err(rated_body_error)?.into_data() {
+            metrics::BYTES_DOWNLOADED_UPSTREAM.increment_by(chunk.len() as u64);
+            if (content.len() + chunk.len()) as u64 > max_bytes {
+                return Err(too_large().into());
+            }
+            content.extend_from_slice(&chunk);
+        }
+    }
+    if content.is_empty() {
+        return Err(UpstreamError::protocol("empty body").into());
+    }
+    Ok(Some(content))
 }
 
 /// A tunnel [`connect_response`] accepted. [`serve_client_connection`]

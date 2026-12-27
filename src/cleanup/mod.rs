@@ -11,7 +11,7 @@ mod verify;
 use engine::{UnitStats, run_mirror_units};
 // The hyper-less bridge (`splice/cleanup_bridge.rs`) answers in these.
 #[cfg(not(feature = "hyper"))]
-pub(crate) use fetch::{FetchFailure, IndexAnswer};
+pub(crate) use fetch::{FetchFailure, IndexAnswer, release_requests};
 use model::classify_mirror;
 // The registry's startup ingest trusts a cached index on the same check.
 pub(crate) use verify::{Verdict, verify_cache_file};
