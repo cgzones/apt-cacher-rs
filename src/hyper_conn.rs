@@ -793,7 +793,7 @@ fn serve_unfinished_file(
 ) -> Response<ProxyCacheBody> {
     let config = global_config();
 
-    let cache_info = CacheInfo::with_meta(file.metadata(), upstream_metadata);
+    let cache_info = CacheInfo::with_meta(&file, upstream_metadata);
 
     let content_type = content_type_for_cached_file(&conn_details.cache_name);
     let (tx, rx) = tokio::sync::mpsc::channel(64);

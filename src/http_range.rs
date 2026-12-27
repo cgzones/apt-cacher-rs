@@ -190,16 +190,18 @@ const AGE_OVERFLOW_VALUE: u64 = 1u64 << 31;
 /// The timestamp of when a cached file's content appeared in the cache: its
 /// creation time, as entries are replaced by rename-over.
 ///
-/// Filesystems without birth time fall back to the mtime, which is not
-/// stable: revalidation touches a volatile file's mtime, and a download whose
-/// upstream sent no `Last-Modified` hands its first client a date synthesized
-/// at open that later cache hits (seeing the last body write's mtime) do not
-/// reproduce. Then `If-Range` fails safe to a full 200 and
-/// `If-Modified-Since` costs one refetch. Accepted as a degradation of such
-/// filesystems, which startup only warns about.
+/// Without a birth time (`statx::birth_time`) it is the mtime, which is not
+/// stable: a download whose upstream sent no `Last-Modified` hands its first
+/// client a date synthesized at open that later cache hits (seeing the last
+/// body write's mtime) do not reproduce. Then `If-Range` fails safe to a
+/// full 200 and `If-Modified-Since` costs one refetch. Accepted as a
+/// degradation, which startup only warns about.
 #[must_use]
-pub(crate) fn cache_file_http_date(metadata: &std::fs::Metadata) -> HttpDate {
-    let st = metadata.created().unwrap_or_else(|_err| {
+pub(crate) fn cache_file_http_date(
+    metadata: &std::fs::Metadata,
+    birth_time: Option<SystemTime>,
+) -> HttpDate {
+    let st = birth_time.unwrap_or_else(|| {
         metadata
             .modified()
             .expect("Platform should support modification timestamps via setup check")
@@ -207,11 +209,12 @@ pub(crate) fn cache_file_http_date(metadata: &std::fs::Metadata) -> HttpDate {
     HttpDate::from(st)
 }
 
-/// The HTTP `Age` header value for a cached file: 0 if its timestamp is in
-/// the future (clock skew), saturating per RFC 9111 §5.1.
+/// The HTTP `Age` header value for a cached file with the content date
+/// `cache_date` ([`cache_file_http_date`]): 0 if that is in the future
+/// (clock skew), saturating per RFC 9111 §5.1.
 #[must_use]
-pub(crate) fn compute_age(metadata: &std::fs::Metadata) -> u32 {
-    let age = cache_file_http_date(metadata).elapsed_secs().unwrap_or(0);
+pub(crate) fn compute_age(cache_date: HttpDate) -> u32 {
+    let age = cache_date.elapsed_secs().unwrap_or(0);
     age.min(AGE_OVERFLOW_VALUE) as u32
 }
 

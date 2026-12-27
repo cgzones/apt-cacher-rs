@@ -2218,7 +2218,7 @@ async fn serve_unfinished_sendfile(
     // Joiner: use the in-flight metadata captured from the active-
     // downloads status (no xattr reads — the download file may still be
     // having its xattrs written concurrently).
-    let cache_info = CacheInfo::with_meta(file.metadata(), &status_meta);
+    let cache_info = CacheInfo::with_meta(&file, &status_meta);
 
     // Range handling uses the total upstream size (not the current partial
     // size on disk).

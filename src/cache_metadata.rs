@@ -134,7 +134,7 @@ pub(crate) fn revalidate(
 ) -> (Arc<UpstreamMetadata>, Renewal) {
     let file = cached.file();
     let xattrs = xattr_helpers::xattr_supported();
-    let has_birth_time = cached.metadata().created().is_ok();
+    let has_birth_time = cached.birth_time().is_some();
     let refresh = || {
         let stored = store().resolve(&key, file, path);
         let updated = Arc::new(UpstreamMetadata {

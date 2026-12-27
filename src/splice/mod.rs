@@ -71,6 +71,7 @@ use crate::response_head::{ResponseHead, WireBody};
 use crate::sendfile_conn::{
     SendfileResult, async_sendfile, serve_file_via_sendfile, write_all_to_stream_rated_counted,
 };
+use crate::statx::birth_time;
 use crate::tcp_cork_guard::CorkGuard;
 use crate::transfer_error::{
     CacheError, ClientError, DeliveryEnd, DeliveryFailure, DownloadFailure, EndsDelivery,
@@ -148,11 +149,11 @@ const VOLATILE_BODY_MAX: usize = 1024 * 1024;
 /// Serve a cached volatile file after an upstream `304 Not Modified`: refresh
 /// the freshness window, release the init barrier, then deliver the file with
 /// `sendfile(2)`. The file is the descriptor [`read_volatile_validators`]
-/// opened and stat-ed for the conditional request, so this opens and stats
-/// nothing (`StaleCopy` says why that is safe). A failed delivery is
-/// [`SpliceProxyOutcome::ClientLost`], so the connection closes instead of
-/// waiting for a next request the client, still owed the rest of this body,
-/// will never send.
+/// opened and stat-ed for the conditional request, so this opens nothing and
+/// takes no new size or mtime (`StaleCopy` says why that is safe). A failed
+/// delivery is [`SpliceProxyOutcome::ClientLost`], so the connection closes
+/// instead of waiting for a next request the client, still owed the rest of
+/// this body, will never send.
 async fn serve_volatile_304_via_sendfile(
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
@@ -424,7 +425,8 @@ async fn prepare_cache_target(
                     // on it): a validated upstream value needs nothing from the file.
                     let mdata =
                         regular_file_metadata_typed(&download_file, &guard, "stat download file")?;
-                    let file_date = cache_file_http_date(&mdata);
+                    let file_date =
+                        cache_file_http_date(&mdata, birth_time(&download_file, &mdata).ok());
                     (LastModified::from_date(file_date), file_date)
                 };
                 Ok((

@@ -282,21 +282,21 @@ impl CacheInfo {
             resolved = cache_metadata::store().resolve(key, cached.file(), file_path);
             &resolved
         };
-        Self::with_meta(cached.metadata(), meta)
+        Self::with_meta(cached, meta)
     }
 
     /// No xattr/cache lookup happens; a missing upstream `Last-Modified`
     /// falls back to the cache file's timestamp.
     #[must_use]
-    pub(crate) fn with_meta(metadata: &std::fs::Metadata, meta: &UpstreamMetadata) -> Self {
-        let cache_ts = cache_file_http_date(metadata);
+    pub(crate) fn with_meta(cached: &RegularCacheFile, meta: &UpstreamMetadata) -> Self {
+        let cache_ts = cache_file_http_date(cached.metadata(), cached.birth_time());
 
         let last_modified = meta
             .last_modified
             .clone()
             .unwrap_or_else(|| LastModified::from_date(cache_ts));
 
-        let age = compute_age(metadata);
+        let age = compute_age(cache_ts);
 
         Self {
             file_etag: meta.etag.clone(),
@@ -744,7 +744,7 @@ mod tests {
             .expect("reopen temp file")
             .into_regular(temp.path())
             .expect("regular file");
-        let metadata = file.metadata();
+        let expected = cache_file_http_date(file.metadata(), file.birth_time());
         let details = crate::test_support::connection_details("cached.deb");
         let info = CacheInfo::resolve(
             &file,
@@ -753,17 +753,20 @@ mod tests {
             Some(&UpstreamMetadata::default()),
         );
         assert!(info.file_etag.is_none());
-        assert_eq!(info.last_modified.time(), cache_file_http_date(metadata));
+        assert_eq!(info.last_modified.time(), expected);
     }
 
     #[test]
     fn with_meta_falls_back_to_the_file_timestamp() {
-        let file = tempfile::NamedTempFile::new().expect("create temp file");
-        let metadata = std::fs::metadata(file.path()).expect("stat temp file");
-        let expected = cache_file_http_date(&metadata);
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let file = CacheFile::open_read_inline(temp.path())
+            .expect("reopen temp file")
+            .into_regular(temp.path())
+            .expect("regular file");
+        let expected = cache_file_http_date(file.metadata(), file.birth_time());
 
         let info = CacheInfo::with_meta(
-            &metadata,
+            &file,
             &UpstreamMetadata {
                 etag: None,
                 last_modified: None,
@@ -776,12 +779,46 @@ mod tests {
         let raw = "Sun, 06 Nov 1994 08:49:37 +0000";
         let upstream = HttpDate::parse(raw).unwrap();
         let info = CacheInfo::with_meta(
-            &metadata,
+            &file,
             &UpstreamMetadata::from_upstream(Some(ETAG), Some(raw)),
         );
         assert_eq!(info.file_etag.as_deref(), Some(ETAG));
         assert_eq!(info.last_modified.time(), upstream);
         assert_eq!(info.last_modified.as_ref(), raw);
+    }
+
+    /// Renewing the freshness window must not change the dates clients see.
+    #[test]
+    fn the_content_date_ignores_a_moved_mtime() {
+        let temp = tempfile::NamedTempFile::new().expect("create temp file");
+        let open = || {
+            CacheFile::open_read_inline(temp.path())
+                .expect("reopen temp file")
+                .into_regular(temp.path())
+                .expect("regular file")
+        };
+        let day = Duration::from_hours(24);
+        let mtime = SystemTime::now() - day;
+        temp.as_file().set_modified(mtime).expect("backdate mtime");
+        let cached = open();
+        let Some(birth_time) = cached.birth_time() else {
+            // The fallback on such a filesystem.
+            let info = CacheInfo::with_meta(&cached, &UpstreamMetadata::default());
+            assert_eq!(info.last_modified.time(), HttpDate::from(mtime));
+            return;
+        };
+
+        for mtime in [mtime, SystemTime::now() + day] {
+            temp.as_file().set_modified(mtime).expect("move mtime");
+            let info = CacheInfo::with_meta(&open(), &UpstreamMetadata::default());
+            assert_eq!(info.last_modified.time(), HttpDate::from(birth_time));
+            assert!(info.age < 3600, "age {} follows the mtime", info.age);
+        }
+        assert_eq!(
+            cache_file_http_date(cached.metadata(), None),
+            HttpDate::from(mtime),
+            "without a birth time the mtime dates the content"
+        );
     }
 
     #[cfg(feature = "splice")]

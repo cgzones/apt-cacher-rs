@@ -9,7 +9,8 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use hashbrown::HashSet;
-use nix::{NixPath as _, errno::Errno, libc};
+use nix::fcntl::{AT_FDCWD, AtFlags};
+use nix::{errno::Errno, libc};
 use tracing::{debug, error, info, warn};
 use xattr::FileExt as _;
 
@@ -23,6 +24,7 @@ use crate::{
     global_config,
     log_value::LogPathExt as _,
     metrics,
+    statx::{birth_time, statx},
     xattr_helpers::disable_xattr_support,
 };
 
@@ -285,13 +287,6 @@ fn prepare_cache_dir(cache_dir: &Path) -> Result<CacheDirLock, SetupError> {
     // the `.apt-cacher-rs.tmp/` clearing — destructive to a live instance's partial downloads).
     let cache_lock = lock_cache_dir(cache_dir)?;
     mdata.modified().map_err(SetupError::NoMtimeSupport)?;
-    if let Err(err) = mdata.created() {
-        warn!(
-            "No file creation timestamp (btime) support on {}; volatile index files cannot have their freshness window refreshed and are revalidated upstream more often:  {}",
-            cache_dir.log_path(),
-            ErrorReport(&err)
-        );
-    }
 
     {
         // Probe the namespace the runtime uses (`user.apt_cacher_rs.*`): a
@@ -319,7 +314,18 @@ fn prepare_cache_dir(cache_dir: &Path) -> Result<CacheDirLock, SetupError> {
             .set_xattr(XATTR_PROBE, XATTR_PROBE_VALUE)
             .and_then(|()| xattr_probe_file.get_xattr(XATTR_PROBE))
             .and_then(|val| xattr_probe_file.remove_xattr(XATTR_PROBE).map(|()| val));
+        // On a cache file's descriptor, as the runtime reads it.
+        let btime_result = xattr_probe_file
+            .metadata()
+            .and_then(|mdata| birth_time(&xattr_probe_file, &mdata));
         drop(xattr_probe_file);
+        if let Err(err) = btime_result {
+            warn!(
+                "Failed to read file creation timestamps (btime) in {}; volatile index files cannot have their freshness window refreshed and are revalidated upstream more often:  {}",
+                cache_dir.log_path(),
+                ErrorReport(&err)
+            );
+        }
         if let Err(err) = std::fs::remove_file(&xattr_probe_path) {
             error!(
                 "Failed to remove extended attribute probe file {}; leaving it in the cache directory:  {}",
@@ -368,24 +374,8 @@ fn prepare_cache_dir(cache_dir: &Path) -> Result<CacheDirLock, SetupError> {
 }
 
 fn stat_mount_id(path: &Path) -> nix::Result<Option<u64>> {
-    path.with_nix_path(|path| {
-        let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        // SAFETY: the C string lives through the call and stat points to a
-        // writable statx-sized buffer. A successful call fills the result.
-        let result = unsafe {
-            libc::statx(
-                libc::AT_FDCWD,
-                path.as_ptr(),
-                libc::AT_NO_AUTOMOUNT,
-                libc::STATX_MNT_ID,
-                stat.as_mut_ptr(),
-            )
-        };
-        Errno::result(result)?;
-        // SAFETY: the buffer was zero-initialized and statx succeeded.
-        let stat = unsafe { stat.assume_init() };
-        Ok((stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id))
-    })?
+    let stat = statx(AT_FDCWD, path, AtFlags::AT_NO_AUTOMOUNT, libc::STATX_MNT_ID)?;
+    Ok((stat.stx_mask & libc::STATX_MNT_ID != 0).then_some(stat.stx_mnt_id))
 }
 
 /// Check the mount of the intended directory, or of its nearest existing

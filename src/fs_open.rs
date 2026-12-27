@@ -12,11 +12,13 @@
 use std::{
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
+    time::SystemTime,
 };
 
 use tracing::error;
 
+use crate::statx::birth_time;
 use crate::transfer_error::CacheError;
 use crate::volatile_metrics::Renewal;
 use crate::{
@@ -300,9 +302,9 @@ pub(crate) fn count_index_read_failure(err: &std::io::Error) -> bool {
 #[derive(Debug)]
 pub(crate) struct CacheAccessFailure(pub(crate) Logged);
 
-/// Inspect the open inode through std's birth-time-aware stat. Volatile
-/// entries with a birth time use it for the content date and mtime for freshness.
-/// Counts failures and leaves reporting to the caller.
+/// Inspect the open inode. Only on glibc does this stat carry the birth
+/// time, so read that through [`birth_time`]. Counts failures and leaves
+/// reporting to the caller.
 pub(crate) fn regular_file_metadata_typed(
     file: &CacheFile,
     path: &Path,
@@ -349,6 +351,8 @@ pub(crate) fn regular_metadata_blocking(
 pub(crate) struct RegularCacheFile {
     file: Handle,
     metadata: std::fs::Metadata,
+    /// Read on first use: it can cost a syscall ([`birth_time`]).
+    birth_time: OnceLock<Option<SystemTime>>,
 }
 
 #[derive(Debug)]
@@ -368,6 +372,7 @@ impl RegularCacheFile {
         Ok(Self {
             file: Handle::Shared(file),
             metadata,
+            birth_time: OnceLock::new(),
         })
     }
 
@@ -375,13 +380,12 @@ impl RegularCacheFile {
     /// for the originator that publishes a cached file it revalidated.
     #[must_use]
     pub(crate) fn into_shared(self) -> (Self, Arc<SharedCacheFile>) {
-        let Self { file, metadata } = self;
-        let shared = match file {
+        let shared = match self.file {
             Handle::Own(file) => SharedCacheFile::new(file),
             Handle::Shared(shared) => shared,
         };
         let file = Handle::Shared(Arc::clone(&shared));
-        (Self { file, metadata }, shared)
+        (Self { file, ..self }, shared)
     }
 
     #[must_use]
@@ -395,6 +399,16 @@ impl RegularCacheFile {
     #[must_use]
     pub(crate) fn metadata(&self) -> &std::fs::Metadata {
         &self.metadata
+    }
+
+    /// When the inode was created, which dates a volatile entry's content
+    /// while its mtime carries the freshness. `None` where no birth time can
+    /// be read.
+    #[must_use]
+    pub(crate) fn birth_time(&self) -> Option<SystemTime> {
+        *self
+            .birth_time
+            .get_or_init(|| birth_time(self.file(), &self.metadata).ok())
     }
 }
 
@@ -410,6 +424,7 @@ impl CacheFile {
         Ok(RegularCacheFile {
             file: Handle::Own(self),
             metadata,
+            birth_time: OnceLock::new(),
         })
     }
 
@@ -591,6 +606,7 @@ pub(crate) fn release_page_cache(file: impl AsFd, display_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::statx::birth_time_at;
 
     /// Two readers of one shared description, read in turns through small
     /// buffers from different offsets: each sees its own bytes in order, and
@@ -802,20 +818,17 @@ mod tests {
         std::fs::write(&path, b"0123456789").expect("write");
         let file = CacheFile::open_read_inline(&path).expect("open");
         let via_path = std::fs::metadata(&path).expect("path stat");
+        let expected = birth_time_at(&path, &via_path).ok();
         std::fs::remove_file(&path).expect("unlink open file");
 
         let cached = file.into_regular(&path).expect("regular file");
-        let meta = cached.metadata();
 
-        assert_eq!(meta.len(), 10);
-        // Compared against a path-based std stat (the same statx) so the
-        // check fails on a regression to fstat(2), which carries no btime,
-        // while staying green on a filesystem that reports none.
-        assert_eq!(
-            meta.created().is_ok(),
-            via_path.created().is_ok(),
-            "the stat must stay statx-backed; an fstat(2) loses btime"
-        );
+        assert_eq!(cached.metadata().len(), 10);
+        // Compared against a path-based read, so the check stays green on a
+        // filesystem that reports no birth time.
+        assert_eq!(cached.birth_time(), expected);
+        let (cached, _shared) = cached.into_shared();
+        assert_eq!(cached.birth_time(), expected);
     }
 
     #[test]

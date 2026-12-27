@@ -10,6 +10,7 @@ use crate::cache_walk::{AnomalyLevel, DirFailure, EntryKind, WalkContext, Walker
 use crate::deb_mirror::{Mirror, is_deb_package};
 use crate::error::ErrorReport;
 use crate::humanfmt::HumanFmt;
+use crate::statx::birth_time_at;
 use crate::{cache_metadata, cache_paths::CachePath, info_once, metrics, warn_once_or_info};
 
 use super::engine::UnitStats;
@@ -40,9 +41,9 @@ pub(super) enum Retention {
 }
 
 /// The reference time for the age-based sweep of a cached file: birthtime,
-/// falling back to mtime on filesystems without birthtime support.
+/// falling back to mtime where no birthtime can be read.
 fn age_reference_time(meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
-    meta.created().unwrap_or_else(|created_err| {
+    birth_time_at(path, meta).unwrap_or_else(|created_err| {
         info_once!(
             "Failed to get create timestamp for file {path}; falling back to the modify timestamp:  {}",
             ErrorReport(&created_err)
@@ -69,7 +70,7 @@ impl AgeSweep {
     /// Aged by birthtime alone, an index whose content has not changed for
     /// `keep_span` would be removed while it is still requested every day.
     ///
-    /// Only where the filesystem has birthtime: without it the touch is
+    /// Only where the birthtime can be read: without it the touch is
     /// skipped (`Renewal::NoBirthTime`), both times are the unchanged mtime,
     /// and a revalidated index still ages from its last content change.
     fn reference_time(self, meta: &std::fs::Metadata, path: &CachePath) -> SystemTime {
@@ -372,6 +373,7 @@ mod tests {
     use crate::config::WireHost;
     use crate::deb_mirror::{Mirror, MirrorKind};
     use crate::metrics;
+    use crate::statx::birth_time;
     use crate::test_support::{events_during, structured_mirror};
 
     fn test_mirror() -> Mirror {
@@ -497,6 +499,27 @@ mod tests {
         file.set_modified(now + Duration::from_hours(1))
             .expect("set mtime");
         assert!(reported());
+    }
+
+    /// Fails on musl if the birthtime is read through `Metadata::created`.
+    #[test]
+    fn a_candidate_is_aged_by_birthtime_not_mtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("hello_1.0_amd64.deb");
+        let file = std::fs::File::create(&path).expect("create");
+        let now = SystemTime::now();
+        file.set_modified(now - Duration::from_hours(24))
+            .expect("backdate mtime");
+        let meta = std::fs::symlink_metadata(&path).expect("stat");
+        if birth_time(&file, &meta).is_err() {
+            return; // no birthtime on this filesystem
+        }
+        assert!(!AgeSweep::Candidates.is_due(
+            &path.as_path().into(),
+            &meta,
+            Duration::from_hours(1),
+            now,
+        ));
     }
 
     /// The unlink racing a concurrent removal, after the lstat.

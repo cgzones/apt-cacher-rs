@@ -754,7 +754,7 @@ fn build_volatile_group(g: &mut Groups) {
             ("Volatile Fetch Joiners", "Misses that joined another download, including races after disk lookup. They do not revalidate upstream themselves.", &metrics::VOLATILE_JOINERS),
             ("Volatile Admission Refused", "Misses refused at the upstream-download cap. Together with originators and joiners, accounts for admitted/refused volatile misses; see max_upstream_downloads.", &metrics::VOLATILE_ADMISSION_REFUSED),
             ("Volatile Freshness Renewed", "Successful mtime refreshes after client-driven upstream 304 responses. New downloads are not renewals.", &metrics::VOLATILE_RENEWED),
-            ("Volatile Renewal Skipped (no birth time)", "304 responses that could not reset the freshness window because mtime is the only content-age timestamp. Immediate repeats may revalidate again; check filesystem birth-time support.", &metrics::VOLATILE_RENEWAL_NO_BTIME),
+            ("Volatile Renewal Skipped (no birth time)", "304 responses that could not reset the freshness window because the cached file's birth time could not be read, leaving mtime as the only content-age timestamp. Immediate repeats may revalidate again; the filesystem, kernel or a syscall filter may lack support, see the startup warning.", &metrics::VOLATILE_RENEWAL_NO_BTIME),
         ] {
             t.count_tip(label, tip, counter.get());
         }
