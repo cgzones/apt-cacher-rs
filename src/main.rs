@@ -341,7 +341,9 @@ impl<W: std::io::Write> std::io::Write for BatchedLogSink<W> {
         if self.batch.is_empty() {
             std::thread::sleep(LOG_BATCH_WINDOW);
         } else if self.batch.len() + buf.len() > LOG_BATCH_BYTES {
-            self.flush()?;
+            // Returning the error would lose this line too, and the log worker
+            // ignores it.
+            let _dropped = self.flush();
         }
         self.batch.extend_from_slice(buf);
         Ok(buf.len())
@@ -1023,9 +1025,12 @@ mod tests {
 
         sink.sink.broken = true;
         sink.flush().expect_err("sink is broken");
+        sink.write_all(&line).expect("batched");
+        let in_hand = vec![b'y'; line.len()];
+        sink.write_all(&in_hand)
+            .expect("only the full batch is lost");
         sink.sink.broken = false;
-        sink.write_all(b"later\n").expect("batched");
         sink.flush().expect("flush");
-        assert_eq!(sink.sink.writes[1..], [b"later\n"]);
+        assert_eq!(sink.sink.writes[1..], [in_hand]);
     }
 }
