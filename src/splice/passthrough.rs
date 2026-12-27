@@ -56,17 +56,13 @@ pub(super) fn rewrite_relay_headers(
     let conn_action = framing.client_action(requested_action, conn_version);
     let mut headers = [httparse::EMPTY_HEADER; MAX_UPSTREAM_HEADERS];
     let mut parsed = httparse::Response::new(&mut headers);
-    let reparsed = parsed.parse(raw_headers);
-    debug_assert!(
-        matches!(reparsed, Ok(httparse::Status::Complete(_))),
-        "`parse_upstream_response` accepted this head"
-    );
-    if reparsed.is_err() {
+    let Ok(httparse::Status::Complete(_)) = parsed.parse(raw_headers) else {
+        debug_assert!(false, "`parse_upstream_response` accepted this head");
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
             "failed to re-parse upstream headers for rewrite",
         ));
-    }
+    };
 
     let relayed = RelayedHeaders::from_connection_values(
         parsed
@@ -300,6 +296,22 @@ mod tests {
         assert!(out.contains("Content-Type: text/plain\r\n"));
         assert!(out.contains("Content-Length: 5\r\n"));
         assert!(out.contains("Via: "));
+    }
+
+    /// Without debug assertions, a head cut short is refused, not relayed
+    /// without its remaining headers.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "accepted this head"))]
+    fn rewrite_relay_headers_refuses_a_partial_head() {
+        let err = rewrite_relay_headers(
+            b"HTTP/1.1 200 OK\r\nX-Test: ok\r\n",
+            ConnectionVersion::Http11,
+            ConnectionAction::KeepAlive,
+            StatusCode::OK,
+            BodyFraming::ContentLength(5),
+        )
+        .expect_err("a partial head");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 
     /// The upstream's framing lines never reach the client, however many
