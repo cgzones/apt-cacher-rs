@@ -1421,7 +1421,7 @@ fn followed_redirect_location<B>(
 
 /// Logs why a redirect is not followed. `followed_redirect_location` has
 /// already checked explicit port validity.
-fn redirect_permitted(moved_uri: &Uri) -> bool {
+fn redirect_permitted(moved_uri: &Uri, source: &(impl fmt::Display + ?Sized), what: &str) -> bool {
     let Some(scheme) = moved_uri.scheme() else {
         debug!("Moved URI `{moved_uri}` is relative; not following the redirect");
         return false;
@@ -1431,7 +1431,10 @@ fn redirect_permitted(moved_uri: &Uri) -> bool {
         return false;
     }
     let Some(authority) = moved_uri.authority() else {
-        debug!("Moved URI has no host; not following the redirect");
+        debug_assert!(false, "a URI with a scheme has an authority");
+        warn_once_or_info!(
+            "Upstream {source} sent a redirect without a host for {what}; not following the redirect"
+        );
         return false;
     };
     let moved_host = authority.host();
@@ -1650,8 +1653,8 @@ async fn fetch_upstream(
     what: &str,
 ) -> Result<(UpstreamExchange, Option<Uri>), RequestFailure> {
     let exchange = forward_get(client, uri, mode).await?;
-    let Some(target) =
-        followed_redirect_location(&exchange.response, source, what).filter(redirect_permitted)
+    let Some(target) = followed_redirect_location(&exchange.response, source, what)
+        .filter(|target| redirect_permitted(target, source, what))
     else {
         return Ok((exchange, None));
     };

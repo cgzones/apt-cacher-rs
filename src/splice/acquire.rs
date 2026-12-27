@@ -473,7 +473,12 @@ pub(super) async fn follow_redirect(
         return Ok((exchange, None));
     };
     let Some(moved_authority) = moved_uri.authority() else {
-        debug!("{prefix} {status} redirect target `{moved_uri}` has no host, not following");
+        debug_assert!(false, "a URI with a scheme has an authority");
+        warn_once_or_info!(
+            "{prefix} upstream {} sent {status} for {} with a redirect target without a host; not following the redirect and not caching the response",
+            conn_details.mirror,
+            conn_details.cache_name
+        );
         return Ok((exchange, None));
     };
     let moved_port = match uri_authority::port(moved_authority) {
