@@ -1627,11 +1627,7 @@ impl SplicePipes {
         Ok(moved)
     }
 
-    fn send_to_client(
-        &mut self,
-        client: &impl std::os::fd::AsFd,
-        limit: usize,
-    ) -> nix::Result<usize> {
+    fn send_to_client(&mut self, client: &impl std::os::fd::AsFd) -> nix::Result<usize> {
         let PipeHead::Duplicated(remaining) = self.head else {
             unreachable!("client splices only consume bytes already teed to the cache");
         };
@@ -1640,7 +1636,7 @@ impl SplicePipes {
             None,
             client,
             None,
-            remaining.get().min(limit),
+            remaining.get(),
             SpliceFFlags::SPLICE_F_MOVE | SpliceFFlags::SPLICE_F_MORE,
         )?;
         self.head =
@@ -1650,7 +1646,7 @@ impl SplicePipes {
 
     async fn discard_duplicate(&mut self) -> std::io::Result<()> {
         while self.has_duplicate() {
-            match self.send_to_client(dev_null()?, usize::MAX) {
+            match self.send_to_client(dev_null()?) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
                         ErrorKind::UnexpectedEof,
@@ -1904,7 +1900,7 @@ async fn tee_and_splice(
             && let BodyClient::Attached(client, _) = xfer.client
         {
             let result = raw_socket_io(client, Interest::WRITABLE, || {
-                xfer.cache.pipes_mut().send_to_client(client, usize::MAX)
+                xfer.cache.pipes_mut().send_to_client(client)
             });
             match result {
                 Ok(0) => xfer.abort_client(zero_client_splice_failure()),
@@ -3191,6 +3187,18 @@ mod tests {
         pipes.discard_duplicate().await.unwrap();
     }
 
+    /// Take `count` teed bytes off pipe A, as a partial client splice does.
+    async fn read_head(pipes: &mut SplicePipes, count: usize) -> Vec<u8> {
+        let PipeHead::Duplicated(remaining) = pipes.head else {
+            unreachable!("only teed bytes reach the client");
+        };
+        let mut buf = vec![0; count];
+        pipes.upstream_rx.read_exact(&mut buf).await.unwrap();
+        pipes.head =
+            NonZero::new(remaining.get() - count).map_or(PipeHead::Unique, PipeHead::Duplicated);
+        buf
+    }
+
     async fn read_unique(pipes: &mut SplicePipes, count: usize) -> Vec<u8> {
         assert!(
             matches!(pipes.head, PipeHead::Unique),
@@ -3278,10 +3286,8 @@ mod tests {
             let mut pipes = SplicePipes::new().unwrap();
             accumulate(&mut pipes, b"abcdefgh");
             assert_eq!(pipes.duplicate(teed).unwrap(), teed);
-            assert_eq!(
-                pipes.send_to_client(dev_null().unwrap(), sent).unwrap(),
-                sent
-            );
+            // A client that takes only the first `sent` of the teed bytes.
+            assert_eq!(read_head(&mut pipes, sent).await, b"abcdefgh"[..sent]);
             let mut writer = scratch_writer(&scratch).await;
             pipes.salvage_into(&mut writer.core).await.unwrap();
             assert_eq!(scratch.contents(), b"abcdefgh", "teed={teed}, sent={sent}");
