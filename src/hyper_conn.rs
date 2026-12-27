@@ -824,6 +824,7 @@ fn serve_unfinished_file(
         let batch = growing_file_batch(content_length, config.buffer_size);
         let result = async {
             let mut draining = false;
+            let mut total: u64 = 0;
             loop {
                 loop {
                     let mut buffer = bytes::BytesMut::with_capacity(batch);
@@ -833,6 +834,7 @@ fn serve_unfinished_file(
                     if count == 0 {
                         break;
                     }
+                    total += count as u64;
                     // A queued frame keeps its whole batch allocated, however
                     // little of that a short read filled.
                     let mut data = if count <= batch / 2 {
@@ -845,6 +847,17 @@ fn serve_unfinished_file(
                         tx.send(ChannelEvent::Data(frame))
                             .await
                             .map_err(|_closed| DeliveryFailure::Cancelled)?;
+                    }
+                    // Not at the limit of an unknown length: that download
+                    // may still fail.
+                    if matches!(content_length, ContentLength::Exact(size) if total == size.get()) {
+                        return Ok(());
+                    }
+                    // The read ended at the end of the file, and whatever is
+                    // appended from here on is announced: do not spend a
+                    // blocking-pool round trip on reading nothing.
+                    if count < batch.min(PositionalReader::MAX_READ) && !draining {
+                        break;
                     }
                 }
                 if draining {
@@ -3893,6 +3906,33 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), progress.closed())
             .await
             .expect("the reader ends while the download still runs");
+    }
+
+    #[tokio::test]
+    async fn growing_file_reader_ends_with_the_promised_length() {
+        use http_body_util::BodyExt as _;
+
+        let length = super::ContentLength::Exact(crate::nonzero!(5));
+        let (mut body, progress) = growing_body(b"begun", length);
+        body.frame().await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), progress.closed())
+            .await
+            .expect("the reader does not wait for the download to end");
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn growing_file_of_unknown_length_ends_with_its_download() {
+        use futures_util::FutureExt as _;
+        use http_body_util::BodyExt as _;
+
+        let limit = super::ContentLength::Unknown(crate::nonzero!(5));
+        let (mut body, progress) = growing_body(b"begun", limit);
+        body.frame().await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(body.frame().now_or_never().is_none(), "ended at the limit");
+        drop(progress);
+        assert!(body.frame().await.is_none());
     }
 
     #[test]

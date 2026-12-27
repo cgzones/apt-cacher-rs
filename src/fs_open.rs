@@ -472,7 +472,7 @@ type ReadJob = tokio::task::JoinHandle<std::io::Result<(Vec<u8>, usize)>>;
 #[cfg(any(feature = "hyper", feature = "splice"))]
 impl PositionalReader {
     /// Like `tokio::fs::File`, which this replaces.
-    const MAX_READ: usize = 2 * 1024 * 1024;
+    pub(crate) const MAX_READ: usize = 2 * 1024 * 1024;
 
     #[must_use]
     pub(crate) fn new(file: RegularCacheFile, offset: u64) -> Self {
