@@ -121,7 +121,6 @@ impl CacheFile {
     /// Counts any other failed open and leaves reporting to the caller. A
     /// job cancelled by runtime shutdown is an error that counts nothing: no
     /// file operation failed.
-    #[cfg(any(test, feature = "hyper", feature = "splice"))]
     pub(crate) async fn open_read(path: &Path) -> std::io::Result<Option<Self>> {
         let path = path.to_owned();
         match tokio::task::spawn_blocking(move || Self::open_read_inline(&path)).await? {
@@ -450,7 +449,6 @@ fn access_failure(err: CacheError) -> CacheAccessFailure {
 /// Reads a cache file front to back without its file position, which a
 /// [`SharedCacheFile`] shares with every other reader: each read is a
 /// `pread(2)` on the blocking pool at this reader's own offset.
-#[cfg(any(feature = "hyper", feature = "splice"))]
 #[derive(Debug)]
 pub(crate) struct PositionalReader {
     file: Arc<RegularCacheFile>,
@@ -466,10 +464,8 @@ pub(crate) struct PositionalReader {
 }
 
 /// The lent buffer back, with how much of it the read filled.
-#[cfg(any(feature = "hyper", feature = "splice"))]
 type ReadJob = tokio::task::JoinHandle<std::io::Result<(Vec<u8>, usize)>>;
 
-#[cfg(any(feature = "hyper", feature = "splice"))]
 impl PositionalReader {
     /// Like `tokio::fs::File`, which this replaces.
     pub(crate) const MAX_READ: usize = 2 * 1024 * 1024;
@@ -487,7 +483,6 @@ impl PositionalReader {
     }
 }
 
-#[cfg(any(feature = "hyper", feature = "splice"))]
 impl tokio::io::AsyncRead for PositionalReader {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
@@ -612,7 +607,6 @@ mod tests {
     /// buffers from different offsets: each sees its own bytes in order, and
     /// the description's file position never moves (the handle's drop
     /// asserts that).
-    #[cfg(any(feature = "hyper", feature = "splice"))]
     #[tokio::test]
     async fn positional_readers_share_a_description_without_its_position() {
         use tokio::io::AsyncReadExt as _;

@@ -474,7 +474,6 @@ impl InternalError {
         Self::new(operation, Cause::Invalid(reason.into()))
     }
 
-    #[cfg(any(feature = "splice", feature = "hyper"))]
     pub(crate) fn transport(
         operation: &'static str,
         error: impl Error + Send + Sync + 'static,

@@ -800,7 +800,6 @@ fn parse_flat_resource(path: &str) -> Option<ResourceFile<'_>> {
             && let Some(algorithm) = byhash_pair(hash_algo, tail)
             && let Some((flat_base, by_hash_dir)) = base.rsplit_once('/')
             && by_hash_dir == "by-hash"
-            && !flat_base.is_empty()
         {
             return Some(ResourceFile::Flat {
                 kind: FlatKind::ByHash(algorithm),

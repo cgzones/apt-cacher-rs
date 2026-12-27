@@ -1020,7 +1020,7 @@ mod tests {
     use crate::transfer_error::UpstreamError;
 
     fn test_mirror() -> Mirror {
-        structured_mirror("deb.debian.org", "")
+        structured_mirror("deb.debian.org", "debian")
     }
 
     /// The status hands out the download's own file under its own

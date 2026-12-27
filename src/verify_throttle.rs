@@ -210,7 +210,7 @@ mod tests {
     }
 
     fn test_mirror() -> Mirror {
-        structured_mirror("deb.debian.org", "")
+        structured_mirror("deb.debian.org", "debian")
     }
 
     fn throttle() -> VerifyThrottle {
