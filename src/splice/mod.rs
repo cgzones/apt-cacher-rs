@@ -49,7 +49,7 @@ use std::{io::ErrorKind, num::NonZero, path::Path, sync::Arc, time::Duration};
 use ::http::StatusCode;
 use bytes::{Buf as _, Bytes};
 use tokio::net::TcpStream;
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
@@ -59,11 +59,10 @@ use crate::fs_open::{CacheFile, RegularCacheFile, regular_file_metadata_typed};
 use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
-use crate::humanfmt::HumanFmt;
 use crate::index_parser::HashAlgo;
 use crate::integrity::{self, note_cached_index_touch, note_release_revalidated};
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
-use crate::partial_file;
+use crate::partial_file::{self, ResumeLog, log_resume};
 use crate::precise_instant::PreciseInstant;
 use crate::rate_checker::RateChecker;
 use crate::relay_limiter;
@@ -1089,7 +1088,7 @@ pub(crate) async fn splice_proxy(
             let mut resume = partial_file::prepare_partial_resume(
                 barrier,
                 conn_details.cached_flavor(),
-                partial_file::ResumeLog::SpliceProxy,
+                ResumeLog::SpliceProxy,
             )
             .await?;
             let (validators, stale) = read_volatile_validators(conn_details)?.unzip();
@@ -1233,19 +1232,13 @@ pub(crate) async fn splice_proxy(
             body: ContentLength::Exact(body),
         } => {
             let resume_offset = resume.offset();
-            if resume_offset > 0 {
-                #[expect(clippy::cast_precision_loss, reason = "only for display purpose")]
-                let remaining_percent = body.get() as f32 / total.get() as f32 * 100.0;
-                info!(
-                    "splice proxy: resuming download of {} from mirror {} at {} ({} ({:.1}%) remaining of {} total)",
-                    conn_details.cache_name,
-                    conn_details.mirror,
-                    HumanFmt::Size(resume_offset),
-                    HumanFmt::Size(body.get()),
-                    remaining_percent,
-                    HumanFmt::Size(total.get())
-                );
-            }
+            log_resume(
+                ResumeLog::SpliceProxy,
+                conn_details,
+                resume_offset,
+                total,
+                body,
+            );
             (total, body, resume_offset)
         }
         // A volatile file without a usable Content-Length (chunked or

@@ -23,7 +23,7 @@ use std::{fmt, num::NonZero, ops::Deref, path::Path};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    cache_layout::CachedFlavor,
+    cache_layout::{CachedFlavor, ConnectionDetails},
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
     cache_paths::{CachePath, CachePaths},
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
@@ -285,10 +285,10 @@ pub(crate) async fn prepare_partial_resume(
     .await
 }
 
-/// Which backend's voice [`prepare_partial_resume`]'s lines take. The hyper
-/// path logs unprefixed sentences, the splice path its subsystem prefix,
-/// and the two capitalize the first word differently, so the line start is
-/// rendered here rather than by concatenating a prefix.
+/// Which backend's voice the log lines of a resume take. The hyper path logs
+/// unprefixed sentences, the splice path its subsystem prefix, and the two
+/// capitalize the first word differently, so the line start is rendered here
+/// rather than by concatenating a prefix.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ResumeLog {
     #[cfg(any(feature = "hyper", test))]
@@ -314,6 +314,31 @@ impl ResumeLog {
             Self::SpliceProxy => write!(f, "splice proxy: {word}"),
         })
     }
+}
+
+/// Report that a transfer continues at `offset`, with `body` of its `total`
+/// bytes still to come; silent for one from the start.
+pub(crate) fn log_resume(
+    speaker: ResumeLog,
+    conn_details: &ConnectionDetails,
+    offset: u64,
+    total: NonZero<u64>,
+    body: NonZero<u64>,
+) {
+    if offset == 0 {
+        return;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "only for display purpose")]
+    let remaining_percent = body.get() as f32 / total.get() as f32 * 100.0;
+    info!(
+        "{} of {} from mirror {} at {} ({} ({remaining_percent:.1}%) remaining of {} total)",
+        speaker.lead("resuming download"),
+        conn_details.cache_name,
+        conn_details.mirror,
+        HumanFmt::Size(offset),
+        HumanFmt::Size(body.get()),
+        HumanFmt::Size(total.get())
+    );
 }
 
 /// [`prepare_partial_resume`] free of the global lookups, for unit tests.

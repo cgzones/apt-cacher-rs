@@ -87,7 +87,7 @@ use crate::{
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
-    partial_file::{self, DownloadTarget, TargetMetadata},
+    partial_file::{self, DownloadTarget, ResumeLog, TargetMetadata, log_resume},
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
     proxy_body::{ProxyCacheBody, full_body, quick_response, quick_response_closing},
@@ -1747,8 +1747,7 @@ async fn serve_new_file_worker(
         "only volatile files can require revalidation"
     );
     let mut partial =
-        partial_file::prepare_partial_resume(ibarrier, flavor, partial_file::ResumeLog::Unprefixed)
-            .await?;
+        partial_file::prepare_partial_resume(ibarrier, flavor, ResumeLog::Unprefixed).await?;
 
     let mut revalidation = Revalidation::new(conn_details, revalidate);
     let upstream = upstream_uri(req.uri(), &conn_details.upstream_authority());
@@ -1963,20 +1962,13 @@ async fn serve_new_file_worker(
         }
         DownloadPlan::Download { total, body } => {
             let resume_offset = partial.offset();
-            if resume_offset > 0
-                && let (ContentLength::Exact(total_nz), ContentLength::Exact(remaining_nz)) =
-                    (total, body)
-            {
-                #[expect(clippy::cast_precision_loss, reason = "only for display purpose")]
-                let remaining_percent = remaining_nz.get() as f32 / total_nz.get() as f32 * 100.0;
-                info!(
-                    "Resuming download of {} from mirror {} at {} ({} ({:.1}%) remaining of {} total)",
-                    conn_details.cache_name,
-                    conn_details.mirror,
-                    HumanFmt::Size(resume_offset),
-                    HumanFmt::Size(remaining_nz.get()),
-                    remaining_percent,
-                    HumanFmt::Size(total_nz.get())
+            if let (ContentLength::Exact(total), ContentLength::Exact(body)) = (total, body) {
+                log_resume(
+                    ResumeLog::Unprefixed,
+                    conn_details,
+                    resume_offset,
+                    total,
+                    body,
                 );
             }
             (total, body, resume_offset)
