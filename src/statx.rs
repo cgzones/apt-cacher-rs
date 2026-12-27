@@ -13,7 +13,7 @@ use nix::sys::stat::makedev;
 use nix::{NixPath, errno::Errno, libc};
 
 /// The result's `stx_mask` tells which of the fields in `mask` the kernel
-/// filled in.
+/// filled in. Retried when interrupted.
 pub(crate) fn statx<P: ?Sized + NixPath>(
     dir: BorrowedFd<'_>,
     path: &P,
@@ -24,18 +24,24 @@ pub(crate) fn statx<P: ?Sized + NixPath>(
 
     path.with_nix_path(|path| {
         let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
-        // SAFETY: the C string lives through the call and stat points to a
-        // writable statx-sized buffer. A successful call fills the result.
-        let result = unsafe {
-            libc::statx(
-                dir.as_raw_fd(),
-                path.as_ptr(),
-                flags.bits(),
-                mask,
-                stat.as_mut_ptr(),
-            )
-        };
-        Errno::result(result)?;
+        loop {
+            // SAFETY: the C string lives through the call and stat points to a
+            // writable statx-sized buffer. A successful call fills the result.
+            let result = unsafe {
+                libc::statx(
+                    dir.as_raw_fd(),
+                    path.as_ptr(),
+                    flags.bits(),
+                    mask,
+                    stat.as_mut_ptr(),
+                )
+            };
+            match Errno::result(result) {
+                Ok(_zero) => break,
+                Err(Errno::EINTR) => {}
+                Err(err) => return Err(err),
+            }
+        }
         // SAFETY: the buffer was zero-initialized and statx succeeded.
         Ok(unsafe { stat.assume_init() })
     })?
@@ -65,14 +71,14 @@ pub(crate) fn birth_time_at(path: &Path, metadata: &Metadata) -> io::Result<Syst
 }
 
 fn statx_birth_time(file: BorrowedFd<'_>) -> io::Result<SystemTime> {
-    let stat = statx_retry(file, "", AtFlags::AT_EMPTY_PATH, libc::STATX_BTIME)?;
+    let stat = statx(file, "", AtFlags::AT_EMPTY_PATH, libc::STATX_BTIME)?;
     birth_time_of(&stat)
 }
 
 /// `NotFound` if `path` no longer names the inode `metadata` describes: a rename
 /// keeps the birth time, so the replacement's can be older.
 fn statx_birth_time_at(path: &Path, metadata: &Metadata) -> io::Result<SystemTime> {
-    let stat = statx_retry(
+    let stat = statx(
         AT_FDCWD,
         path,
         AtFlags::AT_SYMLINK_NOFOLLOW,
@@ -86,20 +92,6 @@ fn statx_birth_time_at(path: &Path, metadata: &Metadata) -> io::Result<SystemTim
         ));
     }
     birth_time_of(&stat)
-}
-
-fn statx_retry<P: ?Sized + NixPath>(
-    dir: BorrowedFd<'_>,
-    path: &P,
-    flags: AtFlags,
-    mask: libc::c_uint,
-) -> nix::Result<libc::statx> {
-    loop {
-        match statx(dir, path, flags, mask) {
-            Err(Errno::EINTR) => {}
-            other => return other,
-        }
-    }
 }
 
 fn birth_time_of(stat: &libc::statx) -> io::Result<SystemTime> {
