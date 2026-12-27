@@ -422,6 +422,7 @@ impl CacheWriter {
                 sink: pipes,
             }),
             CacheSink::Direct | CacheSink::Buffer(_) => {
+                debug_assert!(false, "the pipes were just installed");
                 Err(InternalError::invalid("install pipe writer", "unexpected sink").into())
             }
         }
@@ -440,6 +441,7 @@ impl CacheWriter {
                 sink: batch,
             }),
             CacheSink::Direct | CacheSink::Pipes(_) => {
+                debug_assert!(false, "the buffer was just installed");
                 Err(InternalError::invalid("install buffer writer", "unexpected sink").into())
             }
         }
