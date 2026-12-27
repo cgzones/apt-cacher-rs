@@ -1138,7 +1138,8 @@ fn sigusr1_with_file_log_reopens() {
     // handled asynchronously, so a single post-signal request may still land
     // in the rotated file. Keep proxying requests for a unique, disallowed
     // mirror (every rejection logs an `Unauthorized host` line naming it)
-    // until one shows up in a fresh file at the original path.
+    // until one shows up in a fresh file at the original path. Any of them
+    // proves the reopen: a line can reach the file after its response.
     let proxy = reqwest::Proxy::http(format!("http://127.0.0.1:{port}")).expect("proxy");
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -1156,7 +1157,7 @@ fn sigusr1_with_file_log_reopens() {
                 .expect("post-USR1 request");
             assert_eq!(resp.status(), 403, "attempt {attempt}");
             std::fs::read_to_string(&log_path)
-                .is_ok_and(|body| body.contains(&format!("Unauthorized host `{host}`")))
+                .is_ok_and(|body| body.contains("Unauthorized host `reopen-"))
         }),
         "a fresh log file should appear at the original path with a post-reopen record; \
          original: {:?}, rotated: {:?}",

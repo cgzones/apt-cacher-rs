@@ -311,6 +311,50 @@ impl std::io::Write for ReopenableLogFile {
 /// at TRACE and ~2 MB at INFO.
 const LOG_QUEUE_LINES: usize = 8 * 1024;
 
+/// How long the log worker lets lines gather before it writes them out. Until
+/// then it does not sleep on the queue, so these lines cost their threads no
+/// wakeup.
+const LOG_BATCH_WINDOW: Duration = Duration::from_millis(1);
+
+/// Gathered lines are written out early beyond this size.
+const LOG_BATCH_BYTES: usize = 64 * 1024;
+
+/// Writes the lines the log worker drains between two flushes together, not
+/// with a `write(2)` each.
+#[derive(Debug)]
+struct BatchedLogSink<W> {
+    sink: W,
+    batch: Vec<u8>,
+}
+
+impl<W> BatchedLogSink<W> {
+    fn new(sink: W) -> Self {
+        Self {
+            sink,
+            batch: Vec::with_capacity(LOG_BATCH_BYTES),
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for BatchedLogSink<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.batch.is_empty() {
+            std::thread::sleep(LOG_BATCH_WINDOW);
+        } else if self.batch.len() + buf.len() > LOG_BATCH_BYTES {
+            self.flush()?;
+        }
+        self.batch.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    /// Drops the batch on failure: a sink that stays broken must not grow it.
+    fn flush(&mut self) -> std::io::Result<()> {
+        let written = self.sink.write_all(&self.batch);
+        self.batch.clear();
+        written
+    }
+}
+
 static RUNTIMEDETAILS: OnceLock<RuntimeDetails> = OnceLock::new();
 static LOGSTORE: OnceLock<logstore::LogStore> = OnceLock::new();
 static OUTPUT_LOG_REOPEN: OnceLock<Arc<LogReopen>> = OnceLock::new();
@@ -617,7 +661,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         .lossy(false)
         .buffered_lines_limit(LOG_QUEUE_LINES);
     let ((writer, _log_guard), ansi) = match output_log_file {
-        config::LogDestination::Console => (log_writer.finish(std::io::stderr()), stderr_is_tty),
+        config::LogDestination::Console => (
+            log_writer.finish(BatchedLogSink::new(std::io::stderr())),
+            stderr_is_tty,
+        ),
 
         config::LogDestination::File(path) => {
             #[expect(
@@ -647,7 +694,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
                 .set(Arc::clone(&log_file_handle.control))
                 .expect("Initial set in main() should succeed");
 
-            (log_writer.finish(log_file_handle), false)
+            (
+                log_writer.finish(BatchedLogSink::new(log_file_handle)),
+                false,
+            )
         }
     };
 
@@ -928,5 +978,54 @@ mod tests {
         writer.write_all(b"new\n").expect("reopen corrected path");
         assert_eq!(std::fs::read(&old).unwrap(), b"before\nafter\nlater\n");
         assert_eq!(std::fs::read(&path).unwrap(), b"new\n");
+    }
+
+    /// Records each `write` call; fails them while `broken`.
+    #[derive(Default)]
+    struct Recorder {
+        writes: Vec<Vec<u8>>,
+        broken: bool,
+    }
+
+    impl std::io::Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.broken {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.writes.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_lines_between_two_flushes_share_one_write() {
+        let mut sink = BatchedLogSink::new(Recorder::default());
+        sink.write_all(b"one\n").expect("batched");
+        sink.write_all(b"two\n").expect("batched");
+        assert!(sink.sink.writes.is_empty(), "written on flush only");
+        sink.flush().expect("flush");
+        sink.write_all(b"three\n").expect("batched");
+        sink.flush().expect("flush");
+        assert_eq!(sink.sink.writes, [&b"one\ntwo\n"[..], b"three\n"]);
+    }
+
+    #[test]
+    fn a_full_log_batch_is_written_early_and_a_failed_one_dropped() {
+        let line = vec![b'x'; LOG_BATCH_BYTES / 2 + 1];
+        let mut sink = BatchedLogSink::new(Recorder::default());
+        sink.write_all(&line).expect("batched");
+        sink.write_all(&line).expect("first line written early");
+        assert_eq!(sink.sink.writes, std::slice::from_ref(&line));
+
+        sink.sink.broken = true;
+        sink.flush().expect_err("sink is broken");
+        sink.sink.broken = false;
+        sink.write_all(b"later\n").expect("batched");
+        sink.flush().expect("flush");
+        assert_eq!(sink.sink.writes[1..], [b"later\n"]);
     }
 }
