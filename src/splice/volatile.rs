@@ -23,7 +23,6 @@ use crate::active_downloads::Declined;
 use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
 use crate::cache_layout::ConnectionDetails;
 use crate::guards::{Consequence, InitBarrier};
-use crate::partial_file;
 use crate::precise_instant::PreciseInstant;
 use crate::tcp_cork_guard::CorkGuard;
 use crate::transfer_error::{DeliveryFailure, EndsDelivery, ReportedDelivery};
@@ -107,7 +106,6 @@ pub(super) async fn handle_volatile_buffered_download(
         client,
         conn_details,
         upstream_resp,
-        partial_file::PartialDownload::Scratch,
         total_content_length,
         prev_file_size,
         ibarrier,

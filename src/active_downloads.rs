@@ -697,9 +697,16 @@ struct Registry {
     upstream_slots: usize,
     /// Count a saturation episode once until every slot drains.
     at_cap: bool,
-    /// `upstream_slots` when an entry was last retired.
     #[cfg(test)]
-    slots_at_retirement: Option<usize>,
+    last_retirement: Option<Retirement>,
+}
+
+/// What was still held when an entry was retired.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Retirement {
+    pub(crate) upstream_slots: usize,
+    pub(crate) claimed_partials: hashbrown::HashSet<CachePath>,
 }
 
 // Lets the registry be looked up by a borrowed key. `Arc<T>: Hash` delegates
@@ -902,7 +909,7 @@ impl ActiveDownloads {
                 upstream_slots: 0,
                 at_cap: false,
                 #[cfg(test)]
-                slots_at_retirement: None,
+                last_retirement: None,
             })),
         }
     }
@@ -961,7 +968,7 @@ impl ActiveDownloads {
             upstream_slots,
             at_cap,
             #[cfg(test)]
-                slots_at_retirement: _,
+                last_retirement: _,
         } = &mut *guard;
         let ventry = match entries.entry_ref(&keyref) {
             EntryRef::Occupied(mut oentry) => {
@@ -1039,17 +1046,20 @@ impl ActiveDownloads {
         let retired = guard.entries.remove(&key);
         #[cfg(test)]
         {
-            guard.slots_at_retirement = Some(guard.upstream_slots);
+            guard.last_retirement = Some(Retirement {
+                upstream_slots: guard.upstream_slots,
+                claimed_partials: crate::partial_claim::claimed(),
+            });
         }
         drop(guard);
         assert!(retired.is_some(), "an entry is retired by its only guard");
     }
 
-    /// The upstream slots still held when an entry was last retired; `None`
-    /// if none was since the previous call.
+    /// The last retirement of an entry; `None` if there was none since the
+    /// previous call.
     #[cfg(test)]
-    pub(crate) fn take_slots_at_retirement(&self) -> Option<usize> {
-        self.inner.write().slots_at_retirement.take()
+    pub(crate) fn take_retirement(&self) -> Option<Retirement> {
+        self.inner.write().last_retirement.take()
     }
 
     /// Join an in-flight download; `None` if none is in flight for this key.

@@ -87,7 +87,7 @@ use crate::{
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
-    partial_file::{self, DownloadTarget, ResumeLog, TargetMetadata, log_resume},
+    partial_file::{ResumeLog, TargetMetadata, log_resume},
     permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
     precise_instant::PreciseInstant,
     proxy_body::{ProxyCacheBody, full_body, quick_response, quick_response_closing},
@@ -1665,7 +1665,6 @@ async fn fetch_upstream(
 struct NewFileFetch<'a> {
     exchange: UpstreamExchange,
     plan: DownloadPlan<RegularCacheFile>,
-    partial: partial_file::PartialDownload,
     /// What was dialled last: the client's URI under the upstream's
     /// authority, or a redirect's target.
     req_uri: Cow<'a, Uri>,
@@ -1676,11 +1675,10 @@ struct NewFileFetch<'a> {
 }
 
 /// The fallible part of [`serve_new_file_worker`] up to the plan for the
-/// upstream's answer: a retried exchange is final on return. Owns the
-/// partial, so a failure releases its claim before the entry is retired.
+/// upstream's answer: a retried exchange is final on return.
 async fn fetch_new_file<'a>(
     conn_details: &ConnectionDetails,
-    ibarrier: &InitBarrier,
+    ibarrier: &mut InitBarrier,
     req: &'a Request<Empty<()>>,
     miss: MissReason,
     cache_path: &CachePath,
@@ -1705,8 +1703,9 @@ async fn fetch_new_file<'a>(
         !miss.is_stale() || flavor == CachedFlavor::Volatile,
         "only volatile files can require revalidation"
     );
-    let mut partial =
-        partial_file::prepare_partial_resume(ibarrier, flavor, ResumeLog::Unprefixed).await?;
+    let partial = ibarrier
+        .prepare_partial(flavor, ResumeLog::Unprefixed)
+        .await?;
 
     let mut revalidation = Revalidation::new(conn_details, revalidate);
     let upstream = upstream_uri(req.uri(), &conn_details.upstream_authority());
@@ -1772,7 +1771,6 @@ async fn fetch_new_file<'a>(
     Ok(NewFileFetch {
         exchange,
         plan,
-        partial,
         req_uri,
         warn_on_override,
         prev_file_size,
@@ -1834,7 +1832,6 @@ async fn serve_new_file_worker(
                 framing: _,
             },
         plan,
-        partial,
         req_uri,
         warn_on_override,
         prev_file_size,
@@ -1905,10 +1902,6 @@ async fn serve_new_file_worker(
             ));
         }
         DownloadPlan::Relay => {
-            // Released before the entry is retired: a request arriving in
-            // between would find the partial still claimed and download to a
-            // scratch file.
-            drop(partial);
             let cleanup_probe = conn_details.client.is_cleanup_synthetic();
             // The relay streams after this function returns, and `decline`
             // gives back the upstream-download slot before that, so the body
@@ -1979,12 +1972,10 @@ async fn serve_new_file_worker(
             static GATES: RejectGates = RejectGates::new();
 
             GATES.report(reason, conn_details, "Upstream response");
-            // As for a relay: the claim goes before the entry.
-            drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)));
         }
         DownloadPlan::Download { total, body } => {
-            let resume_offset = partial.offset();
+            let resume_offset = ibarrier.partial().offset();
             if let (ContentLength::Exact(total), ContentLength::Exact(body)) = (total, body) {
                 log_resume(
                     ResumeLog::Unprefixed,
@@ -2012,15 +2003,13 @@ async fn serve_new_file_worker(
             &conn_details.client,
             total_content_length,
             prev_file_size,
-            partial.reserved_partial(),
+            ibarrier.partial().reserved_partial(),
             &conn_details.cache_name,
         )
         .await
     {
         Ok(reservation) => reservation,
         Err(_err @ QuotaExceeded) => {
-            // The claim on the partial goes before the entry.
-            drop(partial);
             return Ok(decline_with_response(ibarrier, Declined::QuotaExceeded));
         }
     };
@@ -2042,10 +2031,10 @@ async fn serve_new_file_worker(
     );
 
     // A resumed `206` keeps the partial's validators it does not repeat
-    // (`inherit_resumed`); read them before `into_target` consumes the partial.
+    // (`inherit_resumed`); read them before `open` consumes the partial.
     let upstream_metadata = Arc::new(
         UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified)
-            .inherit_resumed(partial.resumed_validators()),
+            .inherit_resumed(ibarrier.partial().resumed_validators()),
     );
     let (_parts, body) = fwd_response.into_parts();
     // Persist the validators (and the expected total, so a resume can detect
@@ -2061,21 +2050,12 @@ async fn serve_new_file_worker(
         validators: Arc::clone(&upstream_metadata),
         expected_size,
     };
-    let (ibarrier, (target, reservation, body)) = ibarrier
-        .run(async |_barrier| {
-            // Owned by this step: a failure drops the upstream's body before
-            // the slot is freed, and the claim on the partial before the entry
-            // is retired.
-            let (reservation, body) = (reservation, body);
+    let (tbarrier, body) = ibarrier
+        .open(reservation, async |partial| {
             let target = partial.into_target(filename, Some(target_metadata)).await?;
-            Ok((target, reservation, body))
+            Ok((target, body))
         })
         .await?;
-    let DownloadTarget {
-        writer: outfile,
-        reader,
-        guard,
-    } = target;
 
     if resume_offset > 0 {
         info!(
@@ -2092,14 +2072,9 @@ async fn serve_new_file_worker(
         );
     }
 
-    let outpath = CachePath::clone(&guard);
-    let (settled, dbarrier, lease) = ibarrier.download(
-        guard,
-        reader,
-        total_content_length,
-        reservation,
-        Arc::clone(&upstream_metadata),
-    );
+    let outpath = CachePath::clone(&tbarrier.target().guard);
+    let (settled, dbarrier, (outfile, lease)) =
+        tbarrier.download(total_content_length, upstream_metadata);
     let status = dbarrier.status();
 
     {

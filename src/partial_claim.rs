@@ -22,12 +22,10 @@
 //!   unlink.
 //!
 //! The active-downloads registry serialises originators per cache entry.
-//! Once a download writes (`InitBarrier::download`), its write lease owns the
-//! guard and the reservation and drops both before it retires the entry.
-//! Before that they are the backend's, which drops them ahead of each
-//! decline and inside the setup step that fails. A new originator finding
-//! the path still claimed by the previous one's tail would download into a
-//! scratch file instead of resuming.
+//! The barriers and the write lease (`guards.rs`) own the guard and the
+//! reservation and drop both before they retire the entry. A new originator
+//! finding the path still claimed by the previous one's tail would download
+//! into a scratch file instead of resuming.
 
 use std::{
     fs::Metadata,
@@ -89,6 +87,12 @@ impl Drop for Claimed {
 #[must_use]
 pub(crate) fn is_claimed(path: &Path) -> bool {
     CLAIMED.lock().contains(path)
+}
+
+/// Every path claimed right now.
+#[cfg(test)]
+pub(crate) fn claimed() -> HashSet<CachePath> {
+    CLAIMED.lock().clone()
 }
 
 /// The identity of the file a walk judged: an unlink by path must hit that

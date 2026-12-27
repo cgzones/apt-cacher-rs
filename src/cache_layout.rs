@@ -527,8 +527,8 @@ impl ConnectionDetails {
         CacheEntryKeyRef::new(&self.mirror, &self.cache_name, self.layout())
     }
 
-    /// The on-disk identity of this request's mirror.  `InitBarrier::site`
-    /// derives the same site, so the `.partial` lands next to its rename
+    /// The on-disk identity of this request's mirror. The `.partial`'s path
+    /// takes the same site from [`Self::key`], so it lands next to its rename
     /// target.
     #[must_use]
     pub(crate) fn site(&self) -> MirrorSite<'_> {

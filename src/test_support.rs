@@ -205,6 +205,15 @@ pub(crate) fn shared_cache_file(content: &[u8]) -> std::sync::Arc<SharedCacheFil
     SharedCacheFile::new(file.into())
 }
 
+/// An empty download file over an anonymous file, under `guard`.
+pub(crate) fn download_target(guard: DownloadPath) -> crate::partial_file::DownloadTarget {
+    crate::partial_file::DownloadTarget {
+        writer: tempfile::tempfile().expect("anonymous temp file").into(),
+        reader: shared_cache_file(b""),
+        guard,
+    }
+}
+
 /// Register a cache writer with a 1 MiB reservation for cancellation tests.
 pub(crate) async fn download_barrier(
     details: &ConnectionDetails,
@@ -222,13 +231,14 @@ pub(crate) async fn download_barrier(
         .await
         .unwrap();
     let origination = active.originate_uncapped(details.key());
-    let (_, barrier, lease) = InitBarrier::new(origination, details, "/debian/download").download(
-        guard,
-        shared_cache_file(b""),
-        length,
-        reservation,
-        std::sync::Arc::new(UpstreamMetadata::default()),
-    );
+    let (barrier, ()) = InitBarrier::new(origination, details, "/debian/download")
+        .open(reservation, async |_partial| {
+            Ok((download_target(guard), ()))
+        })
+        .await
+        .expect("the step succeeds");
+    let (_, barrier, (_, lease)) =
+        barrier.download(length, std::sync::Arc::new(UpstreamMetadata::default()));
     (active, barrier, lease)
 }
 

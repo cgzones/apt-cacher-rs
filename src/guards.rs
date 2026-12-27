@@ -4,14 +4,17 @@
 //! One barrier at a time owns a download, and each step consumes its
 //! predecessor, so a download is ended exactly once:
 //!
-//! - [`InitBarrier`] (registered, nothing fetched) ends at one sink:
-//!   [`InitBarrier::finished`] (the file on disk stays valid),
-//!   [`InitBarrier::decline`] (joiners answer what the originator answered)
-//!   or [`InitBarrier::download`] (takes the partial's guard and the
-//!   `QuotaReservation` by value; the write lease owns both from then on).
-//!   Each returns the [`Settled`] proof. One merely dropped publishes
-//!   `Cancelled`, which joiners report as a failure of unknown cause, so
-//!   [`InitBarrier::run`] publishes a failing step's concluded cause itself.
+//! - [`InitBarrier`] (registered, nothing fetched) holds the partial the
+//!   download may resume. It ends at a sink, [`InitBarrier::finished`] (the
+//!   file on disk stays valid) or [`InitBarrier::decline`] (joiners answer
+//!   what the originator answered), or [`InitBarrier::open`]s the file.
+//! - [`TargetBarrier`] (file open, nothing written) holds that file and the
+//!   `QuotaReservation`. It can still be declined, which only splice needs;
+//!   [`TargetBarrier::download`]'s write lease takes both over.
+//!   Every sink returns the [`Settled`] proof. A barrier merely dropped
+//!   publishes `Cancelled`, which joiners report as a failure of unknown
+//!   cause, so a failing setup step's concluded cause is published by the
+//!   barrier that ran it.
 //! - [`DownloadBarrier`] (bytes flowing, readers ping-woken): a failure
 //!   turns it into a [`FailedDownload`]. After draining any received bytes,
 //!   its drop publishes the concluded cause.
@@ -55,20 +58,21 @@ use crate::{
         AbortReason, Declined, EntryGuard, Origination, Registration, StatusReader, StatusWriter,
         UpstreamSlot,
     },
-    cache_layout::{CacheEntryKey, CacheEntryKeyRef, CacheLayout, ConnectionDetails, ResourceKind},
+    cache_layout::{
+        CacheEntryKey, CacheEntryKeyRef, CachedFlavor, ConnectionDetails, ResourceKind,
+    },
     cache_metadata::{self, UpstreamMetadata},
-    cache_paths::{CachePath, MirrorSite},
+    cache_paths::CachePath,
     cache_quota::QuotaReservation,
-    deb_mirror::Mirror,
     error::ErrorReport,
-    fs_open::SharedCacheFile,
+    fs_open::{CacheFile, SharedCacheFile},
     global_verify_throttle,
     humanfmt::HumanFmt,
     integrity::{self, CommitError, RenamePlan},
     mirror_health::{self, MirrorFault},
-    partial_file::{self, DownloadPath},
+    partial_file::{self, DownloadPath, DownloadTarget, PartialDownload, ResumeLog},
     sticky,
-    transfer_error::{DownloadFailure, ReportedDownloadFailure},
+    transfer_error::{CacheError, DownloadFailure, ReportedDownloadFailure},
     upstream_head::ContentLength,
     verify_throttle::VerifyThrottle,
 };
@@ -109,10 +113,10 @@ fn conclude(
     )
 }
 
-/// Proof that an [`InitBarrier`] reached a sink. Hyper's worker returns one
-/// with every response, so an answered request cannot leave the entry to a
-/// drop's `Cancelled`.
-#[must_use = "the init barrier's sink is only proven by handing this on"]
+/// Proof that an [`InitBarrier`] or [`TargetBarrier`] reached a sink. Hyper's
+/// worker returns one with every response, so an answered request cannot leave
+/// the entry to a drop's `Cancelled`.
+#[must_use = "the barrier's sink is only proven by handing this on"]
 pub(crate) struct Settled(());
 
 /// What a download holds until nothing touches its file any more: the claim on
@@ -309,6 +313,8 @@ impl PendingCommit {
 pub(crate) struct InitBarrier {
     /// Declared first: see [`UpstreamSlot`].
     slot: UpstreamSlot,
+    /// Before the registration: its claim ends before the entry is retired.
+    partial: PartialDownload,
     registration: Registration,
     resource_kind: ResourceKind,
     raw_uri_path: String,
@@ -332,6 +338,7 @@ impl InitBarrier {
         let Origination { slot, registration } = origination;
         Self {
             slot,
+            partial: PartialDownload::Scratch,
             registration,
             resource_kind: conn_details.resource_kind,
             raw_uri_path: raw_uri_path.to_owned(),
@@ -340,15 +347,59 @@ impl InitBarrier {
 
     /// Drive one fallible step of registered-download setup, handing the
     /// barrier back for the next step. A failure is concluded and published
-    /// before this returns, and consumes the barrier. The step should own
-    /// what must be released before the entry, such as the partial's claim.
+    /// before this returns, and consumes the barrier.
     pub(crate) async fn run<T>(
-        self,
-        step: impl AsyncFnOnce(&Self) -> Result<T, DownloadFailure>,
+        mut self,
+        step: impl AsyncFnOnce(&mut Self) -> Result<T, DownloadFailure>,
     ) -> Result<(Self, T), ReportedDownloadFailure> {
-        match step(&self).await {
+        match step(&mut self).await {
             Ok(result) => Ok((self, result)),
             Err(failure) => Err(self.fail(failure)),
+        }
+    }
+
+    /// Claim and inspect what an earlier attempt left of this file, for the
+    /// barrier to hold from here on.
+    pub(crate) async fn prepare_partial(
+        &mut self,
+        flavor: CachedFlavor,
+        speaker: ResumeLog,
+    ) -> Result<&mut PartialDownload, CacheError> {
+        self.partial =
+            partial_file::prepare_partial_resume(self.registration.key(), flavor, speaker).await?;
+        Ok(&mut self.partial)
+    }
+
+    /// A scratch download until [`Self::prepare_partial`] ran.
+    #[must_use]
+    pub(crate) const fn partial(&self) -> &PartialDownload {
+        &self.partial
+    }
+
+    /// Open the file the body is written into. `step` turns the partial into
+    /// it ([`PartialDownload::into_target`]), along with whatever else may
+    /// fail before the download starts. On a failure all that `step` owns is
+    /// dropped before the slot is freed, so hyper hands it the upstream's
+    /// body.
+    pub(crate) async fn open<T>(
+        mut self,
+        reservation: QuotaReservation,
+        step: impl AsyncFnOnce(PartialDownload) -> Result<(DownloadTarget, T), DownloadFailure>,
+    ) -> Result<(TargetBarrier, T), ReportedDownloadFailure> {
+        let partial = std::mem::replace(&mut self.partial, PartialDownload::Scratch);
+        match step(partial).await {
+            Ok((target, result)) => {
+                let barrier = TargetBarrier {
+                    target,
+                    reservation,
+                    init: self,
+                };
+                Ok((barrier, result))
+            }
+            Err(failure) => {
+                drop(reservation);
+                Err(self.fail(failure))
+            }
         }
     }
 
@@ -384,35 +435,93 @@ impl InitBarrier {
     /// Retire the entry and publish a final status.
     fn settle(self, publish: impl FnOnce(&StatusWriter) -> bool) -> Settled {
         let Self {
-            slot, registration, ..
+            slot,
+            partial,
+            registration,
+            ..
         } = self;
         drop(slot);
+        drop(partial);
         let published = registration.end(publish);
         debug_assert!(published, "an init barrier owns an `Init` status");
         Settled(())
     }
 
-    /// Takes over the partial's guard: from here on the write lease owns it.
-    /// `reader` is the read handle of the file `guard` names
-    /// (`partial_file::DownloadTarget`), which every joiner shares.
+    /// Read before the download starts, so it can decide up front which
+    /// digest it will be verified against
+    /// (`integrity::stream_hash_algo_for_download`) using the very string the
+    /// verifier later derives its registry key from.
+    #[cfg(feature = "splice")]
+    #[must_use]
+    pub(crate) fn raw_uri_path(&self) -> &str {
+        &self.raw_uri_path
+    }
+}
+
+impl fmt::Debug for InitBarrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitBarrier")
+            .field("key", self.registration.key())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The file is open and accounted, but the request can still be declined.
+/// Dropped without a sink, it ends as `Cancelled` like its [`InitBarrier`],
+/// which goes last: both fields before it hold the claim on the partial.
+#[must_use]
+pub(crate) struct TargetBarrier {
+    target: DownloadTarget,
+    reservation: QuotaReservation,
+    init: InitBarrier,
+}
+
+impl TargetBarrier {
+    #[must_use]
+    pub(crate) const fn target(&self) -> &DownloadTarget {
+        &self.target
+    }
+
+    /// [`InitBarrier::decline`] with the file already open.
+    #[cfg(any(feature = "splice", test))]
+    pub(crate) fn decline(self, why: Declined) -> Settled {
+        let Self {
+            target,
+            reservation,
+            init,
+        } = self;
+        drop((target, reservation));
+        init.decline(why)
+    }
+
+    /// Start the download: joiners share the target's read handle, and the
+    /// caller writes to the returned file under the [`WriterLease`].
     pub(crate) fn download(
         self,
-        guard: DownloadPath,
-        reader: Arc<SharedCacheFile>,
         content_length: ContentLength,
-        quota_reservation: QuotaReservation,
         meta: Arc<UpstreamMetadata>,
-    ) -> (Settled, DownloadBarrier, WriterLease) {
+    ) -> (Settled, DownloadBarrier, (CacheFile, WriterLease)) {
         let Self {
-            slot,
-            registration: Registration { entry, status },
-            resource_kind,
-            raw_uri_path,
+            target:
+                DownloadTarget {
+                    writer: file,
+                    reader,
+                    guard,
+                },
+            reservation,
+            init:
+                InitBarrier {
+                    slot,
+                    partial: _,
+                    registration: Registration { entry, status },
+                    resource_kind,
+                    raw_uri_path,
+                },
         } = self;
         let path = CachePath::clone(&guard);
         let lease = Arc::new(DownloadWriteLease {
             guard,
-            reservation: quota_reservation,
+            reservation,
             entry,
         });
         let download = DownloadBarrier {
@@ -429,47 +538,15 @@ impl InitBarrier {
             .start_download(reader, path, content_length, meta);
         debug_assert!(published, "an init barrier owns an `Init` status");
         let writer = WriterLease(Arc::clone(&download.lease));
-        (Settled(()), download, writer)
-    }
-
-    #[must_use]
-    pub(crate) fn cache_name(&self) -> &str {
-        &self.registration.key().cache_name
-    }
-
-    #[must_use]
-    pub(crate) fn mirror(&self) -> &Mirror {
-        &self.registration.key().mirror
-    }
-
-    /// Read before [`Self::download`] takes the state, so a download can
-    /// decide up front which digest it will be verified against
-    /// (`integrity::stream_hash_algo_for_download`) using the very string the
-    /// verifier later derives its registry key from.
-    #[cfg(feature = "splice")]
-    #[must_use]
-    pub(crate) fn raw_uri_path(&self) -> &str {
-        &self.raw_uri_path
-    }
-
-    #[must_use]
-    pub(crate) fn layout(&self) -> CacheLayout {
-        self.registration.key().layout
-    }
-
-    /// The alias-resolved on-disk identity of the download's mirror, the
-    /// same site `ConnectionDetails::site` resolves, so the `.partial` lands
-    /// in the same tree as the eventual rename target.
-    #[must_use]
-    pub(crate) fn site(&self) -> MirrorSite<'_> {
-        self.registration.key().mirror.site()
+        (Settled(()), download, (file, writer))
     }
 }
 
-impl fmt::Debug for InitBarrier {
+impl fmt::Debug for TargetBarrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InitBarrier")
-            .field("key", self.registration.key())
+        f.debug_struct("TargetBarrier")
+            .field("target", &self.target)
+            .field("key", self.init.registration.key())
             .finish_non_exhaustive()
     }
 }
@@ -740,12 +817,13 @@ mod tests {
     use super::*;
     use crate::{
         active_downloads::{ActiveDownloadStatus, ActiveDownloads, CANCELLED_DOWNLOAD},
+        cache_layout::CacheLayout,
         cache_quota::CacheQuota,
         config::WireHost,
-        deb_mirror::MirrorKind,
+        deb_mirror::{Mirror, MirrorKind},
         metrics,
         partial_claim::{PartialClaim, is_claimed},
-        test_support::{levels_during, probed_events_during, shared_cache_file},
+        test_support::{download_target, levels_during, probed_events_during},
     };
     use futures_util::FutureExt as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -969,9 +1047,10 @@ mod tests {
                     Some(SyncedSize(received))
                 );
             }
-            assert!(!is_claimed(&path));
             assert_eq!(quota.current_size(), accounted_size(received));
             assert_eq!(active.len(), 0);
+            let retired = active.take_retirement().expect("the entry is retired");
+            assert!(!retired.claimed_partials.contains(&path));
         });
     }
 
@@ -1111,13 +1190,12 @@ mod tests {
             &details,
             "/debian/pool/test.deb",
         );
-        let (_settled, barrier, writer) = init.download(
-            guard,
-            shared_cache_file(b""),
-            length,
-            quota,
-            Arc::new(UpstreamMetadata::default()),
-        );
+        let (barrier, ()) = init
+            .open(quota, async |_partial| Ok((download_target(guard), ())))
+            .await
+            .expect("the step succeeds");
+        let (_settled, barrier, (_, writer)) =
+            barrier.download(length, Arc::new(UpstreamMetadata::default()));
         (barrier, writer)
     }
 
@@ -1125,33 +1203,150 @@ mod tests {
         crate::transfer_error::InternalError::invalid("pipe", "broken").into()
     }
 
-    /// A retry that finds the entry gone must not be refused for the slot of
-    /// the download it follows.
+    /// Originate `key` with a kept partial at the returned path, and reserve
+    /// the quota for it.
+    async fn holding_partial(
+        active: &ActiveDownloads,
+        key: &CacheEntryKey,
+    ) -> (InitBarrier, QuotaReservation, CachePath) {
+        let details = details_for(key);
+        let mut barrier = InitBarrier::new(
+            active.originate_uncapped(key.as_ref()),
+            &details,
+            "/test.deb",
+        );
+        let guard = partial_guard();
+        let path = CachePath::clone(&guard);
+        barrier.partial = PartialDownload::Fresh(guard);
+        let reservation = CacheQuota::new(0, None)
+            .acquire(
+                &details.client,
+                ContentLength::Exact(crate::nonzero!(1024)),
+                0,
+                barrier.partial().reserved_partial(),
+                &key.cache_name,
+            )
+            .await
+            .expect("unlimited quota");
+        (barrier, reservation, path)
+    }
+
+    /// [`PartialDownload::into_target`] without the file system.
+    fn open_fresh(partial: PartialDownload) -> Result<DownloadTarget, DownloadFailure> {
+        match partial {
+            PartialDownload::Fresh(guard) => Ok(download_target(guard)),
+            PartialDownload::Scratch | PartialDownload::Resumable(_) => Err(broken_pipe()),
+        }
+    }
+
+    /// The next originator must neither be refused for the slot of the download
+    /// it follows, nor find the partial it could resume still claimed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_ended_download_frees_its_slot_before_its_entry() {
-        type End = fn(InitBarrier);
+    async fn an_ended_download_frees_its_slot_and_partial_before_its_entry() {
+        type End<B> = (&'static str, fn(B));
 
         let active = ActiveDownloads::new();
         let key = key("retried.deb");
-        let (barrier, _) = downloading(&active, &key).await;
-        drop(barrier);
-        assert_eq!(active.take_slots_at_retirement(), Some(0));
+        let assert_freed = |path: &CachePath, end: &str| {
+            let retired = active.take_retirement().expect(end);
+            assert_eq!(retired.upstream_slots, 0, "{end}");
+            assert!(!retired.claimed_partials.contains(path), "{end}");
+        };
 
-        let ends: [(&str, End); 3] = [
-            ("dropped", drop),
-            ("declined", |barrier| {
+        let init_ends: [End<InitBarrier>; 3] = [
+            ("init dropped", drop),
+            ("init declined", |barrier| {
                 let _settled = barrier.decline(THROTTLED);
             }),
-            ("failed", |barrier| {
-                drop(barrier.fail(broken_pipe()));
+            ("init failed", |barrier| drop(barrier.fail(broken_pipe()))),
+        ];
+        for (name, end) in init_ends {
+            let (barrier, reservation, path) = holding_partial(&active, &key).await;
+            drop(reservation);
+            assert!(is_claimed(&path), "{name}");
+            end(barrier);
+            assert_freed(&path, name);
+        }
+
+        let target_ends: [End<TargetBarrier>; 4] = [
+            ("target dropped", drop),
+            ("target declined", |barrier| {
+                let _settled = barrier.decline(THROTTLED);
+            }),
+            ("download dropped", |barrier| {
+                let length = ContentLength::Exact(crate::nonzero!(1024));
+                drop(barrier.download(length, Arc::new(UpstreamMetadata::default())));
+            }),
+            ("commit dropped", |barrier| {
+                let length = ContentLength::Exact(crate::nonzero!(1024));
+                let (_settled, barrier, (_file, writer)) =
+                    barrier.download(length, Arc::new(UpstreamMetadata::default()));
+                drop(barrier.begin_rename(writer));
             }),
         ];
-        for (name, end) in ends {
-            let origination = active.originate_uncapped(key.as_ref());
-            let barrier = InitBarrier::new(origination, &details_for(&key), "/test.deb");
+        for (name, end) in target_ends {
+            let (barrier, reservation, path) = holding_partial(&active, &key).await;
+            let (barrier, ()) = barrier
+                .open(reservation, async |partial| Ok((open_fresh(partial)?, ())))
+                .await
+                .expect(name);
+            assert!(is_claimed(&path), "{name}");
             end(barrier);
-            assert_eq!(active.take_slots_at_retirement(), Some(0), "{name}");
+            assert_freed(&path, name);
         }
+
+        let (barrier, reservation, path) = holding_partial(&active, &key).await;
+        let failed = barrier
+            .open(reservation, async |_partial| {
+                Err::<(DownloadTarget, ()), _>(broken_pipe())
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_freed(&path, "open failed");
+
+        let (barrier, reservation, path) = holding_partial(&active, &key).await;
+        let opening = barrier.open(reservation, async |_partial| {
+            std::future::pending::<Result<(DownloadTarget, ()), _>>().await
+        });
+        assert!(opening.now_or_never().is_none());
+        assert_freed(&path, "open cancelled");
+    }
+
+    /// A step may own the upstream's body, whose connection the slot counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_step_drops_what_it_owns_before_the_slot_is_freed() {
+        struct Body<'a>(&'a ActiveDownloads, &'a parking_lot::Mutex<Vec<usize>>);
+        impl Drop for Body<'_> {
+            fn drop(&mut self) {
+                self.1.lock().push(self.0.upstream_slots());
+            }
+        }
+
+        let active = ActiveDownloads::new();
+        let key = key("unopened.deb");
+        let at_drop = parking_lot::Mutex::new(Vec::new());
+
+        let body = Body(&active, &at_drop);
+        let (barrier, reservation, _) = holding_partial(&active, &key).await;
+        let failed = barrier
+            .open(reservation, async |_partial| {
+                Ok((open_fresh(PartialDownload::Scratch)?, body))
+            })
+            .await;
+        assert!(failed.is_err());
+
+        let body = Body(&active, &at_drop);
+        let (barrier, ..) = holding_partial(&active, &key).await;
+        let failed = barrier
+            .run(async |_barrier| {
+                open_fresh(PartialDownload::Scratch)?;
+                Ok(body)
+            })
+            .await;
+        assert!(failed.is_err());
+
+        assert_eq!(*at_drop.lock(), [1, 1]);
+        assert_eq!(active.upstream_slots(), 0);
     }
 
     /// Runs its closure when the progress channel wakes it, which the sender
@@ -1696,7 +1891,8 @@ mod tests {
         ));
         assert_eq!(metrics::DOWNLOADS_ABORTED_CANCELLED.get(), cancelled + 1);
         assert_eq!(active.len(), 0);
-        assert!(!is_claimed(&partial), "the claim went before the entry");
+        let retired = active.take_retirement().expect("the entry is retired");
+        assert!(!retired.claimed_partials.contains(&partial));
         assert!(partial.exists(), "the partial is kept for a resume");
         assert!(!destination.exists());
     }
@@ -1789,13 +1985,14 @@ mod tests {
             .acquire(&details.client, length, 0, None, &key.cache_name)
             .await
             .expect("unlimited quota");
-        let (_settled, download, writer) = init.download(
-            partial_guard(),
-            shared_cache_file(b""),
-            length,
-            quota,
-            Arc::new(UpstreamMetadata::default()),
-        );
+        let (target, ()) = init
+            .open(quota, async |_partial| {
+                Ok((download_target(partial_guard()), ()))
+            })
+            .await
+            .expect("the step succeeds");
+        let (_settled, download, (_, writer)) =
+            target.download(length, Arc::new(UpstreamMetadata::default()));
         let rename = download.begin_rename(writer);
         assert!(Arc::ptr_eq(&identity, rename.download.registration.key()));
         drop(rename);

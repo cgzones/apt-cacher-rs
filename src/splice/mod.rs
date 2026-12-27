@@ -62,7 +62,7 @@ use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_
 use crate::index_parser::HashAlgo;
 use crate::integrity::{self, note_cached_index_touch, note_release_revalidated};
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
-use crate::partial_file::{self, ResumeLog, log_resume};
+use crate::partial_file::{DownloadTarget, PartialDownload, ResumeLog, log_resume};
 use crate::precise_instant::PreciseInstant;
 use crate::rate_checker::RateChecker;
 use crate::relay_limiter;
@@ -308,9 +308,9 @@ struct HeadValidators {
 }
 
 /// Reserve the cache quota and open the file the body is written into: the
-/// quota reservation, the download file per `partial`, the validator
-/// xattrs (plus the expected size on a permanent file), and the
-/// `InitBarrier -> DownloadBarrier` transition.
+/// quota reservation, the download file per the barrier's partial, the
+/// validator xattrs (plus the expected size on a permanent file), and the
+/// transitions from the `InitBarrier` to the `DownloadBarrier`.
 ///
 /// `prev_file_size` is the size of the cached copy the commit replaces (the
 /// bytes the overwrite frees), `0` when there is none: the size
@@ -345,7 +345,6 @@ async fn prepare_cache_target(
     client: ClientConn<'_>,
     conn_details: &ConnectionDetails,
     upstream_resp: &UpstreamResponse,
-    partial: partial_file::PartialDownload,
     total_content_length: NonZero<u64>,
     prev_file_size: u64,
     ibarrier: InitBarrier,
@@ -359,6 +358,7 @@ async fn prepare_cache_target(
     // `dest_path` is pure path construction.
     let dest_path = conn_details.cache_file_path();
     let filename = Path::new(&conn_details.cache_name);
+    let partial = ibarrier.partial();
     let reservation = match global_cache_quota()
         .acquire(
             &conn_details.client,
@@ -371,8 +371,6 @@ async fn prepare_cache_target(
     {
         Ok(reservation) => reservation,
         Err(_err @ QuotaExceeded) => {
-            // The claim on the partial goes before the entry.
-            drop(partial);
             client
                 .decline(ibarrier, Declined::QuotaExceeded, quota_phase)
                 .await?;
@@ -380,12 +378,8 @@ async fn prepare_cache_target(
         }
     };
 
-    // Create/open the output file: the partial path for permanent files, a
-    // scratch file for volatile ones. The permanent arms take over the
-    // caller's path guard, whose `OnDrop::Keep` is what leaves a failed
-    // download's partial on disk for a later resume; the volatile scratch file
-    // is removed on drop instead. A resumed `206` keeps the partial's validators
-    // it does not repeat (`inherit_resumed`).
+    // A resumed `206` keeps the partial's validators it does not repeat
+    // (`inherit_resumed`).
     let download_meta = UpstreamMetadata::from_upstream(
         upstream_resp.etag.as_deref(),
         upstream_resp.last_modified.as_deref(),
@@ -393,44 +387,28 @@ async fn prepare_cache_target(
     .inherit_resumed(partial.resumed_validators());
     let target_file = partial.target_file();
     let resume_offset = partial.offset();
-    let (ibarrier, (download_file, reader, guard, reservation, last_modified, cache_time)) =
-        ibarrier
-            .run(async |_barrier| {
-                // Owned by this step: a failure drops it, and with it the claim
-                // on the partial, before the entry is retired.
-                let reservation = reservation;
-                let partial_file::DownloadTarget {
-                    writer: download_file,
-                    reader,
-                    guard,
-                } = partial.into_target(filename, None).await?;
-                let (last_modified, cache_time): (LastModified, HttpDate) = if let Some(value) =
-                    download_meta.last_modified.as_ref()
-                {
-                    (value.clone(), value.time())
-                } else {
-                    // The creation date the synthesized `Last-Modified` falls back
-                    // to; read now, before any byte lands, so a resumed partial
-                    // keeps its first attempt's and the head matches what later
-                    // cache hits report. Only this arm pays the stat (and can fail
-                    // on it): a validated upstream value needs nothing from the file.
-                    let mdata =
-                        regular_file_metadata_typed(&download_file, &guard, "stat download file")?;
-                    let file_date =
-                        cache_file_http_date(&mdata, birth_time(&download_file, &mdata).ok());
-                    (LastModified::from_date(file_date), file_date)
-                };
-                Ok((
-                    download_file,
-                    reader,
-                    guard,
-                    reservation,
-                    last_modified,
-                    cache_time,
-                ))
-            })
-            .await
-            .map_err(SpliceProxyError::ReportedBeforeHeader)?;
+    let (tbarrier, (last_modified, cache_time)) = ibarrier
+        .open(reservation, async |partial| {
+            let target = partial.into_target(filename, None).await?;
+            let dates: (LastModified, HttpDate) = if let Some(value) =
+                download_meta.last_modified.as_ref()
+            {
+                (value.clone(), value.time())
+            } else {
+                // The creation date the synthesized `Last-Modified` falls back
+                // to; read now, before any byte lands, so a resumed partial
+                // keeps its first attempt's and the head matches what later
+                // cache hits report. Only this arm pays the stat (and can fail
+                // on it): a validated upstream value needs nothing from the file.
+                let file = &target.writer;
+                let mdata = regular_file_metadata_typed(file, &target.guard, "stat download file")?;
+                let file_date = cache_file_http_date(&mdata, birth_time(file, &mdata).ok());
+                (LastModified::from_date(file_date), file_date)
+            };
+            Ok((target, dates))
+        })
+        .await
+        .map_err(SpliceProxyError::ReportedBeforeHeader)?;
     let validators = HeadValidators {
         etag: download_meta.etag.clone(),
         last_modified,
@@ -442,10 +420,7 @@ async fn prepare_cache_target(
         cache_time,
         validators.etag.as_deref(),
     ) else {
-        // The download fetches nothing. Its claim on the partial goes before
-        // the entry, as in `splice_proxy`'s relay arm.
-        drop((guard, reservation));
-        let _settled = ibarrier.decline(Declined::RangeNotSatisfiable);
+        let _settled = tbarrier.decline(Declined::RangeNotSatisfiable);
         ResponseHead::range_not_satisfiable(total_content_length.get())
             .write_to(client, WireBody::None)
             .await
@@ -461,19 +436,11 @@ async fn prepare_cache_target(
         CachedFlavor::Permanent => Some(total_content_length.get()),
         CachedFlavor::Volatile => None,
     };
-    write_upstream_metadata(
-        &download_file,
-        &guard,
-        &download_meta,
-        expected_size,
-        target_file,
-    );
-    let download_path = CachePath::clone(&guard);
-    let (_settled, dbarrier, lease) = ibarrier.download(
-        guard,
-        reader,
+    let DownloadTarget { writer, guard, .. } = tbarrier.target();
+    write_upstream_metadata(writer, guard, &download_meta, expected_size, target_file);
+    let download_path = CachePath::clone(guard);
+    let (_settled, dbarrier, (download_file, lease)) = tbarrier.download(
         ContentLength::Exact(total_content_length),
-        reservation,
         Arc::new(download_meta),
     );
 
@@ -618,7 +585,7 @@ async fn plan_upstream_response(
     conn_details: &ConnectionDetails,
     host_authority: &str,
     upstream_path: &str,
-    resume: &mut partial_file::PartialDownload,
+    resume: &mut PartialDownload,
     validators: Option<&UpstreamMetadata>,
     stale: Option<StaleCopy>,
 ) -> Result<(UpstreamExchange, DownloadPlan<StaleCopy>), DownloadFailure> {
@@ -1081,14 +1048,11 @@ pub(crate) async fn splice_proxy(
         return Ok(SpliceProxyOutcome::Served);
     }
 
-    let (ibarrier, (resume, exchange, plan, prev_file_size)) = ibarrier
+    let (ibarrier, (exchange, plan, prev_file_size)) = ibarrier
         .run(async |barrier| {
-            let mut resume = partial_file::prepare_partial_resume(
-                barrier,
-                conn_details.cached_flavor(),
-                ResumeLog::SpliceProxy,
-            )
-            .await?;
+            let resume = barrier
+                .prepare_partial(conn_details.cached_flavor(), ResumeLog::SpliceProxy)
+                .await?;
             let (validators, stale) = read_volatile_validators(conn_details)?.unzip();
             // The size a download's commit frees by replacing the stale copy,
             // read before the planner takes the copy.
@@ -1112,14 +1076,14 @@ pub(crate) async fn splice_proxy(
                 conn_details,
                 &host_authority,
                 upstream_path,
-                &mut resume,
+                resume,
                 validators,
                 stale,
             )
             .await
             .inspect_err(|_| revalidation.failed())?;
             revalidation.responded(exchange.response.status_code);
-            Ok((resume, exchange, plan, prev_file_size))
+            Ok((exchange, plan, prev_file_size))
         })
         .await
         .map_err(SpliceProxyError::ReportedBeforeHeader)?;
@@ -1184,10 +1148,6 @@ pub(crate) async fn splice_proxy(
             .await;
         }
         DownloadPlan::Relay => {
-            // Released before the entry is retired: a request arriving during
-            // the relay would find the partial still claimed and download to
-            // a scratch file.
-            drop(resume);
             // `decline` gives back the upstream-download slot before the body
             // is relayed, so the relay holds a slot of its own until it ends.
             // Admitted before `decline`, so joiners learn the 503 a refusal
@@ -1219,8 +1179,6 @@ pub(crate) async fn splice_proxy(
             });
         }
         DownloadPlan::Reject(reason) => {
-            // As for a relay: the claim goes before the entry.
-            drop(resume);
             let _settled = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
@@ -1229,7 +1187,7 @@ pub(crate) async fn splice_proxy(
             total: ContentLength::Exact(total),
             body: ContentLength::Exact(body),
         } => {
-            let resume_offset = resume.offset();
+            let resume_offset = ibarrier.partial().offset();
             log_resume(
                 ResumeLog::SpliceProxy,
                 conn_details,
@@ -1262,7 +1220,6 @@ pub(crate) async fn splice_proxy(
         Ok(splice_count) => splice_count,
         // Declined before any cache file exists.
         Err(reason) => {
-            drop(resume);
             let _settled = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
@@ -1288,7 +1245,6 @@ pub(crate) async fn splice_proxy(
         client,
         conn_details,
         &upstream_resp,
-        resume,
         total_content_length,
         prev_file_size,
         ibarrier,

@@ -2,12 +2,12 @@
 //! is written to, the scratch file a volatile one uses, and the
 //! [`DownloadPath`] guard that decides what happens to either on drop.
 //!
-//! One download runs `InitBarrier` (`guards.rs`) -> [`prepare_partial_resume`]
-//! (open or reserve the `.partial`) -> [`PartialDownload::into_target`] ->
-//! `RenameBarrier::commit` (`guards.rs`), which consumes the [`DownloadPath`] on
-//! the atomic rename. The `.partial` lives in the `tmp/` sibling of the
-//! rename target ([`CachePaths::partial_file`]) so that rename never crosses
-//! a filesystem.
+//! One download runs [`prepare_partial_resume`] (open or reserve the
+//! `.partial`) -> [`PartialDownload::into_target`] -> `RenameBarrier::commit`,
+//! which consumes the [`DownloadPath`] on the atomic rename; the barriers of
+//! `guards.rs` hold what each step returned. The `.partial` lives in the
+//! `tmp/` sibling of the rename target ([`CachePaths::partial_file`]) so that
+//! rename never crosses a filesystem.
 //!
 //! [`prepare_partial_resume`] claims the `.partial` path before it touches it
 //! (`partial_claim`), and every guard over a kept partial carries that claim,
@@ -23,7 +23,7 @@ use std::{fmt, num::NonZero, ops::Deref, path::Path};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    cache_layout::{CachedFlavor, ConnectionDetails},
+    cache_layout::{CacheEntryKey, CachedFlavor, ConnectionDetails},
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
     cache_paths::{CachePath, CachePaths},
     cache_quota::{CacheQuota, ReservedPartial, partial_len},
@@ -34,7 +34,6 @@ use crate::{
         nofollow_options, regular_metadata_blocking,
     },
     global_cache_quota,
-    guards::InitBarrier,
     http_etag::{ETag, StrongETag},
     http_last_modified::LastModified,
     humanfmt::HumanFmt,
@@ -245,8 +244,8 @@ impl PartialDownload {
     }
 }
 
-/// Open any existing partial download for `ibarrier`'s target and decide
-/// whether it can be safely resumed. A volatile file has none.
+/// Open any existing partial download of `key`'s file and decide whether it
+/// can be safely resumed. A volatile file has none.
 ///
 /// Strong-validator requirement: a partial is only resumable when it carries
 /// a stored upstream `ETag` that is strong (no `W/`).  RFC 9110 §13.1.5
@@ -266,23 +265,16 @@ impl PartialDownload {
 ///
 /// On `Err` the partial path is left untouched on the filesystem.
 pub(crate) async fn prepare_partial_resume(
-    ibarrier: &InitBarrier,
+    key: &CacheEntryKey,
     flavor: CachedFlavor,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, CacheError> {
     if flavor != CachedFlavor::Permanent {
         return Ok(PartialDownload::Scratch);
     }
-    let path = partial_path_for_barrier(CachePaths::global(), ibarrier);
+    let path = partial_path_for_key(CachePaths::global(), key);
     let quota = global_cache_quota().clone();
-    prepare_partial_resume_at(
-        path,
-        quota,
-        ibarrier.cache_name(),
-        ibarrier.mirror(),
-        speaker,
-    )
-    .await
+    prepare_partial_resume_at(path, quota, &key.cache_name, &key.mirror, speaker).await
 }
 
 /// Which backend's voice the log lines of a resume take. The hyper path logs
@@ -761,16 +753,17 @@ pub(crate) async fn create_scratch_file(
 /// (`{anchor}/tmp/{cache_name}.partial`), so the atomic `rename(2)` after the
 /// download finishes stays within the same filesystem.
 ///
-/// The site comes from [`InitBarrier::site`], which resolves the alias'
-/// main host exactly like `ConnectionDetails::site` does for the rename
-/// target; using the same host on both sides is what keeps the sibling
-/// guarantee.
-fn partial_path_for_barrier(paths: CachePaths<'_>, ibarrier: &InitBarrier) -> CachePath {
-    let filename = format!(
-        "{cache_name}{PARTIAL_SUFFIX}",
-        cache_name = ibarrier.cache_name()
-    );
-    paths.partial_file(ibarrier.layout(), ibarrier.site(), Path::new(&filename))
+/// The key's mirror is the alias-resolved one `ConnectionDetails::site` reads
+/// for the rename target; using the same host on both sides is what keeps the
+/// sibling guarantee.
+fn partial_path_for_key(paths: CachePaths<'_>, key: &CacheEntryKey) -> CachePath {
+    let CacheEntryKey {
+        mirror,
+        cache_name,
+        layout,
+    } = key;
+    let filename = format!("{cache_name}{PARTIAL_SUFFIX}");
+    paths.partial_file(*layout, mirror.site(), Path::new(&filename))
 }
 
 enum PartialInspection {

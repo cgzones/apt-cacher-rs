@@ -1284,7 +1284,7 @@ pub(crate) fn deb_url(upstream: &MockUpstream) -> String {
 }
 
 /// Compute the partial file path for a test mirror.
-/// Mirrors the logic of `partial_path_for_barrier` in `src/partial_file.rs` using the
+/// Mirrors the logic of `partial_path_for_key` in `src/partial_file.rs` using the
 /// mirror cache directory structure.
 pub(crate) fn test_partial_path(
     cache_dir: impl AsRef<Path>,
