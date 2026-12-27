@@ -190,11 +190,11 @@ impl AllocatorTuning {
     pub(crate) fn log(self) {
         match self {
             Self::Pinned(threshold) => {
-                tracing::debug!("Allocator mmap threshold pinned at {threshold} bytes");
+                tracing::debug!("Allocator mmap and trim thresholds pinned at {threshold} bytes");
             }
             Self::Rejected(threshold) => {
                 tracing::warn!(
-                    "Failed to set the allocator's mmap threshold to {threshold} bytes; freed index buffers may stay resident"
+                    "Failed to set the allocator's mmap and trim thresholds to {threshold} bytes; freed index buffers may stay resident"
                 );
             }
         }
@@ -223,20 +223,26 @@ fn pinned_threshold(largest_buffer: usize) -> usize {
 /// through `mmap(2)` would be a mapping and a round of page faults per
 /// transfer.
 ///
+/// Pinning stops glibc raising its trim threshold too, which would leave it
+/// at 128 KiB: an arena would hand every freed 256 KiB read batch back to the
+/// kernel, for the next one to fault in again.
+///
 /// Call it before the process starts a second thread: glibc lists
 /// `mallopt(3)` as MT-unsafe. The outcome is returned for logging because
-/// logging is not up yet at that point. It overrides a
-/// `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=` the operator may have set.
+/// logging is not up yet at that point. It overrides the `mmap_threshold`
+/// and `trim_threshold` the operator may have set in `GLIBC_TUNABLES`.
 #[cfg(target_env = "gnu")]
 #[must_use]
 pub(crate) fn tune_allocator(largest_buffer: usize) -> AllocatorTuning {
     let threshold = pinned_threshold(largest_buffer);
     let value = nix::libc::c_int::try_from(threshold).expect("at most 32 MiB");
-    // SAFETY: `mallopt(3)` takes two integers and only writes the
-    // allocator's parameters; the caller keeps every other thread from
-    // allocating meanwhile (see above).
-    let ok = unsafe { nix::libc::mallopt(nix::libc::M_MMAP_THRESHOLD, value) };
-    if ok == 1 {
+    let set = |param| {
+        // SAFETY: `mallopt(3)` takes two integers and only writes the
+        // allocator's parameters; the caller keeps every other thread from
+        // allocating meanwhile (see above).
+        unsafe { nix::libc::mallopt(param, value) == 1 }
+    };
+    if set(nix::libc::M_MMAP_THRESHOLD) && set(nix::libc::M_TRIM_THRESHOLD) {
         AllocatorTuning::Pinned(threshold)
     } else {
         AllocatorTuning::Rejected(threshold)
@@ -359,7 +365,13 @@ mod tests {
         );
         drop(bigger);
         assert_eq!(allocator_stats().mmapped, before, "and unmapped on free");
+        let held = allocator_stats().retained;
         drop(buffer);
+        let freed = allocator_stats().retained;
+        assert!(
+            freed >= held + largest as u64 / 2,
+            "a freed buffer must not be trimmed: retained {held}, then {freed}"
+        );
     }
 
     #[test]
