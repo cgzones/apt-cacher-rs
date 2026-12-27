@@ -102,7 +102,10 @@ use crate::{
     response_head::ResponseHead,
     scheme_cache::{self, SchemeDecision, canonical_upstream_authority},
     static_assert,
-    transfer_error::{CacheError, DeliveryFailure, DownloadFailure, InternalError, UpstreamError},
+    transfer_error::{
+        CacheError, DeliveryFailure, DownloadFailure, InternalError, ReportedUpstream,
+        UpstreamError,
+    },
     upstream_head::{
         BodyFraming, ContentLength, DownloadPlan, FetchMode, RejectGates, RelayedHeaders,
         ResumeGates, UpstreamHead, is_followed_redirect, plan_download, plan_fresh_download,
@@ -2177,43 +2180,47 @@ pub(crate) async fn process_cache_request(
 }
 
 /// The mirror's current version of a cached file, for cleanup's own use: the
-/// cached copy if the mirror confirms it. `None` if nothing is cached or the
-/// fetch fails (logged). Neither replaces the cached copy nor takes a download
-/// slot, which cleanup's next fetch may need.
+/// cached copy if the mirror confirms it. `Ok(None)` if nothing is cached, the
+/// answer is neither a 200 nor a confirming 304, or on a local failure; `Err`
+/// if the exchange failed or the content is too large. Failures are logged.
+/// Neither replaces the cached copy nor takes a download slot, which cleanup's
+/// next fetch may need.
 pub(crate) async fn fetch_current(
     client: &HttpClient,
     conn_details: &ConnectionDetails,
     path: &str,
     max_bytes: NonZero<u64>,
-) -> Option<Vec<u8>> {
+) -> Result<Option<Vec<u8>>, ReportedUpstream> {
     let mirror = &conn_details.mirror;
     let cache_path = conn_details.cache_file_path();
     let cached = match CacheFile::open_read(&cache_path).await {
-        Ok(file) => file?.into_regular(&cache_path).ok()?,
+        Ok(Some(file)) => match file.into_regular(&cache_path) {
+            Ok(cached) => cached,
+            Err(CacheAccessFailure(_)) => return Ok(None),
+        },
+        Ok(None) => return Ok(None),
         Err(err) => {
             error!(
                 "Cleanup failed to open cached file {cache_path}; not checking it for a newer version:  {}",
                 ErrorReport(&err)
             );
-            return None;
+            return Ok(None);
         }
     };
 
-    match fetch_current_of(client, conn_details, path, max_bytes, cached, &cache_path).await {
-        Ok(content) => content,
+    let result = fetch_current_of(client, conn_details, path, max_bytes, cached, &cache_path).await;
+    let context = format_args!(
+        "Cleanup failed to check {} from mirror {mirror} for a newer version; continuing without it",
+        conn_details.cache_name
+    );
+    match result {
+        Ok(current) => Ok(current),
+        Err(DownloadFailure::Upstream(err)) => Err(err.conclude(Some(mirror), |err| {
+            warn_once_or_info_logged!("{context}:  {}", ErrorReport(err))
+        })),
         Err(failure) => {
-            let context = format_args!(
-                "Cleanup failed to check {} from mirror {mirror} for a newer version; continuing without it",
-                conn_details.cache_name
-            );
-            if let DownloadFailure::Upstream(err) = failure {
-                let _reported = err.conclude(Some(mirror), |err| {
-                    warn_once_or_info_logged!("{context}:  {}", ErrorReport(err))
-                });
-            } else {
-                let _reported = failure.conclude(mirror, context);
-            }
-            None
+            let _reported = failure.conclude(mirror, context);
+            Ok(None)
         }
     }
 }

@@ -871,14 +871,18 @@ fn cleanup_does_not_register_an_index_its_release_contradicts() {
     let outcome = cleanup_after_republishing("", IN_RELEASE, |_mock, _server, _old, _new| {});
     assert_eq!(outcome, contradicted, "unchanged Release");
 
+    let mut upstream = None;
     let outcome = cleanup_after_republishing("", IN_RELEASE, |mock, _server, _old, _new| {
         mock.route(IN_RELEASE, b"");
+        upstream = Some(mock.clone());
     });
     assert_eq!(
         outcome,
         refused("InRelease: upstream protocol failure: empty body"),
         "failed refetch"
     );
+    let asked = upstream.expect("republished").recorded_paths();
+    assert!(!asked.iter().any(|path| path == RELEASE), "{asked:?}");
 
     // Nothing was asked that a 304 could confirm.
     let outcome = cleanup_after_republishing("", RELEASE, |mock, server, _old, new| {

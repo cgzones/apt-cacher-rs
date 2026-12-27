@@ -415,8 +415,11 @@ mod via_hyper {
     ) {
         for (_leaf, details, path) in release_requests(conn_details, index_path) {
             let client = &appstate.https_client;
-            if let Some(body) = fetch_current(client, &details, &path, MAX_RELEASE_SIZE).await {
-                ingest_fetched_release(&details.mirror, &path, &body);
+            match fetch_current(client, &details, &path, MAX_RELEASE_SIZE).await {
+                Ok(Some(body)) => ingest_fetched_release(&details.mirror, &path, &body),
+                Ok(None) => {}
+                // Don't wait for a stalled mirror twice.
+                Err(_reported) => break,
             }
         }
     }

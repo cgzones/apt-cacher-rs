@@ -396,7 +396,6 @@ impl UpstreamError {
 
 /// An upstream failure concluded outside any download runner; see
 /// [`UpstreamError::conclude`].
-#[cfg(feature = "splice")]
 pub(crate) type ReportedUpstream = Reported<UpstreamError>;
 
 impl ClientError {
