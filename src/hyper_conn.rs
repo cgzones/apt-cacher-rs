@@ -50,8 +50,8 @@ use crate::{
     AppState, Scheme,
     accounted_body::{AccountedBody, Subject},
     active_downloads::{
-        Admission, Declined, JoinFailure, Origination, Progress, Serveable, StatusCell,
-        at_capacity_refusal, await_progress, await_serveable,
+        Admission, Declined, JoinFailure, Origination, Serveable, StatusReader,
+        at_capacity_refusal, await_serveable,
     },
     build_info::{APP_USER_AGENT, APP_VIA},
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
@@ -103,8 +103,8 @@ use crate::{
     scheme_cache::{self, SchemeDecision, canonical_upstream_authority},
     static_assert,
     transfer_error::{
-        CacheError, DeliveryFailure, DownloadFailure, InternalError, ReportedUpstream,
-        UpstreamError,
+        CacheError, DeliveryFailure, DownloadFailure, InternalError, ReportedDownloadFailure,
+        ReportedUpstream, UpstreamError,
     },
     upstream_head::{
         BodyFraming, ContentLength, DownloadPlan, FetchMode, RejectGates, RelayedHeaders,
@@ -797,18 +797,12 @@ fn relay_response(response: Response<Incoming>, subject: Subject) -> Response<Pr
 }
 
 #[must_use]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the fields of one Serveable::InProgress plus the request context; \
-              a carrier struct would only rename them"
-)]
 fn serve_unfinished_file(
     conn_details: ConnectionDetails,
     file: RegularCacheFile,
     file_path: CachePath,
-    status: Arc<StatusCell>,
+    mut status: StatusReader,
     content_length: ContentLength,
-    mut receiver: tokio::sync::watch::Receiver<()>,
     upstream_metadata: &UpstreamMetadata,
     role: Role,
 ) -> Response<ProxyCacheBody> {
@@ -826,7 +820,7 @@ fn serve_unfinished_file(
         let mut file = PositionalReader::new(file, 0);
         let batch = growing_file_batch(content_length, config.buffer_size);
         let result = async {
-            let mut draining = false;
+            let mut ended = None;
             let mut total: u64 = 0;
             loop {
                 loop {
@@ -859,28 +853,19 @@ fn serve_unfinished_file(
                     // The read ended at the end of the file, and whatever is
                     // appended from here on is announced: do not spend a
                     // blocking-pool round trip on reading nothing.
-                    if count < batch.min(PositionalReader::MAX_READ) && !draining {
+                    if count < batch.min(PositionalReader::MAX_READ) && ended.is_none() {
                         break;
                     }
                 }
-                if draining {
-                    return Ok(());
+                if let Some(end) = ended {
+                    return end;
                 }
-                let progress = tokio::select! {
-                    progress = await_progress(
-                        &mut receiver,
-                        &status,
-                        "follow growing cache file",
-                        "download progress closed in nonterminal state",
-                    ) => progress?,
+                ended = tokio::select! {
+                    ended = status.progress() => ended,
                     // Do not hold the file and the read buffer for a client
                     // that is gone.
                     () = tx.closed() => return Err(DeliveryFailure::Cancelled),
                 };
-                match progress {
-                    Progress::More => {}
-                    Progress::Drained => draining = true,
-                }
             }
         }
         .await;
@@ -1019,10 +1004,10 @@ fn serve_cached_file(
 async fn serve_downloading_file(
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
-    status: Arc<StatusCell>,
+    mut status: StatusReader,
     role: Role,
 ) -> Response<ProxyCacheBody> {
-    let joined = await_serveable(&status, &conn_details).await;
+    let joined = await_serveable(&mut status, &conn_details).await;
     serve_joined(joined, conn_details, req, status, role)
 }
 
@@ -1033,7 +1018,7 @@ fn serve_joined(
     joined: Result<Serveable, JoinFailure>,
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
-    status: Arc<StatusCell>,
+    status: StatusReader,
     role: Role,
 ) -> Response<ProxyCacheBody> {
     match joined {
@@ -1041,7 +1026,6 @@ fn serve_joined(
             file,
             path,
             content_length,
-            rx,
             meta,
         }) => serve_unfinished_file(
             conn_details,
@@ -1049,7 +1033,6 @@ fn serve_joined(
             path,
             status,
             content_length,
-            rx,
             &meta,
             role,
         ),
@@ -1114,8 +1097,8 @@ async fn serve_volatile_file(
 ///
 /// A joiner the originator's decline does not bind
 /// ([`JoinFailure::exempts`]: cleanup behind a verify-throttled client)
-/// looks the resource up again and, once the declined entry is retired,
-/// originates the fetch the pre-upstream gate lets it make.
+/// registers again: the declined entry is retired by then, so it originates
+/// the fetch the pre-upstream gate lets it make.
 async fn serve_cache_miss(
     conn_details: ConnectionDetails,
     req: Request<Empty<()>>,
@@ -1132,7 +1115,7 @@ async fn serve_cache_miss(
                 }
                 serve_new_file(conn_details, origination, req, miss, cache_path, appstate).await
             }
-            Admission::Joiner { status } => {
+            Admission::Joiner { mut status } => {
                 conn_details.count_fetch_role(FetchRole::Joiner);
                 if miss == MissReason::Absent {
                     trace!(
@@ -1149,14 +1132,10 @@ async fn serve_cache_miss(
                         conn_details.cache_name, conn_details.mirror, conn_details.client
                     );
                 }
-                let joined = await_serveable(&status, &conn_details).await;
+                let joined = await_serveable(&mut status, &conn_details).await;
                 if let Err(failure) = &joined
                     && failure.exempts(&conn_details.client)
                 {
-                    drop(status);
-                    // The decline publishes its status before it retires the
-                    // entry: let that removal land instead of re-joining it.
-                    tokio::task::yield_now().await;
                     continue;
                 }
                 serve_joined(joined, conn_details, &req, status, Role::Joiner)
@@ -1518,7 +1497,7 @@ fn reopen_stale(miss: MissReason, path: &Path) -> Result<Option<RegularCacheFile
 /// Decline `ibarrier`'s download as `why` and build the response its joiners
 /// answer too ([`Declined::response_parts`], with its `Retry-After`).
 fn decline_with_response(
-    ibarrier: &mut InitBarrier,
+    ibarrier: InitBarrier,
     why: Declined,
 ) -> (Settled, Response<ProxyCacheBody>) {
     let settled = ibarrier.decline(why);
@@ -1573,8 +1552,8 @@ fn withhold_userinfo(headers: &mut http::HeaderMap) {
     }
 }
 
-/// The registered-download owner retains every terminal setup failure before
-/// returning its response. Successful transitions disarm the initial guard.
+/// Originate the download and answer its client. A setup failure was reported
+/// and published to the joiners by the barrier that ended with it.
 #[must_use]
 async fn serve_new_file(
     conn_details: ConnectionDetails,
@@ -1585,17 +1564,11 @@ async fn serve_new_file(
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
     let barrier = InitBarrier::new(origination, &conn_details, req.uri().path());
-    match barrier
-        .run_settled(async |barrier| {
-            serve_new_file_worker(&conn_details, barrier, &req, miss, cache_path, &appstate).await
-        })
-        .await
-    {
-        Ok(response) => response,
+    match serve_new_file_worker(&conn_details, barrier, &req, miss, cache_path, &appstate).await {
+        Ok((_settled, response)) => response,
         Err(reported) => {
-            // The runner already reported the cause; the status/body pair is
-            // the failure's own, and only an upstream cause carries a
-            // transport reason cleanup can recover.
+            // The status/body pair is the failure's own, and only an upstream
+            // cause carries a transport reason cleanup can recover.
             let (status, body) = reported.failure().response_parts();
             let mut response = quick_response(status, body);
             if conn_details.client.is_cleanup_synthetic()
@@ -1687,59 +1660,45 @@ async fn fetch_upstream(
     Ok((redirected, Some(target)))
 }
 
-/// Runs inline in the connection future, which puts it within roughly 2 KiB
-/// of clippy's 16 KiB `large_futures` threshold. Hence the by-reference
-/// parameters below: growing this body, or taking a large value by move, will
-/// trip the lint at `process_cache_request`. Box the offending inner future
-/// rather than the runner.
-async fn serve_new_file_worker(
-    conn_details: &ConnectionDetails,
-    ibarrier: &mut InitBarrier,
-    req: &Request<Empty<()>>,
-    miss: MissReason,
-    cache_path: CachePath,
-    appstate: &AppState,
-) -> Result<(Settled, Response<ProxyCacheBody>), DownloadFailure> {
-    // TODO: upstream constant
-    const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+/// What the upstream made of the request for a new file, and what the fetch
+/// prepared for its download.
+struct NewFileFetch<'a> {
+    exchange: UpstreamExchange,
+    plan: DownloadPlan<RegularCacheFile>,
+    partial: partial_file::PartialDownload,
+    /// What was dialled last: the client's URI under the upstream's
+    /// authority, or a redirect's target.
+    req_uri: Cow<'a, Uri>,
+    /// No cached copy is there for the download to replace.
+    warn_on_override: bool,
+    /// The size of that copy, which the commit frees.
+    prev_file_size: u64,
+}
 
+/// The fallible part of [`serve_new_file_worker`] up to the plan for the
+/// upstream's answer: a retried exchange is final on return. Owns the
+/// partial, so a failure releases its claim before the entry is retired.
+async fn fetch_new_file<'a>(
+    conn_details: &ConnectionDetails,
+    ibarrier: &InitBarrier,
+    req: &'a Request<Empty<()>>,
+    miss: MissReason,
+    cache_path: &CachePath,
+    appstate: &AppState,
+) -> Result<NewFileFetch<'a>, DownloadFailure> {
     let config = global_config();
 
     // The stale copy was opened before this request owned the entry: a
     // download that committed in between replaced it. Everything below reads
     // the copy at the path now -- its size for the quota, and its validators,
     // which are looked up by key.
-    let cached = reopen_stale(miss, &cache_path)?;
+    let cached = reopen_stale(miss, cache_path)?;
     let warn_on_override = cached.is_none();
     let prev_file_size = cached.as_ref().map_or(0, |file| file.metadata().len());
 
-    for (name, value) in req.headers() {
-        match name {
-            // `Host` is deliberately NOT taken from the client: the ACL and
-            // the cache key come from the request-target authority, and a
-            // client-chosen `Host` would select another vhost on the same
-            // server while the response is cached under the permitted one.
-            &USER_AGENT | &RANGE | &IF_RANGE | &ACCEPT | &IF_MODIFIED_SINCE | &IF_NONE_MATCH
-            | &CACHE_CONTROL | &CONNECTION | &HOST => (),
-            n if n == PROXY_CONNECTION => (),
-
-            _ => {
-                metrics::UNHANDLED_REQUEST_HEADERS.increment();
-                warn_once_or_info!(
-                    "Unhandled HTTP header `{name}` with value {} in request from client {}; not forwarding it upstream",
-                    LoggedHeaderValue { name, value },
-                    conn_details.client
-                );
-            }
-        }
-    }
-    if let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
-        return Ok(decline_with_response(ibarrier, why));
-    }
-
     let metadata = cached
         .as_ref()
-        .map(|file| cache_metadata::store().resolve(&conn_details.key(), file.file(), &cache_path));
+        .map(|file| cache_metadata::store().resolve(&conn_details.key(), file.file(), cache_path));
     let revalidate = metadata.as_deref();
     let flavor = conn_details.cached_flavor();
     debug_assert!(
@@ -1763,7 +1722,7 @@ async fn serve_new_file_worker(
         revalidation.failed();
         error.into_failure()
     })?;
-    let req_uri = redirect.as_ref().unwrap_or(&upstream);
+    let req_uri = redirect.map_or(upstream, Cow::Owned);
 
     let head = UpstreamHead::from_response(&exchange.response, exchange.framing);
 
@@ -1796,7 +1755,7 @@ async fn serve_new_file_worker(
             if anomaly.needs_refetch() {
                 // A failed resume is never a revalidation. Retry the final
                 // target unconditionally, without following another redirect.
-                exchange = forward_get(&appstate.https_client, req_uri, FetchMode::Fresh(flavor))
+                exchange = forward_get(&appstate.https_client, &req_uri, FetchMode::Fresh(flavor))
                     .await
                     .map_err(RequestFailure::into_failure)?;
             }
@@ -1809,13 +1768,77 @@ async fn serve_new_file_worker(
             )
         }
     };
-    let UpstreamExchange {
-        response: fwd_response,
-        timing: head_timing,
-        sent: upstream_request_sent,
-        ..
-    } = exchange;
-    revalidation.responded(fwd_response.status());
+    revalidation.responded(exchange.response.status());
+    Ok(NewFileFetch {
+        exchange,
+        plan,
+        partial,
+        req_uri,
+        warn_on_override,
+        prev_file_size,
+    })
+}
+
+/// Runs inline in the connection future, which puts it within roughly 2 KiB
+/// of clippy's 16 KiB `large_futures` threshold. Hence the by-reference
+/// parameters below: growing this body, or taking a large value by move, will
+/// trip the lint at `process_cache_request`. Box the offending inner future.
+async fn serve_new_file_worker(
+    conn_details: &ConnectionDetails,
+    ibarrier: InitBarrier,
+    req: &Request<Empty<()>>,
+    miss: MissReason,
+    cache_path: CachePath,
+    appstate: &AppState,
+) -> Result<(Settled, Response<ProxyCacheBody>), ReportedDownloadFailure> {
+    // TODO: upstream constant
+    const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
+
+    let config = global_config();
+
+    for (name, value) in req.headers() {
+        match name {
+            // `Host` is deliberately NOT taken from the client: the ACL and
+            // the cache key come from the request-target authority, and a
+            // client-chosen `Host` would select another vhost on the same
+            // server while the response is cached under the permitted one.
+            &USER_AGENT | &RANGE | &IF_RANGE | &ACCEPT | &IF_MODIFIED_SINCE | &IF_NONE_MATCH
+            | &CACHE_CONTROL | &CONNECTION | &HOST => (),
+            n if n == PROXY_CONNECTION => (),
+
+            _ => {
+                metrics::UNHANDLED_REQUEST_HEADERS.increment();
+                warn_once_or_info!(
+                    "Unhandled HTTP header `{name}` with value {} in request from client {}; not forwarding it upstream",
+                    LoggedHeaderValue { name, value },
+                    conn_details.client
+                );
+            }
+        }
+    }
+    if let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
+        return Ok(decline_with_response(ibarrier, why));
+    }
+
+    let (ibarrier, fetch) = ibarrier
+        .run(async |barrier| {
+            fetch_new_file(conn_details, barrier, req, miss, &cache_path, appstate).await
+        })
+        .await?;
+    let NewFileFetch {
+        exchange:
+            UpstreamExchange {
+                response: fwd_response,
+                timing: head_timing,
+                sent: upstream_request_sent,
+                framing: _,
+            },
+        plan,
+        partial,
+        req_uri,
+        warn_on_override,
+        prev_file_size,
+    } = fetch;
     // The final exchange answered with a body or a 304: this is the point
     // the request's Origin row is earned, and its time to first byte is the
     // mirror's (splice records both at the same point).
@@ -1899,7 +1922,7 @@ async fn serve_new_file_worker(
             } else {
                 let Some(slot) = relay_limiter::admit(
                     config.max_passthrough_relays,
-                    req_uri,
+                    &*req_uri,
                     &conn_details.client,
                 ) else {
                     return Ok(decline_with_response(ibarrier, Declined::RelayRefused));
@@ -1940,7 +1963,7 @@ async fn serve_new_file_worker(
                     fwd_response,
                     Subject::Relay {
                         // What was dialled: an alias, or a redirect's target.
-                        host: endpoint_of(req_uri),
+                        host: endpoint_of(&req_uri),
                         path: req_uri.path().to_owned(),
                         client: conn_details.client,
                         request_received_at: conn_details.request_received_at,
@@ -2029,23 +2052,30 @@ async fn serve_new_file_worker(
     // an upstream change) early, so they survive an interrupted download.
     // Only a permanent `.partial` is ever resumed; a volatile scratch file
     // is removed on failure, so it skips the size.
+    let flavor = conn_details.cached_flavor();
     let expected_size = match (flavor, total_content_length) {
         (CachedFlavor::Permanent, ContentLength::Exact(total)) => Some(total.get()),
         (CachedFlavor::Volatile, _) | (CachedFlavor::Permanent, ContentLength::Unknown(_)) => None,
     };
+    let target_metadata = TargetMetadata {
+        validators: Arc::clone(&upstream_metadata),
+        expected_size,
+    };
+    let (ibarrier, (target, reservation, body)) = ibarrier
+        .run(async |_barrier| {
+            // Owned by this step: a failure drops the upstream's body before
+            // the slot is freed, and the claim on the partial before the entry
+            // is retired.
+            let (reservation, body) = (reservation, body);
+            let target = partial.into_target(filename, Some(target_metadata)).await?;
+            Ok((target, reservation, body))
+        })
+        .await?;
     let DownloadTarget {
         writer: outfile,
         reader,
         guard,
-    } = partial
-        .into_target(
-            filename,
-            Some(TargetMetadata {
-                validators: Arc::clone(&upstream_metadata),
-                expected_size,
-            }),
-        )
-        .await?;
+    } = target;
 
     if resume_offset > 0 {
         info!(
@@ -2070,7 +2100,7 @@ async fn serve_new_file_worker(
         reservation,
         Arc::clone(&upstream_metadata),
     );
-    let status = Arc::clone(dbarrier.status());
+    let status = dbarrier.status();
 
     {
         let cd = conn_details.clone();
@@ -2416,7 +2446,7 @@ pub(crate) enum HandoffPlan {
     #[cfg(feature = "sendfile")]
     JoinDownload {
         conn_details: ConnectionDetails,
-        status: Arc<StatusCell>,
+        status: StatusReader,
     },
     /// Dispatch declined to cache; `record_uncacheable` already ran inside
     /// the dispatcher.  Hyper forwards the request uncached.
@@ -3055,7 +3085,8 @@ mod tests {
 
     use super::{LoggedHeaderValue, Uri, host_header_from_uri, upstream_uri};
     use crate::{
-        cache_layout::CachedFlavor, upstream_head::FetchMode, xattr_helpers::XattrValue as _,
+        cache_layout::CachedFlavor, test_support::shared_cache_file, upstream_head::FetchMode,
+        xattr_helpers::XattrValue as _,
     };
 
     fn probe_client() -> super::HttpClient {
@@ -3818,25 +3849,27 @@ mod tests {
         }
     }
 
-    /// A joiner's body over a download that wrote `content`, and the
-    /// download's progress sender: dropping it completes the download.
+    /// A joiner's body over a download into `file`, and the download's
+    /// status.
     fn growing_body(
-        content: &[u8],
+        file: std::sync::Arc<crate::fs_open::SharedCacheFile>,
         content_length: super::ContentLength,
-    ) -> (super::ProxyCacheBody, tokio::sync::watch::Sender<()>) {
-        use super::{Arc, CachePath, RegularCacheFile, Role, StatusCell, UpstreamMetadata};
-        use crate::{active_downloads::ActiveDownloadStatus, test_support};
+    ) -> (super::ProxyCacheBody, crate::active_downloads::StatusWriter) {
+        use super::{Arc, CachePath, RegularCacheFile, Role, UpstreamMetadata};
+        use crate::{
+            active_downloads::{ActiveDownloadStatus, StatusWriter},
+            test_support,
+        };
 
         test_support::install_runtime_details();
-        let file = test_support::shared_cache_file(content);
         let path = CachePath::from("growing.deb");
         let meta = Arc::new(UpstreamMetadata::default());
-        let status = StatusCell::new(ActiveDownloadStatus::Verifying {
+        let (writer, status) = StatusWriter::unregistered(ActiveDownloadStatus::Download {
             file: Arc::clone(&file),
             path: path.clone(),
+            content_length,
             meta: Arc::clone(&meta),
         });
-        let (progress, receiver) = tokio::sync::watch::channel(());
         let mut conn_details = test_support::connection_details("growing.deb");
         // Accounted nowhere, so the test needs no database queue.
         conn_details.client = super::ClientInfo::new_cleanup();
@@ -3846,11 +3879,10 @@ mod tests {
             path,
             status,
             content_length,
-            receiver,
             &meta,
             Role::Joiner,
         );
-        (response.into_body(), progress)
+        (response.into_body(), writer)
     }
 
     #[tokio::test]
@@ -3865,8 +3897,9 @@ mod tests {
             .take(SINGLE_FRAME_MAX + buffer_size + 5)
             .collect();
         let length = std::num::NonZero::new(content.len() as u64).unwrap();
-        let (mut body, progress) = growing_body(&content, ContentLength::Exact(length));
-        drop(progress);
+        let (mut body, status) =
+            growing_body(shared_cache_file(&content), ContentLength::Exact(length));
+        assert!(status.begin_verify());
         let mut frames = Vec::new();
         while let Some(frame) = body.frame().await {
             frames.push(frame.unwrap().into_data().unwrap());
@@ -3889,7 +3922,7 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let length = super::ContentLength::Unknown(crate::nonzero!(u64::MAX));
-        let (mut body, _progress) = growing_body(b"begun", length);
+        let (mut body, _status) = growing_body(shared_cache_file(b"begun"), length);
         let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
         let frame = frame.try_into_mut().expect("nothing shares the frame");
         assert_eq!(frame[..], b"begun"[..]);
@@ -3901,11 +3934,11 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let length = super::ContentLength::Exact(crate::nonzero!(1000));
-        let (mut body, progress) = growing_body(b"begun", length);
+        let (mut body, status) = growing_body(shared_cache_file(b"begun"), length);
         // The reader now waits for progress instead of sending.
         body.frame().await.unwrap().unwrap();
         drop(body);
-        tokio::time::timeout(std::time::Duration::from_secs(5), progress.closed())
+        tokio::time::timeout(std::time::Duration::from_secs(5), status.abandoned())
             .await
             .expect("the reader ends while the download still runs");
     }
@@ -3915,9 +3948,9 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let length = super::ContentLength::Exact(crate::nonzero!(5));
-        let (mut body, progress) = growing_body(b"begun", length);
+        let (mut body, status) = growing_body(shared_cache_file(b"begun"), length);
         body.frame().await.unwrap().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), progress.closed())
+        tokio::time::timeout(std::time::Duration::from_secs(5), status.abandoned())
             .await
             .expect("the reader does not wait for the download to end");
         assert!(body.frame().await.is_none());
@@ -3929,12 +3962,40 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let limit = super::ContentLength::Unknown(crate::nonzero!(5));
-        let (mut body, progress) = growing_body(b"begun", limit);
+        let (mut body, status) = growing_body(shared_cache_file(b"begun"), limit);
         body.frame().await.unwrap().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(body.frame().now_or_never().is_none(), "ended at the limit");
-        drop(progress);
+        assert!(status.begin_verify());
         assert!(body.frame().await.is_none());
+    }
+
+    /// Salvage lands bytes behind the last ping. The paused clock advances
+    /// only once the reader waits at the end of the file.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_download_delivers_its_unannounced_tail_first() {
+        use crate::fs_open::SharedCacheFile;
+        use http_body_util::BodyExt as _;
+        use std::io::Write as _;
+
+        let mut writer = tempfile::NamedTempFile::new().unwrap();
+        writer.write_all(b"begun").unwrap();
+        let file = SharedCacheFile::open_beside(writer.as_file(), writer.path()).unwrap();
+        let length = super::ContentLength::Exact(crate::nonzero!(1000));
+        let (mut body, status) = growing_body(file, length);
+        let announced = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(announced[..], b"begun"[..]);
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+        writer.write_all(b", tail").unwrap();
+        drop(status);
+
+        let tail = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(tail[..], b", tail"[..]);
+        assert!(
+            body.frame().await.unwrap().is_err(),
+            "the body is cut short"
+        );
     }
 
     #[test]

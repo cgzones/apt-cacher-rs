@@ -405,6 +405,12 @@ impl InflightShare {
 }
 
 impl CacheQuota {
+    /// Make everyone who needs the accounting wait until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop {
+        self.inner.accounting.lock()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn new(initial: u64, quota_config: Option<NonZero<u64>>) -> Self {

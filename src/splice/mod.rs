@@ -82,7 +82,7 @@ use crate::upstream_head::{
 };
 use crate::{
     AppState,
-    active_downloads::{Admission, Declined, StatusCell},
+    active_downloads::{Admission, Declined, StatusReader},
     cache_metadata::{self, UpstreamMetadata, write_upstream_metadata},
     cache_paths::CachePath,
     client_counter,
@@ -119,7 +119,7 @@ impl ClientConn<'_> {
     /// failed write.
     async fn decline(
         self,
-        ibarrier: &mut InitBarrier,
+        ibarrier: InitBarrier,
         why: Declined,
         phase: &'static str,
     ) -> Result<(), SpliceProxyError> {
@@ -151,7 +151,7 @@ async fn serve_volatile_304_via_sendfile(
     stale: StaleCopy,
     update: UpstreamMetadata,
     client_range: RangeRequestHeaders<'_>,
-    mut ibarrier: InitBarrier,
+    ibarrier: InitBarrier,
 ) -> Result<SpliceProxyOutcome, SpliceProxyError> {
     let StaleCopy { file, path } = stale;
     let (updated, renewal) = cache_metadata::revalidate(conn_details.key(), &file, &path, update);
@@ -348,7 +348,7 @@ async fn prepare_cache_target(
     partial: partial_file::PartialDownload,
     total_content_length: NonZero<u64>,
     prev_file_size: u64,
-    mut ibarrier: InitBarrier,
+    ibarrier: InitBarrier,
     quota_phase: &'static str,
     client_range: RangeRequestHeaders<'_>,
     phase_416: &'static str,
@@ -374,7 +374,7 @@ async fn prepare_cache_target(
             // The claim on the partial goes before the entry.
             drop(partial);
             client
-                .decline(&mut ibarrier, Declined::QuotaExceeded, quota_phase)
+                .decline(ibarrier, Declined::QuotaExceeded, quota_phase)
                 .await?;
             return Ok(None);
         }
@@ -393,7 +393,7 @@ async fn prepare_cache_target(
     .inherit_resumed(partial.resumed_validators());
     let target_file = partial.target_file();
     let resume_offset = partial.offset();
-    let (mut ibarrier, (download_file, reader, guard, reservation, last_modified, cache_time)) =
+    let (ibarrier, (download_file, reader, guard, reservation, last_modified, cache_time)) =
         ibarrier
             .run(async |_barrier| {
                 // Owned by this step: a failure drops it, and with it the claim
@@ -697,7 +697,7 @@ async fn plan_upstream_response(
 }
 
 /// Forward a non-200/non-206 response directly to the client. Nothing is
-/// cached, so the caller's `InitBarrier` fires on its return.
+/// cached, so the caller has declined the download.
 ///
 /// Returns what becomes of the client connection: `client.action`, unless
 /// the body was relayed close-delimited (a close-delimited upstream body, or
@@ -1072,18 +1072,16 @@ pub(crate) async fn splice_proxy(
         "a query-carrying request reached the cached splice drive"
     );
 
-    let mut ibarrier = InitBarrier::new(origination, conn_details, upstream_path);
+    let ibarrier = InitBarrier::new(origination, conn_details, upstream_path);
 
     // Before anything goes upstream: a file whose recent checksum failures
     // keep it throttled is declined.
     if let Some(why) = verify_throttle::refusal(conn_details, "splice proxy: rejecting") {
-        client
-            .decline(&mut ibarrier, why, "verify-throttle 503")
-            .await?;
+        client.decline(ibarrier, why, "verify-throttle 503").await?;
         return Ok(SpliceProxyOutcome::Served);
     }
 
-    let (mut ibarrier, (resume, exchange, plan, prev_file_size)) = ibarrier
+    let (ibarrier, (resume, exchange, plan, prev_file_size)) = ibarrier
         .run(async |barrier| {
             let mut resume = partial_file::prepare_partial_resume(
                 barrier,
@@ -1200,7 +1198,7 @@ pub(crate) async fn splice_proxy(
                 &conn_details.client,
             ) else {
                 client
-                    .decline(&mut ibarrier, Declined::RelayRefused, "relay 503")
+                    .decline(ibarrier, Declined::RelayRefused, "relay 503")
                     .await?;
                 return Ok(SpliceProxyOutcome::Served);
             };
@@ -1497,7 +1495,7 @@ pub(crate) enum SpliceProxyOutcome {
     /// without a new status and without logging again.
     ClientLost,
     Concurrent {
-        status: Arc<StatusCell>,
+        status: StatusReader,
     },
     /// Origination refused by the `max_upstream_downloads` cap
     /// (`Admission::AtCapacity`); nothing was written to the client.

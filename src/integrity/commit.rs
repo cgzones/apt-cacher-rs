@@ -1,4 +1,4 @@
-//! Verify a finished download and commit it under its write lease.
+//! Verify a finished download and commit it.
 
 use std::borrow::Cow;
 use std::fs::Metadata;
@@ -6,16 +6,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use tracing::{error, warn};
+use tracing::error;
 
-use super::{INGEST_LEDGER, registry::RegistryMiss, registry_path_from_uri, schedule_ingest};
+use super::{registry::RegistryMiss, registry_path_from_uri, schedule_ingest};
 use crate::{
     cache_layout::{CacheEntryKey, ResourceKind},
     cache_paths::CachePath,
     error::ErrorReport,
     fs_open::{count_cache_failure, hint_sequential_read},
     global_checksum_registry, global_config,
-    guards::DownloadWriteLease,
+    guards::PendingCommit,
     index_parser::{self, Digest, HashAlgo, StreamedDigest},
     log_value::LogPathExt as _,
     metrics,
@@ -180,7 +180,7 @@ fn download_digest(
 pub(crate) struct RenamePlan {
     pub(crate) dest_path: CachePath,
     pub(crate) resource_kind: ResourceKind,
-    /// The download's cache entry, shared with its write lease.
+    /// The download's cache entry, shared with its [`PendingCommit`].
     ///
     /// `cache_name` is the on-disk leaf name. For a by-hash resource this is the
     /// hex digest; for `Pool` it is the basename used directly as the
@@ -416,9 +416,9 @@ impl FinishedCacheFile {
 /// Verify the finished download file and rename it into the cache.
 ///
 /// Everything that touches the disk runs as **one** blocking job owning the
-/// descriptor, the write lease and the reservation, in order: an `fstat`,
-/// the verification (on the open descriptor, never a reopen of the path),
-/// an `fsync`, [`check_path_names_file`], then the `rename(2)`.
+/// descriptor and the [`PendingCommit`], in order: an `fstat`, the
+/// verification (on the open descriptor, never a reopen of the path), an
+/// `fsync`, [`check_path_names_file`], then the `rename(2)`.
 ///
 /// The `fsync` is what keeps a partly written file from ever standing under
 /// a final cache name after a crash or power loss (`docs/threat-model.md`).
@@ -431,18 +431,17 @@ impl FinishedCacheFile {
 /// leave the file in the cache with its reservation reverted, nor a verified
 /// download behind as a `.partial`.
 ///
-/// The job owns the registry lease and the outcome. It publishes, counts and
-/// reports whatever it reaches through the lease, so cancelling the commit
-/// changes neither what joiners see nor what an operator reads, and cannot
-/// permit a retry to modify the file while it is read or to replace the
-/// partial before the queued rename runs. A cancellation skips only the
-/// post-commit ingest scheduling. A job the runtime never ran leaves the
-/// partial's guard and the reservation in the lease, whose drop releases
-/// them, publishes `Cancelled` and retires the entry.
+/// The job owns the download and thus the outcome. It publishes, counts and
+/// reports whatever it reaches, so cancelling the commit changes neither what
+/// joiners see nor what an operator reads, and cannot permit a retry to
+/// modify the file while it is read or to replace the partial before the
+/// queued rename runs. A cancellation skips only the post-commit ingest
+/// scheduling. A job the runtime never ran drops the download, which releases
+/// the partial, retires the entry and publishes `Cancelled`.
 pub(crate) async fn verify_and_rename(
     plan: &RenamePlan,
     finished: FinishedCacheFile,
-    lease: Arc<DownloadWriteLease>,
+    download: PendingCommit,
 ) -> Result<(), CommitError> {
     let verify_enabled = global_config().verify_checksums;
     let key = plan.key.as_ref().as_ref();
@@ -462,60 +461,36 @@ pub(crate) async fn verify_and_rename(
 
     let job = {
         let dest_path = plan.dest_path.clone();
-        let key = Arc::clone(&plan.key);
-        move |lease: &DownloadWriteLease| -> Result<(), CommitError> {
-            // Taken only now, and by the job, not the awaiting future: a
-            // cancelled commit cannot race the job's `rename(2)` with a
-            // scratch guard's unlink. The job defuses the guard after the
-            // rename and removes known-bad bytes on a mismatch.
-            let (guard, reservation) = lease.take_partial().expect("commit runs once per barrier");
-            let (file, verified_meta) = match finished.verify_and_sync(kind, &guard) {
+        move || -> Result<(), CommitError> {
+            let (file, verified_meta) = match finished.verify_and_sync(kind, download.path()) {
                 Ok(verified) => verified,
                 Err(err) => {
-                    // Publish the rejection before unlinking, so no joiner
-                    // is handed bytes already known to be bad.
-                    if matches!(err, CommitError::ChecksumMismatch) {
-                        lease.reject_checksum();
-                        warn!(
-                            "Checksum mismatch for {} from mirror {}; discarding the download, not caching",
-                            key.cache_name, key.mirror,
-                        );
-                    } else {
-                        lease.discard();
-                    }
-                    if matches!(err, CommitError::ChecksumMismatch | CommitError::Flush(_)) {
-                        // Rollback measures the kept bytes before unlink.
-                        drop(reservation);
-                        guard.remove_blocking();
+                    match err {
+                        CommitError::ChecksumMismatch => download.reject_checksum(),
+                        CommitError::Flush(_) => download.discard_unflushed(),
+                        CommitError::VerifyIo(_) | CommitError::Rename(_) => download.discard(),
                     }
                     return Err(err);
                 }
             };
             let bytes_received = verified_meta.len();
-            if let Err(err) = check_path_names_file(&guard, &verified_meta)
-                .and_then(|()| rename_into_cache(&guard, &dest_path))
+            let path = download.path();
+            if let Err(err) = check_path_names_file(path, &verified_meta)
+                .and_then(|()| rename_into_cache(path, &dest_path))
             {
-                if let Some(path) = guard.kept_path() {
+                if let Some(path) = path.kept_path() {
                     xattr_helpers::write(&file, path, &xattr_helpers::SyncedSize(bytes_received));
                 }
-                report_rename_failure(&guard, &dest_path, &err);
-                lease.discard();
+                report_rename_failure(path, &dest_path, &err);
+                download.discard();
                 return Err(CommitError::Rename(err));
             }
-            // The file no longer exists under its old name.
-            guard.defuse();
-            reservation.finalize(bytes_received);
-            lease.invalidate_metadata();
-            // The old mark must be gone even if cancellation skips scheduling.
-            if verify_enabled {
-                INGEST_LEDGER.invalidate(&dest_path);
-            }
-            lease.finish(dest_path);
+            download.finish(dest_path, bytes_received);
             Ok(())
         }
     };
 
-    match lease.spawn_blocking(job).await {
+    match tokio::task::spawn_blocking(job).await {
         Ok(Ok(())) => {
             // Post-commit, best-effort: ingest index files into the registry
             // so future downloads are verifiable. Detached so the client
@@ -527,7 +502,7 @@ pub(crate) async fn verify_and_rename(
         // Published, counted and reported by the job.
         Ok(Err(error)) => Err(error),
         // The runtime never ran the job (or it panicked, which aborts a
-        // release build): dropping its lease published `Cancelled`. Not a
+        // release build): dropping the download published `Cancelled`. Not a
         // `CACHE_IO_FAILURE`: no file operation failed.
         Err(join_err) => {
             error!(

@@ -263,9 +263,9 @@ impl BodyClient<'_> {
 /// How the client came out of a body transfer.
 ///
 /// A `Demoted` handle is awaited only in `commit::settle_client`, which runs
-/// only after `DownloadBarrier::begin_rename` dropped the watch sender the
-/// task may be parked on; awaiting it anywhere a `DownloadBarrier` is still
-/// owned would wait for a wake-up that cannot come.
+/// only after `DownloadBarrier::begin_rename` published the status the task
+/// may be parked on; awaiting it anywhere a `DownloadBarrier` is still owned
+/// would wait for a wake-up that cannot come.
 pub(super) enum ClientEnd {
     /// Every byte the response promised went out on the connection itself.
     Served,
@@ -1493,8 +1493,7 @@ fn spawn_file_serve(
     // the write lease with the producer. Both sides use explicit offsets.
     let file = CacheFile::from(cache.file().as_fd().try_clone_to_owned()?);
     let cache_path = cache.path.clone();
-    let receiver = barrier.subscribe();
-    let status = Arc::clone(barrier.status());
+    let status = barrier.status();
 
     Ok(tokio::spawn(async move {
         debug!(
@@ -1512,7 +1511,6 @@ fn spawn_file_serve(
             &cache_path,
             content_start,
             content_length,
-            receiver,
             status,
         )
         .await;
@@ -1715,7 +1713,7 @@ impl SplicePipes {
 ///   That park is deliberately not an unconditional flush point: every batch
 ///   ends on an EAGAIN probe (a `Pending` read on the TLS stream), so
 ///   flushing there would give back all of the batching, and joiners already
-///   blocked in `receiver.changed()` lose nothing, since `ping_batched` wakes
+///   blocked in `StatusReader::progress` lose nothing, since `ping_batched` wakes
 ///   them at this granularity anyway. A client that *joins* during the park
 ///   reads the file's current size, though, so the age bounds how far behind
 ///   the received bytes that size may be;
@@ -2350,8 +2348,7 @@ mod tests {
     async fn cache_prefix_error_reaches_shared_status_without_worker_registration() {
         let scratch = ScratchFile::new();
         let (barrier, lease) = cache_barrier(&scratch.path).await;
-        let status = Arc::clone(barrier.status());
-        let receiver = barrier.subscribe();
+        let status = barrier.status();
         let lifetime = lease.downgrade();
         let readonly = CacheFile::from(
             crate::fs_open::nofollow_options()
@@ -2372,14 +2369,13 @@ mod tests {
         assert!(writer.finish().await.is_err());
         let _reported = failure.into_reported();
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_write + 1);
-        crate::test_support::assert_progress_closed(&receiver);
         let observed = {
             let state = status.snapshot();
             let observed = match &state {
                 ActiveDownloadStatus::Aborted(AbortReason::Failed(failure)) => {
                     Some(Arc::clone(failure))
                 }
-                ActiveDownloadStatus::Init(_)
+                ActiveDownloadStatus::Init
                 | ActiveDownloadStatus::Download { .. }
                 | ActiveDownloadStatus::Verifying { .. }
                 | ActiveDownloadStatus::Finished { .. }
@@ -2886,7 +2882,7 @@ mod tests {
         let scratch = ScratchFile::new();
         std::fs::write(&scratch.path, b"resume-").unwrap();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let receiver = barrier.subscribe();
+        let status = barrier.status();
         let mut writer = CacheWriter::new(scratch.file, 7, None, lease, &scratch.path);
         let mut xfer = BodyTransfer::new(
             BodyClient::CacheOnly(ClientEnd::Absent),
@@ -2903,7 +2899,7 @@ mod tests {
         accumulate(xfer.cache.pipes_mut(), b"tail");
         xfer.write_through().await.unwrap();
         assert_eq!(xfer.cache.file_offset, 18);
-        assert!(receiver.has_changed().unwrap());
+        assert!(status.is_woken());
         assert!(xfer.cache.batch().is_empty());
         drop(xfer);
         drop(writer);

@@ -232,14 +232,6 @@ pub(crate) async fn download_barrier(
     (active, barrier, lease)
 }
 
-/// A reader's next `changed()` must report closure immediately. A closed
-/// watch can still deliver a final unseen progress ping first.
-#[track_caller]
-pub(crate) fn assert_progress_closed(progress: &tokio::sync::watch::Receiver<()>) {
-    assert!(progress.is_closed(), "the progress sender is still live");
-    assert!(!progress.borrow().has_changed(), "unseen progress ping");
-}
-
 fn runtime_details(config: crate::config::Config) -> crate::RuntimeDetails {
     use crate::{
         integrity::ChecksumRegistry, nonzero, verify_throttle::VerifyThrottle,
@@ -344,7 +336,7 @@ pub(crate) async fn assert_https_retry(
 }
 
 /// Returns (connecting socket, accepted socket).
-#[cfg(feature = "splice")]
+#[cfg(any(feature = "sendfile", feature = "splice"))]
 pub(crate) async fn connected_tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

@@ -470,6 +470,7 @@ impl InternalError {
         Self::new(operation, Cause::Io(error))
     }
 
+    #[cfg(any(feature = "splice", test))]
     pub(crate) fn invalid(operation: &'static str, reason: impl Into<String>) -> Self {
         Self::new(operation, Cause::Invalid(reason.into()))
     }

@@ -2,11 +2,10 @@
 //!
 //! The order is the hyper backend's (`hyper_conn.rs::download_file`): the
 //! connection task ends the download with [`CacheTarget::begin_rename`] --
-//! the final ping, the `Download -> Verifying` flip, the
-//! `max_upstream_downloads` slot drop and the watch sender's drop, none of
-//! which touch the disk -- and everything after that (`fsync`, verify +
-//! rename, the `Download` and `Delivery` rows, the completion line) is the
-//! [`CommitTail`] that step returns:
+//! the `max_upstream_downloads` slot drop and the `Download -> Verifying`
+//! flip, neither of which touches the disk -- and everything after that
+//! (`fsync`, verify + rename, the `Download` and `Delivery` rows, the
+//! completion line) is the [`CommitTail`] that step returns:
 //!
 //! - [`CommitTail::spawn`]: the streaming drive hands the tail to its own
 //!   task as soon as upstream finishes. The returned future settles the
@@ -22,11 +21,11 @@
 //! A demoted client (`body::spawn_file_serve`) is still writing this
 //! response through a duplicate of the connection's socket, so the connection
 //! must not read its next request before that task ends. The task parks in
-//! `receiver.changed()` with no timeout whenever it has drained the file but
-//! still owes bytes, and its guaranteed wake-up is the watch sender's drop
-//! inside `DownloadBarrier::begin_rename`. Awaiting the task while a
-//! `DownloadBarrier` is still owned would therefore deadlock. That is why the
-//! only await is in the future [`CommitTail::spawn`] returns: by then
+//! `StatusReader::progress` with no timeout whenever it has drained the file
+//! but still owes bytes, and its guaranteed wake-up is the flip to
+//! `Verifying` inside `DownloadBarrier::begin_rename`. Awaiting the task while
+//! a `DownloadBarrier` is still owned would therefore deadlock. That is why
+//! the only await is in the future [`CommitTail::spawn`] returns: by then
 //! `begin_rename` ran and the commit is spawned.
 //! Cancellation drops the verdict sender, so the commit continues and the
 //! reporter treats the delivery as lost.

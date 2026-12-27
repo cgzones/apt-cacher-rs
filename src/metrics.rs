@@ -874,7 +874,7 @@ pub(crate) static DB_OPERATION_FAILED: Signal = Signal::new();
 /// abort.
 pub(crate) static DOWNLOADS_ABORTED: Signal = Signal::new();
 /// `DOWNLOADS_ABORTED` split by cause; every abort bumps the parent and
-/// exactly one of these (`guards::count_abort`), so they sum to it.
+/// exactly one of these (`AbortReason::count`), so they sum to it.
 /// The mirror failed the transfer (`DownloadFailure::Upstream`).
 pub(crate) static DOWNLOADS_ABORTED_UPSTREAM: Signal = Signal::new();
 /// A local cache syscall failed (`DownloadFailure::Cache`), or the commit

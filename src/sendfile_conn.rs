@@ -17,7 +17,6 @@
 use std::{
     io::ErrorKind,
     os::fd::{AsFd as _, BorrowedFd},
-    sync::Arc,
 };
 #[cfg(feature = "hyper")]
 use std::{
@@ -52,10 +51,7 @@ use crate::transfer_error::UpstreamError;
 
 use crate::{
     AppState, Never,
-    active_downloads::{
-        ActiveDownloadStatus, Declined, JoinFailure, OpenReaderState, Progress, Serveable,
-        StatusCell, await_progress, await_serveable,
-    },
+    active_downloads::{Declined, JoinFailure, Serveable, StatusReader, await_serveable},
     build_info::APP_NAME,
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
     cache_layout::{CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason},
@@ -1323,10 +1319,10 @@ struct ServeSource<'a> {
     /// against: the file's length, or for a download still in flight the
     /// size it will reach.
     size: u64,
-    /// `None` for a complete cache file; for an in-flight download, the
-    /// receiver of its progress pings and its status, which
-    /// [`async_sendfile_unfinished`] follows until the download ends.
-    progress: Option<(tokio::sync::watch::Receiver<()>, Arc<StatusCell>)>,
+    /// `None` for a complete cache file; for an in-flight download, its
+    /// status, which [`async_sendfile_unfinished`] follows until the download
+    /// ends.
+    progress: Option<StatusReader>,
 }
 
 /// The serve tail shared by cached files and joined downloads.
@@ -1422,14 +1418,13 @@ async fn serve_planned(
 
     let transfer_result = match progress {
         None => async_sendfile(conn.stream, file, content_start, content_length).await,
-        Some((receiver, status)) => {
+        Some(status) => {
             async_sendfile_unfinished(
                 conn.stream,
                 file,
                 file_path,
                 content_start,
                 content_length,
-                receiver,
                 status,
             )
             .await
@@ -1983,8 +1978,7 @@ pub(crate) async fn async_sendfile_unfinished(
     file_path: &CachePath,
     content_start: u64,
     content_length: u64,
-    receiver: tokio::sync::watch::Receiver<()>,
-    status: Arc<StatusCell>,
+    status: StatusReader,
 ) -> TransferOutcome {
     let mut transferred = 0;
     match sendfile_unfinished_transfer(
@@ -1992,7 +1986,6 @@ pub(crate) async fn async_sendfile_unfinished(
         file,
         file_path,
         (content_start, content_length),
-        receiver,
         status,
         &mut transferred,
     )
@@ -2008,8 +2001,7 @@ async fn sendfile_unfinished_transfer(
     file: &CacheFile,
     file_path: &CachePath,
     (content_start, content_length): (u64, u64),
-    mut receiver: tokio::sync::watch::Receiver<()>,
-    status: Arc<StatusCell>,
+    mut status: StatusReader,
     progress: &mut u64,
 ) -> Result<(), DeliveryFailure> {
     let _counter = client_counter::ClientDelivery::new();
@@ -2023,7 +2015,7 @@ async fn sendfile_unfinished_transfer(
     let mut rate_checker = RateChecker::from_config(config);
 
     let mut remaining = content_length;
-    let mut finished = false;
+    let mut ended = None;
 
     // One dup pair for the whole transfer, reused across availability
     // windows (each window is one `sendfile_chunk_loop` call).
@@ -2048,7 +2040,8 @@ async fn sendfile_unfinished_transfer(
 
         let sendable = std::cmp::min(available, remaining);
         if sendable == 0 {
-            if finished {
+            if let Some(end) = ended {
+                end?;
                 // The download claims to be done but the file is shorter than
                 // expected — treat as unexpected EOF.
                 return Err(CacheError::invalid(
@@ -2060,22 +2053,12 @@ async fn sendfile_unfinished_transfer(
             // Wait for the sender to notify us of new data on disk. The
             // splice backend awaits its demoted file-serve only through
             // `splice::commit::settle_client`, which runs only past the
-            // barrier drop that ends this wait (see `await_progress`).
-            let progress = await_progress(
-                &mut receiver,
-                &status,
-                "sendfile open reader",
-                "unexpected download state after progress sender closed",
-            )
-            .await?;
+            // change of status that ends this wait.
+            ended = status.progress().await;
             // Time waiting for the download is not client backpressure.
             // Reset the delivery-rate window after that wait, including for
             // a tail-range reader that has not received its first byte yet.
             rate_checker = RateChecker::from_config(config);
-            match progress {
-                Progress::More => {}
-                Progress::Drained => finished = true,
-            }
             continue;
         }
 
@@ -2094,21 +2077,20 @@ async fn sendfile_unfinished_transfer(
             // sendfile(2) hit EOF mid-chunk even though fstat reported the
             // bytes as available.  Re-check the download status directly
             // rather than relying on another fstat round-trip that could
-            // race with the writer task dropping the watch sender.
-            match status.read(ActiveDownloadStatus::open_reader) {
-                OpenReaderState::Failed(failure) => {
-                    return Err(DeliveryFailure::Download(failure));
-                }
-                OpenReaderState::Drainable => finished = true,
+            // race with the writer task ending the download.
+            if let Some(end) = status.ended() {
+                end?;
+                ended = Some(Ok(()));
+            } else {
                 // The download is still in flight. Re-stat on the next
                 // iteration: if the file shrank to the current offset,
                 // the zero-available path waits for download progress.
                 // Repeated EOF with metadata still claiming available
                 // bytes would retry without that wait.
-                OpenReaderState::Incomplete => warn_once!(
+                warn_once!(
                     "sendfile: EOF at offset {file_offset} for {file_path} while the download is still in progress ({} bytes owed), retrying",
                     sendable - sent
-                ),
+                );
             }
         }
     }
@@ -2122,21 +2104,20 @@ async fn sendfile_unfinished_transfer(
 async fn serve_unfinished_sendfile(
     conn: ClientConn<'_>,
     conn_details: ConnectionDetails,
-    dl_status: Arc<StatusCell>,
+    mut dl_status: StatusReader,
     headers: RangeRequestHeaders<'_>,
 ) -> ZeroCopyResult {
     // Wait for the download to leave the Init state; a complete copy
     // (Verifying/Finished) is served like any cached file, an in-progress
-    // one below via the partial file plus the progress receiver.
-    let (file, file_path, total_size, receiver, status_meta) =
-        match await_serveable(&dl_status, &conn_details).await {
+    // one below via the partial file plus its status.
+    let (file, file_path, total_size, status_meta) =
+        match await_serveable(&mut dl_status, &conn_details).await {
             Ok(Serveable::InProgress {
                 file,
                 path,
                 content_length,
-                rx,
                 meta,
-            }) => (file, path, content_length, rx, meta),
+            }) => (file, path, content_length, meta),
             Ok(Serveable::Complete { file, path, meta }) => {
                 return serve_file_via_sendfile(
                     conn,
@@ -2169,7 +2150,6 @@ async fn serve_unfinished_sendfile(
                 failure @ (JoinFailure::Aborted(_)
                 | JoinFailure::Discarded
                 | JoinFailure::Declined(_)
-                | JoinFailure::StateCorrupted
                 | JoinFailure::CacheAccess),
             ) => {
                 let (status, msg) = failure.response_parts();
@@ -2213,7 +2193,7 @@ async fn serve_unfinished_sendfile(
             file: file.file(),
             path: &file_path,
             size: exact_size.get(),
-            progress: Some((receiver, dl_status)),
+            progress: Some(dl_status),
         },
     )
     .await
@@ -2405,6 +2385,53 @@ mod transfer_tests {
             assert!(matches!(result, Err(DeliveryFailure::Cancelled)));
             assert_eq!(offset, 0);
         });
+    }
+
+    /// Salvage lands bytes behind the last ping. The paused clock advances
+    /// only once the reader waits at the end of the file.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_download_delivers_its_unannounced_tail_first() {
+        use std::{io::Write as _, sync::Arc};
+
+        use tokio::io::AsyncReadExt as _;
+
+        use super::{CacheFile, CachePath, DeliveryEnd, async_sendfile_unfinished};
+        use crate::{
+            active_downloads::{ActiveDownloadStatus, StatusWriter},
+            fs_open::SharedCacheFile,
+            upstream_head::ContentLength,
+        };
+
+        crate::test_support::install_runtime_details();
+        let mut partial = tempfile::NamedTempFile::new().unwrap();
+        partial.write_all(b"begun").unwrap();
+        let path = CachePath::from(partial.path().to_path_buf());
+        let (writer, status) = StatusWriter::unregistered(ActiveDownloadStatus::Download {
+            file: SharedCacheFile::open_beside(partial.as_file(), &path).unwrap(),
+            path: path.clone(),
+            content_length: ContentLength::Exact(crate::nonzero!(1000)),
+            meta: Arc::default(),
+        });
+        let file = CacheFile::from(partial.reopen().unwrap());
+        let (client, mut peer) = crate::test_support::connected_tcp_pair().await;
+
+        let (outcome, ()) = tokio::join!(
+            async_sendfile_unfinished(&client, &file, &path, 0, 1000, status),
+            async {
+                let mut announced = [0; 5];
+                peer.read_exact(&mut announced).await.unwrap();
+                assert_eq!(announced, *b"begun");
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                partial.write_all(b", tail").unwrap();
+                drop(writer);
+            }
+        );
+
+        assert!(matches!(outcome.end, DeliveryEnd::Aborted(_)));
+        assert_eq!(outcome.transferred, 11);
+        let mut tail = [0; 6];
+        peer.read_exact(&mut tail).await.unwrap();
+        assert_eq!(tail, *b", tail");
     }
 
     #[cfg(feature = "splice")]

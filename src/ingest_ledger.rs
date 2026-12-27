@@ -126,6 +126,12 @@ impl IngestLedger {
         }
     }
 
+    /// Make everyone who needs the ledger wait until the guard is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop {
+        self.paths.lock()
+    }
+
     /// Settle a claimed path. `true` when the caller must run again.
     fn settle(&self, path: &Path, outcome: Outcome, epoch: u64) -> bool {
         let mut paths = self.paths.lock();

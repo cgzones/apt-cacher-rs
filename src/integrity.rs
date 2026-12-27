@@ -147,6 +147,11 @@ const INGEST_LEDGER_CAP: usize = 16_384;
 static INGEST_LEDGER: LazyLock<IngestLedger> =
     LazyLock::new(|| IngestLedger::new(INGEST_LEDGER_CAP));
 
+#[cfg(test)]
+pub(crate) fn hold_ingest_ledger() -> impl Drop {
+    INGEST_LEDGER.hold()
+}
+
 #[must_use]
 pub(crate) fn ingest_ledger_footprint() -> (Footprint, usize) {
     (INGEST_LEDGER.footprint(), INGEST_LEDGER_CAP)
@@ -217,6 +222,14 @@ pub(crate) fn note_cached_index_touch(
         cache_path,
     ) {
         metrics::INGEST_TOUCH_TRIGGERED.increment();
+    }
+}
+
+/// A commit replaced the file at `path`: its old ingest mark must be gone even
+/// if nothing schedules the ingest of the new file.
+pub(crate) fn forget_ingest(path: &Path) {
+    if global_config().verify_checksums {
+        INGEST_LEDGER.invalidate(path);
     }
 }
 
