@@ -869,6 +869,7 @@ async fn try_sendfile_request(
             1 => *conn_version = ConnectionVersion::Http11,
             0 => *conn_version = ConnectionVersion::Http10,
             v => {
+                debug_assert!(false, "httparse accepts only HTTP/1.0 and HTTP/1.1");
                 warn_once_or_info!("Unsupported HTTP/1.{v} from client {client}; returning 505");
                 return ZeroCopyResult::Invalid {
                     status: StatusCode::HTTP_VERSION_NOT_SUPPORTED,
@@ -877,6 +878,7 @@ async fn try_sendfile_request(
             }
         },
         Ok(httparse::Status::Partial) => {
+            debug_assert!(false, "the caller found the end of this head");
             match req.version {
                 Some(1) => *conn_version = ConnectionVersion::Http11,
                 Some(0) => *conn_version = ConnectionVersion::Http10,
