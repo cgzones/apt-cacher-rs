@@ -19,7 +19,6 @@ use http::uri::Authority;
 use parking_lot::RwLock;
 
 use crate::config::{Config, DomainName, HttpsUpgradeMode};
-use crate::deb_mirror::Mirror;
 use crate::mem_usage::Footprint;
 use crate::metrics;
 use crate::permitted_host_cache::port_permitted;
@@ -75,19 +74,8 @@ pub(crate) struct SchemeKeyRef<'a> {
     pub(crate) port: Option<u16>,
 }
 
-/// The splice backend keys on a `Mirror`, the hyper backend on a request
-/// `Authority`; both project to the same borrowed `(host, port)` pair.
-impl<'a> From<&'a Mirror> for SchemeKeyRef<'a> {
-    fn from(mirror: &'a Mirror) -> Self {
-        Self {
-            host: mirror.host().as_str(),
-            port: mirror.port().map(NonZero::get),
-        }
-    }
-}
-
-/// The authority's host keys the cache in the bare canonical text a
-/// `Mirror` host carries: an IPv6 literal loses the brackets its URI
+/// The authority's host keys the cache in the bare canonical text the host of
+/// a splice endpoint carries: an IPv6 literal loses the brackets its URI
 /// spelling needs (RFC 3986 §3.2.2) by slicing, so the lookup stays
 /// allocation-free. The authority must already be canonical (hyper rewrites
 /// its upstream URI through `canonical_upstream_authority` first), or the
@@ -537,8 +525,6 @@ fn forget_http_at(key: SchemeKeyRef<'_>, now: Instant) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::WireHost;
-    use crate::deb_mirror::MirrorKind;
 
     fn key(host: &str) -> SchemeKeyRef<'_> {
         SchemeKeyRef { host, port: None }
@@ -553,31 +539,11 @@ mod tests {
 
         let bare = Authority::try_from("example.invalid").expect("valid authority");
         assert_eq!(SchemeKeyRef::from(&bare).port, None);
-    }
 
-    /// hyper keys on the request authority, splice on the `Mirror`: an IPv6
-    /// mirror must be one entry in both, keyed on the bare canonical text.
-    #[test]
-    fn key_from_an_ipv6_authority_matches_the_mirror_key() {
-        let auth = Authority::try_from("[2001:db8::1]:8080").expect("valid authority");
-        let from_auth = SchemeKeyRef::from(&auth);
-        let mirror = Mirror::new(
-            WireHost::new("2001:db8::1").expect("valid host"),
-            NonZero::new(8080),
-            "debian".into(),
-            MirrorKind::Structured,
-        );
-        let from_mirror = SchemeKeyRef::from(&mirror);
-        let SchemeKeyRef { host, port } = from_auth;
-        assert_eq!((host, port), (from_mirror.host, from_mirror.port));
-        assert_eq!(host, "2001:db8::1");
-
-        assert!(record_success(from_mirror, Scheme::Http));
-        assert_eq!(
-            learned_verdict(from_auth, Instant::now()).scheme(),
-            Some(Scheme::Http),
-            "an entry splice learned is the one hyper reads"
-        );
+        let ipv6 = Authority::try_from("[2001:db8::1]:8080").expect("valid authority");
+        let k = SchemeKeyRef::from(&ipv6);
+        assert_eq!(k.host, "2001:db8::1");
+        assert_eq!(k.port, Some(8080));
     }
 
     #[test]

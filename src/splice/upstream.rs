@@ -1047,7 +1047,7 @@ mod tests {
                 let scheme = if uri.scheme() == Some(&http::uri::Scheme::HTTPS) {
                     Scheme::Https
                 } else {
-                    scheme_cache::resolve((&mirror).into(), &config)
+                    scheme_cache::resolve(UpstreamEndpoint::from(&mirror).into(), &config)
                         .fixed_scheme()
                         .unwrap_or(Scheme::Https)
                 };
@@ -1073,5 +1073,24 @@ mod tests {
         assert_eq!(key.host, "2001:db8::1");
         assert_eq!(key.port, None);
         assert_eq!(details.key().mirror.host().as_str(), "fixture.test");
+    }
+
+    /// hyper keys on the request authority, splice on the endpoint: an IPv6
+    /// mirror must be one entry in both, keyed on the bare canonical text.
+    #[test]
+    fn ipv6_endpoint_and_authority_share_a_scheme_cache_key() {
+        let host = WireHost::new("2001:db8::1").expect("valid host");
+        let endpoint = UpstreamEndpoint {
+            host: &host,
+            port: NonZero::new(8080),
+        };
+        let auth = http::uri::Authority::try_from("[2001:db8::1]:8080").expect("valid authority");
+        let from_endpoint = scheme_cache::SchemeKeyRef::from(endpoint);
+        let from_auth = scheme_cache::SchemeKeyRef::from(&auth);
+        assert_eq!(from_endpoint.host, "2001:db8::1");
+        assert_eq!(
+            (from_endpoint.host, from_endpoint.port),
+            (from_auth.host, from_auth.port)
+        );
     }
 }
