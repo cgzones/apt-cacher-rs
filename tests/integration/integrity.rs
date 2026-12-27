@@ -752,21 +752,34 @@ fn cleanup_index_fetch_from_cache_reingests_the_index() {
     server.expect_log("Checksum mismatch", Duration::from_secs(5));
 }
 
+/// The `Packages` stanza of a deb with the content `deb`.
+fn packages_stanza(deb_path: &str, deb: &[u8]) -> String {
+    format!(
+        "Package: p\nFilename: {deb_path}\nSHA256: {}\n\n",
+        sha256_hex(deb)
+    )
+}
+
+/// A `Release` of the one field `field`, listing `packages` as the amd64 index.
+fn release_listing(field: &str, packages: &str) -> String {
+    format!(
+        "{field}\nSHA256:\n {} {} main/binary-amd64/Packages\n",
+        sha256_hex(packages.as_bytes()),
+        packages.len()
+    )
+}
+
 /// A client updating by pdiff fetches `InRelease` and patches, never the whole
 /// `Packages`: cleanup's fetch of it must register the digests in every
 /// build, also hyper-less ones, which do not cache the index.
 #[test]
 fn cleanup_registers_the_digests_a_pdiff_client_never_fetches() {
     const PATCH: &[u8] = b"fake ed patch";
-    let packages = format!(
-        "Package: pdf\nFilename: pool/main/p/pdf/pdf_1.0_amd64.deb\nSHA256: {}\n\n",
-        sha256_hex(b"deb the index vouches for")
+    let packages = packages_stanza(
+        "pool/main/p/pdf/pdf_1.0_amd64.deb",
+        b"deb the index vouches for",
     );
-    let release = format!(
-        "Origin: Test\nSHA256:\n {} {} main/binary-amd64/Packages\n",
-        sha256_hex(packages.as_bytes()),
-        packages.len()
-    );
+    let release = release_listing("Origin: Test", &packages);
     let release_path = "/debian/dists/sid/InRelease";
     let packages_path = "/debian/dists/sid/main/binary-amd64/Packages";
     let patch_path = "/debian/dists/sid/main/binary-amd64/Packages.diff/\
@@ -930,19 +943,6 @@ fn cleanup_after_republishing(
     client_release: &str,
     republish: impl FnOnce(&MockUpstream, &TestServer, &str, &str),
 ) -> (bool, Option<String>) {
-    let stanza = |deb_name: &str, body: &[u8]| {
-        format!(
-            "Package: p\nFilename: pool/main/p/p/{deb_name}\nSHA256: {}\n\n",
-            sha256_hex(body)
-        )
-    };
-    let release_of = |date: &str, packages: &str| {
-        format!(
-            "Date: {date}\nSHA256:\n {} {} main/binary-amd64/Packages\n",
-            sha256_hex(packages.as_bytes()),
-            packages.len()
-        )
-    };
     let packages_path = "/debian/dists/sid/main/binary-amd64/Packages";
     let deb_path = "/debian/pool/main/n/new/new_1_amd64.deb";
     let kept: &[u8] = b"cached before the cleanup";
@@ -952,10 +952,13 @@ fn cleanup_after_republishing(
         "/debian/dists/sid/main/binary-amd64/by-hash/SHA256/{}",
         sha256_hex(empty)
     );
-    let old = stanza("kept_1_amd64.deb", kept);
-    let new = format!("{old}{}", stanza("new_1_amd64.deb", deb));
-    let old_release = release_of("Sun, 20 Sep 2026 08:00:00 UTC", &old);
-    let new_release = release_of("Sun, 20 Sep 2026 14:00:00 UTC", &new);
+    let old = packages_stanza("pool/main/p/p/kept_1_amd64.deb", kept);
+    let new = format!(
+        "{old}{}",
+        packages_stanza("pool/main/p/p/new_1_amd64.deb", deb)
+    );
+    let old_release = release_listing("Date: Sun, 20 Sep 2026 08:00:00 UTC", &old);
+    let new_release = release_listing("Date: Sun, 20 Sep 2026 14:00:00 UTC", &new);
 
     let mock = MockUpstream::routes();
     mock.route(client_release, old_release.as_bytes());

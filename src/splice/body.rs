@@ -2099,12 +2099,16 @@ mod tests {
         Arc::new(fd.as_fd().try_clone_to_owned().unwrap())
     }
 
-    async fn scratch_writer(scratch: &ScratchFile) -> CacheWriter {
+    async fn scratch_writer(
+        scratch: &ScratchFile,
+        offset: i64,
+        hash: Option<HashAlgo>,
+    ) -> CacheWriter {
         let (_barrier, lease) = cache_barrier(&scratch.path).await;
         CacheWriter::new(
             scratch.file.as_fd().try_clone_to_owned().unwrap().into(),
-            0,
-            None,
+            offset,
+            hash,
             lease,
             &scratch.path,
         )
@@ -2172,7 +2176,7 @@ mod tests {
             let scratch = ScratchFile::new();
             let (tx, rx) = create_pipe().unwrap();
             nix::unistd::write(&tx, b"body").unwrap();
-            let mut writer = scratch_writer(&scratch).await;
+            let mut writer = scratch_writer(&scratch, 0, None).await;
             let source = owned_fd(&rx);
             let file_lifetime = Arc::downgrade(&writer.core.file);
             let pipe_lifetime = Arc::downgrade(&source);
@@ -2233,8 +2237,8 @@ mod tests {
         let (mut writer, mut pipe_writer, pipe) = runtime.block_on(async {
             let (_, rx) = create_pipe().unwrap();
             (
-                scratch_writer(&scratch).await,
-                scratch_writer(&pipe_scratch).await,
+                scratch_writer(&scratch, 0, None).await,
+                scratch_writer(&pipe_scratch, 0, None).await,
                 owned_fd(&rx),
             )
         });
@@ -2473,8 +2477,7 @@ mod tests {
             let scratch = ScratchFile::new();
             std::fs::write(&scratch.path, b"0123456789").unwrap();
             nix::unistd::lseek(&scratch.file, 3, nix::unistd::Whence::SeekSet).unwrap();
-            let (_barrier, lease) = cache_barrier(&scratch.path).await;
-            let writer = CacheWriter::new(scratch.file, 6, None, lease, &scratch.path);
+            let writer = scratch_writer(&scratch, 6, None).await;
             // No promise about outside changes: a path that is gone, or
             // names another file, is how this shows that the prefix comes
             // from the download's descriptor and no path is resolved.
@@ -2963,8 +2966,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn cache_writer_keeps_small_batches_after_the_first_flush() {
         let scratch = ScratchFile::new();
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 0, None).await;
         let mut view = writer.install_pipes().unwrap();
         queue_cache(view.pipes_mut(), b"first").await;
         view.flush_if_due().await.unwrap();
@@ -2980,8 +2982,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn cache_writer_keeps_small_batches_after_a_write_through() {
         let scratch = ScratchFile::new();
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 0, None).await;
         let mut view = writer.install_pipes().unwrap();
         accumulate(view.pipes_mut(), b"first");
         view.write_through().await.unwrap();
@@ -2998,8 +2999,7 @@ mod tests {
     async fn cache_writer_hashes_prefix_and_userspace_body_once() {
         use sha2::Digest as _;
         let scratch = ScratchFile::new();
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, HASHED, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 0, HASHED).await;
         writer
             .write_owned(Bytes::from_static(b"prefix-"))
             .await
@@ -3022,8 +3022,7 @@ mod tests {
     async fn finalization_lands_pending_buffer_before_exposing_digest() {
         use sha2::Digest as _;
         let scratch = ScratchFile::new();
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, HASHED, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 0, HASHED).await;
         let mut view = writer.install_buffer(7).unwrap();
         view.buffer_mut().sink.buf.extend_from_slice(b"pending");
         view.buffer_mut().queue(7);
@@ -3060,8 +3059,7 @@ mod tests {
             .collect();
 
         let scratch = ScratchFile::new();
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, HASHED, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 0, HASHED).await;
         writer
             .write_owned(Bytes::copy_from_slice(prefix))
             .await
@@ -3138,8 +3136,7 @@ mod tests {
         std::fs::write(&scratch.path, b"resume-").unwrap();
         // The open descriptor's cursor is still zero. Only the writer's
         // explicit resume offset may determine where the prefix lands.
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 7, HASHED, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 7, HASHED).await;
         writer
             .write_owned(Bytes::from_static(b"prefix-"))
             .await
@@ -3158,8 +3155,7 @@ mod tests {
         use sha2::Digest as _;
 
         let scratch = ScratchFile::new();
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, HASHED, lease, &scratch.path);
+        let mut writer = scratch_writer(&scratch, 0, HASHED).await;
         writer
             .write_owned(Bytes::from_static(b"whole body"))
             .await
@@ -3289,7 +3285,7 @@ mod tests {
             assert_eq!(pipes.duplicate(teed).unwrap(), teed);
             // A client that takes only the first `sent` of the teed bytes.
             assert_eq!(read_head(&mut pipes, sent).await, b"abcdefgh"[..sent]);
-            let mut writer = scratch_writer(&scratch).await;
+            let mut writer = scratch_writer(&scratch, 0, None).await;
             pipes.salvage_into(&mut writer.core).await.unwrap();
             assert_eq!(scratch.contents(), b"abcdefgh", "teed={teed}, sent={sent}");
             assert_eq!(writer.position(), 8);
@@ -3299,7 +3295,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn salvage_discard_failure_does_not_count_against_the_partial() {
         let scratch = ScratchFile::new();
-        let mut writer = scratch_writer(&scratch).await;
+        let mut writer = scratch_writer(&scratch, 0, None).await;
         let mut pipes = SplicePipes::new().unwrap();
         accumulate(&mut pipes, b"abc");
         assert_eq!(pipes.duplicate(2).unwrap(), 2);
@@ -3328,7 +3324,7 @@ mod tests {
         let (tx, rx) = create_pipe().unwrap();
         drop(tx);
         assert_eq!(pipes.receive(&rx, 10).unwrap(), 0);
-        let mut writer = scratch_writer(&scratch).await;
+        let mut writer = scratch_writer(&scratch, 0, None).await;
         pipes.salvage_into(&mut writer.core).await.unwrap();
         assert_eq!(scratch.contents(), b"abcdefgh");
         assert_eq!(writer.position(), 8);

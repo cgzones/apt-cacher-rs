@@ -736,14 +736,18 @@ mod tests {
         assert!(ranged.is_ranged());
     }
 
+    fn open_regular(path: &Path) -> RegularCacheFile {
+        CacheFile::open_read_inline(path)
+            .expect("reopen temp file")
+            .into_regular(path)
+            .expect("regular file")
+    }
+
     #[test]
     fn an_empty_prefetched_snapshot_bypasses_the_metadata_store() {
         // The global metadata store is deliberately uninitialized in this test.
         let temp = tempfile::NamedTempFile::new().expect("create temp file");
-        let file = CacheFile::open_read_inline(temp.path())
-            .expect("reopen temp file")
-            .into_regular(temp.path())
-            .expect("regular file");
+        let file = open_regular(temp.path());
         let expected = cache_file_http_date(file.metadata(), file.birth_time());
         let details = crate::test_support::connection_details("cached.deb");
         let info = CacheInfo::resolve(
@@ -759,10 +763,7 @@ mod tests {
     #[test]
     fn with_meta_falls_back_to_the_file_timestamp() {
         let temp = tempfile::NamedTempFile::new().expect("create temp file");
-        let file = CacheFile::open_read_inline(temp.path())
-            .expect("reopen temp file")
-            .into_regular(temp.path())
-            .expect("regular file");
+        let file = open_regular(temp.path());
         let expected = cache_file_http_date(file.metadata(), file.birth_time());
 
         let info = CacheInfo::with_meta(
@@ -791,16 +792,10 @@ mod tests {
     #[test]
     fn the_content_date_ignores_a_moved_mtime() {
         let temp = tempfile::NamedTempFile::new().expect("create temp file");
-        let open = || {
-            CacheFile::open_read_inline(temp.path())
-                .expect("reopen temp file")
-                .into_regular(temp.path())
-                .expect("regular file")
-        };
         let day = Duration::from_hours(24);
         let mtime = SystemTime::now() - day;
         temp.as_file().set_modified(mtime).expect("backdate mtime");
-        let cached = open();
+        let cached = open_regular(temp.path());
         let Some(birth_time) = cached.birth_time() else {
             // The fallback on such a filesystem.
             let info = CacheInfo::with_meta(&cached, &UpstreamMetadata::default());
@@ -810,7 +805,8 @@ mod tests {
 
         for mtime in [mtime, SystemTime::now() + day] {
             temp.as_file().set_modified(mtime).expect("move mtime");
-            let info = CacheInfo::with_meta(&open(), &UpstreamMetadata::default());
+            let info =
+                CacheInfo::with_meta(&open_regular(temp.path()), &UpstreamMetadata::default());
             assert_eq!(info.last_modified.time(), HttpDate::from(birth_time));
             assert!(info.age < 3600, "age {} follows the mtime", info.age);
         }
