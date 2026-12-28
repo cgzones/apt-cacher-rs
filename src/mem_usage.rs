@@ -114,8 +114,8 @@ fn parse_status(status: &str) -> Option<ProcessMemory> {
     saw_resident.then_some(memory)
 }
 
-/// glibc malloc's account of the heap, in bytes. Only glibc keeps one: the
-/// musl build runs mimalloc, which exposes none.
+/// glibc malloc's account of the heap, in bytes. The musl build runs
+/// mimalloc instead, see `mimalloc_stats`.
 #[cfg(target_env = "gnu")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AllocatorStats {
@@ -146,6 +146,65 @@ pub(crate) fn allocator_stats() -> AllocatorStats {
         retained: bytes(info.fordblks),
         mmapped: bytes(info.hblkhd),
     }
+}
+
+/// mimalloc's account of the heap, in bytes. It serves the Rust side only:
+/// C code (SQLite, the TLS crypto) calls musl's own `malloc(3)`.
+#[cfg(any(target_env = "musl", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MimallocStats {
+    /// Bytes handed out and not yet freed, behind by what each thread has
+    /// not reported yet (see [`tune_mimalloc`]).
+    pub(crate) in_use: u64,
+    /// Bytes committed beyond those: blocks freed and kept for reuse, and
+    /// room in each thread's pages not handed out yet. Not all resident.
+    pub(crate) retained: u64,
+}
+
+#[cfg(target_env = "musl")]
+#[must_use]
+pub(crate) fn mimalloc_stats() -> Option<MimallocStats> {
+    let stats = mimalloc::stats_json().and_then(|json| parse_mimalloc_stats(&json));
+    if stats.is_none() {
+        warn_once_or_debug!(
+            "Failed to read mimalloc's statistics; the dashboard reports the allocator heap as N/A"
+        );
+    }
+    stats
+}
+
+/// Make each thread report its allocations every 64 KiB instead of every
+/// 4 MiB, which left [`MimallocStats::in_use`] megabytes off. Costs about
+/// 0.6 us per 64 KiB allocated or freed.
+///
+/// Call it early: what a thread did before is reported at the old step.
+#[cfg(target_env = "musl")]
+pub(crate) fn tune_mimalloc() {
+    mimalloc::option_set(mimalloc::sys::mi_option_stats_merge_threshold, 64 * 1024);
+}
+
+/// Reads the two figures off mimalloc's JSON, which has one statistic per
+/// line; not worth a JSON parser in the binary.
+#[cfg(any(target_env = "musl", test))]
+fn parse_mimalloc_stats(json: &str) -> Option<MimallocStats> {
+    // `"<stat>": { "total": 3, "peak": 2, "current": 1 },`
+    let current = |stat: &str| {
+        let figures = json.lines().find_map(|line| {
+            line.trim_start()
+                .strip_prefix('"')?
+                .strip_prefix(stat)?
+                .strip_prefix("\":")
+        })?;
+        let (_, value) = figures.split_once("\"current\":")?;
+        let value = value.split([',', '}']).next()?.trim().parse::<i64>().ok()?;
+        // Negative while a free is merged ahead of its allocation.
+        Some(u64::try_from(value).unwrap_or(0))
+    };
+    let in_use = current("allocated")?;
+    Some(MimallocStats {
+        in_use,
+        retained: current("committed")?.saturating_sub(in_use),
+    })
 }
 
 /// The least mmap threshold [`tune_allocator`] pins: blocks of this size
@@ -322,6 +381,123 @@ mod tests {
             "{before:?} -> {during:?}"
         );
         drop(block);
+    }
+
+    /// Abridged from `mi_stats_get_json` of mimalloc 3.7.3. The process block
+    /// and the size bins carry figures of the same names.
+    const MIMALLOC_JSON: &str = r#"{
+  "stat_version": 7,
+  "mimalloc_version": 30703,
+  "process": {
+    "rss_current": 52428800,
+    "commit_current": 9000,
+    "commit_peak": 9001
+  },
+  "pages": { "total": 90, "peak": 80, "current": 70 },
+  "committed": { "total": 9000000, "peak": 8000000, "current": 5000000 },
+  "page_committed": { "total": 7, "peak": 7, "current": 7 },
+  "allocated": { "total": 6000000, "peak": 4000000, "current": 3000000 },
+  "malloc_count": 12345,
+  "malloc_bins": [
+    { "total": 1, "peak": 1, "current": 1, "block_size": 8 }
+  ]
+}
+"#;
+
+    #[test]
+    fn mimalloc_figures_split_into_used_and_retained() {
+        assert_eq!(
+            parse_mimalloc_stats(MIMALLOC_JSON),
+            Some(MimallocStats {
+                in_use: 3_000_000,
+                retained: 2_000_000,
+            })
+        );
+    }
+
+    /// The threads' counts are merged at different times, so a free can be
+    /// counted before its allocation, and more in use than committed.
+    #[test]
+    fn mimalloc_figures_out_of_step_read_as_zero() {
+        let negative = MIMALLOC_JSON.replace("\"current\": 3000000", "\"current\": -4096");
+        assert_eq!(
+            parse_mimalloc_stats(&negative),
+            Some(MimallocStats {
+                in_use: 0,
+                retained: 5_000_000,
+            })
+        );
+        let ahead = MIMALLOC_JSON.replace("\"current\": 3000000", "\"current\": 6000000");
+        assert_eq!(
+            parse_mimalloc_stats(&ahead),
+            Some(MimallocStats {
+                in_use: 6_000_000,
+                retained: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn mimalloc_figures_missing_or_malformed_are_no_figures() {
+        for stat in ["\"allocated\"", "\"committed\""] {
+            let without = MIMALLOC_JSON.replace(stat, "\"renamed\"");
+            assert_eq!(parse_mimalloc_stats(&without), None, "without {stat}");
+        }
+        let malformed = MIMALLOC_JSON.replace("\"current\": 3000000", "\"current\": null");
+        assert_eq!(parse_mimalloc_stats(&malformed), None);
+    }
+
+    #[cfg(target_env = "musl")]
+    #[test]
+    fn mimalloc_accounts_for_a_live_block() {
+        const SIZE: u64 = 64 << 20;
+        let before = mimalloc_stats().expect("mimalloc reports its figures");
+        let block = vec![1u8; 64 << 20];
+        std::hint::black_box(&block);
+        let during = mimalloc_stats().expect("mimalloc reports its figures");
+        assert!(
+            during.in_use >= before.in_use + SIZE,
+            "{before:?} -> {during:?}"
+        );
+        drop(block);
+        let after = mimalloc_stats().expect("mimalloc reports its figures");
+        assert!(
+            after.in_use < before.in_use + SIZE / 2,
+            "{during:?} -> {after:?}"
+        );
+    }
+
+    /// By default a thread's first 4 MiB go uncounted, which is most of what
+    /// a small daemon holds.
+    #[cfg(target_env = "musl")]
+    #[test]
+    fn mimalloc_accounts_for_a_little_in_each_of_many_threads() {
+        const THREADS: usize = 8;
+        const BLOCKS: usize = 2048;
+        tune_mimalloc();
+        let before = mimalloc_stats().expect("mimalloc reports its figures");
+        let held = std::sync::Barrier::new(THREADS + 1);
+        let during = std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    let blocks: Vec<_> = std::iter::repeat_with(|| Box::new([1u8; 1024]))
+                        .take(BLOCKS)
+                        .collect();
+                    held.wait();
+                    held.wait();
+                    drop(blocks);
+                });
+            }
+            held.wait();
+            let during = mimalloc_stats().expect("mimalloc reports its figures");
+            held.wait();
+            during
+        });
+        let live = (THREADS * BLOCKS * 1024) as u64;
+        assert!(
+            during.in_use >= before.in_use + live * 9 / 10,
+            "{live} bytes held: {before:?} -> {during:?}"
+        );
     }
 
     #[cfg(target_env = "gnu")]

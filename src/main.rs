@@ -633,6 +633,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error + Send + Sy
         let largest_buffer = config.buffer_size;
         mem_usage::tune_allocator(largest_buffer)
     };
+    #[cfg(target_env = "musl")]
+    mem_usage::tune_mimalloc();
 
     let output_log_level = args.log_level.unwrap_or(config.log_level);
 

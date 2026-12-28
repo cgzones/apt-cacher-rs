@@ -527,7 +527,8 @@ impl Display for StoreUsage {
     }
 }
 
-/// The SQLite row's tip; the allocator row it refers to is glibc-only.
+/// The SQLite row's tip. Only glibc's allocator row covers SQLite: on musl
+/// its C code bypasses mimalloc.
 const SQLITE_TIP: &str = if cfg!(target_env = "gnu") {
     "What the database engine holds: the page cache of each pool connection (up to 2 MiB each by default), prepared statements and schema copies. Part of the allocator heap above."
 } else {
@@ -592,6 +593,22 @@ fn build_memory_html(
                 HumanFmt::Size(stats.mmapped)
             ))
             .value(format_args!("{} in use", HumanFmt::Size(stats.in_use)));
+    }
+    #[cfg(target_env = "musl")]
+    {
+        let heap = t
+            .entry("Allocator Heap")
+            .kind(Kind::Live)
+            .tip("mimalloc's account of the heap: the bytes handed out and still held, and the bytes it keeps ready beyond those: blocks freed since, and room set aside per thread and block size, not all of it resident. The allocator gives memory back only in passing, as later allocations and frees reach it, so a burst (an index decode, a large dashboard query) can leave the retained figure high for long; it is not a leak. Left out: SQLite and the TLS crypto, C code that uses the C library's allocator.");
+        match mem_usage::mimalloc_stats() {
+            Some(stats) => heap
+                .note(format_args!(
+                    "{} retained but unused",
+                    HumanFmt::Size(stats.retained)
+                ))
+                .value(format_args!("{} in use", HumanFmt::Size(stats.in_use))),
+            None => heap.value("N/A"),
+        }
     }
 
     let sqlite = mem_usage::sqlite_memory();

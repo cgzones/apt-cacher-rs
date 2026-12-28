@@ -1138,9 +1138,9 @@ fn capacity_shows_open_descriptors_against_the_soft_limit() {
 }
 
 /// The Memory section: the measured resident set with its split and its
-/// peak, SQLite's heap, and each store's estimated heap with its entries
-/// against the cap (marked as an estimate; a fresh daemon's registry is
-/// empty).
+/// peak, the allocator's and SQLite's heap, and each store's estimated heap
+/// with its entries against the cap (marked as an estimate; a fresh daemon's
+/// registry is empty).
 #[test]
 fn memory_section_accounts_for_the_process_and_its_stores() {
     let server = TestServer::start();
@@ -1154,6 +1154,17 @@ fn memory_section_accounts_for_the_process_and_its_stores() {
     );
     for part in ["Anonymous", "File-backed", "Shared"] {
         assert!(metric_cell(&page, part).ends_with('B'), "{part}");
+    }
+    if cfg!(any(target_env = "gnu", target_env = "musl")) {
+        let heap = metric_cell(&page, "Allocator Heap");
+        assert!(heap.ends_with("B in use"), "{heap}");
+        let note = metric_note(&page, "Allocator Heap").expect("the row notes the retained bytes");
+        let retained = if cfg!(target_env = "gnu") {
+            "B freed but retained"
+        } else {
+            "B retained but unused"
+        };
+        assert!(note.contains(retained), "{note}");
     }
     assert!(metric_cell(&page, "SQLite").ends_with('B'));
     let registry = metric_cell(&page, "Checksum Registry");
