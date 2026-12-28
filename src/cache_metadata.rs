@@ -207,22 +207,7 @@ pub(crate) enum TargetFile {
 /// is removed from a [`TargetFile::Resumed`] partial: a stale one left by
 /// the earlier attempt would otherwise be what a restart reads back for a
 /// file whose download published `None`.
-#[cfg(any(feature = "splice", test))]
-pub(crate) fn write_upstream_metadata(
-    file: &CacheFile,
-    display_path: &Path,
-    meta: &UpstreamMetadata,
-    expected_size: Option<u64>,
-    target: TargetFile,
-) {
-    if !xattr_helpers::xattr_supported() {
-        return;
-    }
-    tokio::task::block_in_place(|| {
-        write_upstream_metadata_blocking(file, display_path, meta, expected_size, target);
-    });
-}
-
+///
 /// Caller owns the blocking section and has checked xattr support.
 pub(crate) fn write_upstream_metadata_blocking(
     file: &impl xattr::FileExt,
@@ -679,7 +664,7 @@ mod tests {
             Some("\"abc\""),
             Some("Thu, 01 Jan 1970 00:00:00 +0000"),
         );
-        write_upstream_metadata(&file, &path, &meta, Some(4096), TargetFile::New);
+        write_upstream_metadata_blocking(&file, &path, &meta, Some(4096), TargetFile::New);
 
         let resolved = store.resolve(&fixture_key().as_ref(), &file, &path);
         assert_eq!(
@@ -693,8 +678,8 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn write_upstream_metadata_removes_validators_the_download_lacks() {
+    #[test]
+    fn write_upstream_metadata_removes_validators_the_download_lacks() {
         let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
@@ -703,7 +688,7 @@ mod tests {
         write_last_modified(&file, &path, "Thu, 01 Jan 1970 00:00:00 GMT");
 
         let meta = UpstreamMetadata::from_upstream(None, None);
-        write_upstream_metadata(&file, &path, &meta, Some(4096), TargetFile::Resumed);
+        write_upstream_metadata_blocking(&file, &path, &meta, Some(4096), TargetFile::Resumed);
 
         assert!(
             xattr_helpers::read::<ETag>(&file, &path).is_none(),
@@ -720,8 +705,8 @@ mod tests {
     }
 
     /// A value planted anyway survives, which is how the skip shows.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn write_upstream_metadata_skips_removals_on_a_new_file() {
+    #[test]
+    fn write_upstream_metadata_skips_removals_on_a_new_file() {
         let (_dir, file, path) = fixture_file();
         if !supports_user_xattrs(&path) {
             return;
@@ -729,7 +714,7 @@ mod tests {
         write_etag(&file, &path, "\"planted\"");
 
         let meta = UpstreamMetadata::from_upstream(None, None);
-        write_upstream_metadata(&file, &path, &meta, None, TargetFile::New);
+        write_upstream_metadata_blocking(&file, &path, &meta, None, TargetFile::New);
 
         assert_eq!(
             xattr_helpers::read::<ETag>(&file, &path),
@@ -779,11 +764,11 @@ mod tests {
         assert_eq!(upstream.clone().inherit_resumed(None), upstream);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn write_upstream_metadata_without_size_leaves_no_expected_size() {
+    #[test]
+    fn write_upstream_metadata_without_size_leaves_no_expected_size() {
         let (_dir, file, path) = fixture_file();
         let meta = UpstreamMetadata::from_upstream(Some("\"abc\""), None);
-        write_upstream_metadata(&file, &path, &meta, None, TargetFile::New);
+        write_upstream_metadata_blocking(&file, &path, &meta, None, TargetFile::New);
         assert_eq!(xattr_helpers::read::<ExpectedSize>(&file, &path), None);
         assert!(xattr_helpers::read::<LastModified>(&file, &path).is_none());
     }
@@ -1001,26 +986,6 @@ mod tests {
         let again = store.resolve(&key.as_ref(), &file, &path);
         assert!(Arc::ptr_eq(&entry, &again), "the negative entry is reused");
         assert_eq!(store.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn disabled_xattrs_do_not_require_a_blocking_runtime() {
-        let (_dir, file, path) = fixture_file();
-        xattr_helpers::disable_xattr_support();
-        let meta =
-            UpstreamMetadata::from_upstream(Some("\"abc\""), Some("Thu, 01 Jan 1970 00:00:00 GMT"));
-        write_upstream_metadata(&file, &path, &meta, Some(12), TargetFile::Resumed);
-        write_upstream_metadata(&file, &path, &meta, None, TargetFile::New);
-        write_upstream_metadata(
-            &file,
-            &path,
-            &UpstreamMetadata::default(),
-            None,
-            TargetFile::Resumed,
-        );
-        let malformed = UpstreamMetadata::from_upstream(Some("bad"), Some("bad"));
-        assert_eq!(malformed, UpstreamMetadata::default());
-        write_upstream_metadata(&file, &path, &malformed, None, TargetFile::New);
     }
 
     const EPOCH_LM: &str = "Thu, 01 Jan 1970 00:00:00 GMT";

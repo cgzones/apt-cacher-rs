@@ -894,11 +894,10 @@ pub(crate) static DOWNLOADS_ABORTED_CANCELLED: Signal = Signal::new();
 /// Registered downloads the originator ended without caching anything
 /// (`InitBarrier::decline`): the upstream status is relayed uncached, the
 /// planner refused the answer, the disk quota or the verify throttle
-/// refused it, the relay cap refused the relay, a buffered volatile
-/// body came back empty, or (splice only) the client's own `Range` proved
-/// unsatisfiable against the upstream head and was answered 416. Not an
-/// abort: no transfer broke mid-way. A refusal by `max_upstream_downloads` never registers a download
-/// and counts only in `UPSTREAM_DOWNLOAD_REJECTED_CAP`.
+/// refused it, the relay cap refused the relay, or a buffered volatile
+/// body came back empty. Not an abort: no transfer broke mid-way. A refusal
+/// by `max_upstream_downloads` never registers a download and counts only in
+/// `UPSTREAM_DOWNLOAD_REJECTED_CAP`.
 pub(crate) static DOWNLOADS_DECLINED: Counter = Counter::new();
 /// Downloads that found their `.partial` path still claimed by an earlier
 /// download of the same file (`partial_claim`) and wrote into a scratch file

@@ -2067,13 +2067,17 @@ async fn serve_new_file_worker(
         total_content_length,
     );
     let (_parts, body) = fwd_response.into_parts();
-    let (tbarrier, body) = ibarrier
-        .open(reservation, async |partial| {
-            let target = partial
-                .into_target(filename, Some(metadata.clone()))
-                .await?;
-            Ok((target, body))
-        })
+    let validators = Arc::clone(&metadata.validators);
+    let (settled, dbarrier, (outfile, lease), body) = ibarrier
+        .download(
+            reservation,
+            total_content_length,
+            validators,
+            async |partial| {
+                let target = partial.into_target(filename, Some(metadata)).await?;
+                Ok((target, body))
+            },
+        )
         .await?;
 
     if resume_offset > 0 {
@@ -2091,9 +2095,7 @@ async fn serve_new_file_worker(
         );
     }
 
-    let outpath = CachePath::clone(&tbarrier.target().guard);
-    let (settled, dbarrier, (outfile, lease)) =
-        tbarrier.download(total_content_length, metadata.validators);
+    let outpath = dbarrier.path().clone();
     let mut status = dbarrier.status();
     let serveable = spawn_download(&mut status, conn_details, || {
         let cd = conn_details.clone();

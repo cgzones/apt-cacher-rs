@@ -2055,6 +2055,36 @@ fn a_relay_for_an_originator_that_left_is_not_counted_as_served() {
     assert!(relays.starts_with("0 \u{2192} 0"), "{relays}");
 }
 
+/// An unsatisfiable `Range` is between the proxy and the client that sent it.
+/// One that joined its download still gets the file, whether the body is
+/// streamed or buffered first (a chunked index, on the splice backend).
+#[test]
+fn joiner_is_served_despite_an_unsatisfiable_range_of_the_originator() {
+    let body = resume_test_body(64 * 1024);
+    for (spec, path, cache_rel) in [
+        (
+            ResponseSpec::deb(&body),
+            "/debian/pool/main/r/range/range_1.0_amd64.deb",
+            "debian/range_1.0_amd64.deb",
+        ),
+        (
+            ResponseSpec::chunked(200, &[&body]),
+            "/debian/dists/sid/InRelease",
+            "debian/dists/sid_InRelease",
+        ),
+    ] {
+        let mut download = HeldDownload::start(spec, path, "Range: bytes=99999999-\r\n");
+        download.gate.open();
+
+        let mut head = [0; 4096];
+        let received = download.originator.read(&mut head).expect("response");
+        // hyper answers a miss with the whole file, whatever the `Range`.
+        let expected = if cfg!(feature = "splice") { 416 } else { 200 };
+        assert_eq!(status_of(&head[..received]), expected, "{path}");
+        download.expect_joiner_served(&body, cache_rel);
+    }
+}
+
 /// hyper streams a cache miss to the client that started it through the
 /// same channel body a joiner gets; its completion line must still name
 /// a plain client, since "joining client" marks joiners only.

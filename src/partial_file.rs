@@ -22,8 +22,6 @@ use std::{fmt, num::NonZero, ops::Deref, path::Path, sync::Arc};
 
 use tracing::{debug, error, info, warn};
 
-#[cfg(feature = "splice")]
-use crate::cache_metadata::write_upstream_metadata;
 use crate::{
     cache_layout::{CacheEntryKey, CachedFlavor, ConnectionDetails},
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
@@ -49,26 +47,12 @@ use crate::{
 
 /// The metadata of a download ([`PartialDownload::target_metadata`]),
 /// persisted on its file before the first byte, so that it survives an
-/// interruption: by [`PartialDownload::into_target`], or later by splice.
+/// interruption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetMetadata {
     pub(crate) validators: Arc<UpstreamMetadata>,
     expected_size: Option<u64>,
     target: TargetFile,
-}
-
-impl TargetMetadata {
-    /// For splice, which changes no attribute before its range decision.
-    #[cfg(feature = "splice")]
-    pub(crate) fn persist(&self, target: &DownloadTarget) {
-        write_upstream_metadata(
-            &target.writer,
-            &target.guard,
-            &self.validators,
-            self.expected_size,
-            self.target,
-        );
-    }
 }
 
 /// Hand over a target file acquired in a blocking job, persisting `initial`

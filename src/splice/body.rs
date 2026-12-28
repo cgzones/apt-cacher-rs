@@ -269,7 +269,7 @@ impl BodyClient<'_> {
 pub(super) enum ClientEnd {
     /// Every byte the response promised went out on the connection itself.
     Served,
-    /// The parallel-download nudge already answered this request.
+    /// A nudge or a 416 already answered this request.
     Absent,
     /// The delivery failed during the headers, a prefix or the body loop.
     /// The owner that ended it has already reported the failure.

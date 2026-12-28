@@ -24,6 +24,7 @@ use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
 use crate::cache_layout::ConnectionDetails;
 use crate::guards::{Consequence, InitBarrier};
 use crate::precise_instant::PreciseInstant;
+use crate::response_head::{ResponseHead, WireBody};
 use crate::tcp_cork_guard::CorkGuard;
 use crate::transfer_error::{DeliveryFailure, EndsDelivery, ReportedDelivery};
 use crate::{client_counter, limits::VOLATILE_UNKNOWN_CONTENT_LENGTH_UPPER, metrics};
@@ -33,7 +34,7 @@ use super::http::UpstreamResponse;
 use super::upstream::{ConnLabel, ResponseBody};
 use super::{
     ClientConn, HeadValidators, RateTimestamps, SpliceProxyError, SpliceProxyOutcome,
-    prepare_cache_target, write_client_bytes, write_splice_response_headers,
+    prepare_cache_target, resolve_client_range, write_client_bytes, write_splice_response_headers,
 };
 
 /// Handle the full lifecycle for volatile files whose upstream response has no
@@ -102,7 +103,7 @@ pub(super) async fn handle_volatile_buffered_download(
         conn_details.cache_name, conn_details.mirror, conn_details.client, total_content_length
     );
 
-    let Some((target, range_plan)) = prepare_cache_target(
+    let Some(target) = prepare_cache_target(
         client,
         conn_details,
         upstream_resp,
@@ -110,14 +111,18 @@ pub(super) async fn handle_volatile_buffered_download(
         prev_file_size,
         ibarrier,
         "volatile quota 503",
-        client_range,
-        "volatile 416 response",
         None,
     )
     .await?
     else {
         return Ok(SpliceProxyOutcome::Served);
     };
+    let range_plan = resolve_client_range(
+        conn_details,
+        &client_range,
+        total_content_length.get(),
+        &target.validators,
+    );
 
     let start = PreciseInstant::now();
 
@@ -152,6 +157,17 @@ pub(super) async fn handle_volatile_buffered_download(
             .ok()
             .map(|tail| tail.spawn_before_serving(rates)),
         Err(_reported) => None,
+    };
+
+    let Ok(range_plan) = range_plan else {
+        if let Some(verdict) = verdict {
+            verdict.send(rates, CompletionClient::Absent);
+        }
+        return ResponseHead::range_not_satisfiable(total_content_length.get())
+            .write_to(client, WireBody::None)
+            .await
+            .map(|()| SpliceProxyOutcome::Served)
+            .map_err(SpliceProxyError::client("volatile 416 response"));
     };
 
     // A client write failure does not lose the downloaded body, and a cached

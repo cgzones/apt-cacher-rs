@@ -17,8 +17,8 @@
 //!   partial-discard reconnects, each yielding an `UpstreamExchange`.
 //! - [`body`]: the zero-copy and userspace-TLS body loops on `BodyTransfer`,
 //!   client demotion to file serving, pipe helpers.
-//! - [`detached`]: the client-less download the parallel-download hack's
-//!   nudge leaves running after the 429 went out.
+//! - [`detached`]: the client-less download that a `416` or the
+//!   parallel-download hack's `429` leaves running.
 //! - [`volatile`]: the buffered download path for volatile responses without
 //!   `Content-Length`.
 //! - `cleanup_bridge` (hyper-less builds): cleanup's index fetch entry.
@@ -51,14 +51,14 @@ use bytes::{Buf as _, Bytes};
 use tokio::net::TcpStream;
 use tracing::debug;
 
-use crate::cache_conditional::{RangeRequestHeaders, ServeParams};
+use crate::cache_conditional::{RangeNotSatisfiable, RangeRequestHeaders, ServeParams};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
 use crate::cache_quota::QuotaExceeded;
 use crate::error::ErrorReport;
 use crate::fs_open::{CacheFile, RegularCacheFile, regular_file_metadata_typed};
 use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
-use crate::http_range::{HttpDate, ParsedRange, cache_file_http_date, http_parse_range};
+use crate::http_range::{ParsedRange, cache_file_http_date, http_parse_range};
 use crate::index_parser::HashAlgo;
 use crate::integrity;
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
@@ -174,20 +174,31 @@ async fn serve_volatile_304_via_sendfile(
     }
 }
 
-/// Resolve the client's `Range` against the object's `total` size; `None`
-/// when it cannot be satisfied, which the caller answers with a 416.
-/// `cache_time` and `etag` are what an `If-Range` is compared against. A
-/// malformed `Range` is served in full, as RFC 9110 allows, with a once-gated
-/// warn since a client expecting a resume then gets everything.
+/// Resolve the client's `Range` against the object's `total` size. An
+/// unsatisfiable one is for the caller to answer with a 416: it ends this
+/// delivery, not the download, which others may have joined. A malformed
+/// `Range` is served in full, as RFC 9110 allows, with a once-gated warn since
+/// a client expecting a resume then gets everything.
+///
+/// An `If-Range` is compared against the `validators` the head then carries.
+/// A synthesized `Last-Modified` is the download file's creation date, so this
+/// has to wait until that file is open. A retry that resumes a `.partial` with
+/// the date its first attempt sent therefore gets its `206`; a mismatching
+/// date gets the whole file.
 fn resolve_client_range(
     conn_details: &ConnectionDetails,
     client_range: &RangeRequestHeaders<'_>,
     total: u64,
-    cache_time: HttpDate,
-    etag: Option<&str>,
-) -> Option<ServeParams> {
+    validators: &HeadValidators,
+) -> Result<ServeParams, RangeNotSatisfiable> {
     let parsed = client_range.range.map(|range| {
-        let parsed = http_parse_range(range, client_range.if_range, total, cache_time, etag);
+        let parsed = http_parse_range(
+            range,
+            client_range.if_range,
+            total,
+            validators.last_modified.time(),
+            validators.etag.as_deref(),
+        );
         if matches!(parsed, ParsedRange::Invalid) {
             warn_once_or_debug!(
                 "splice proxy: ignoring malformed Range header `{}` from client {}; serving the full file",
@@ -197,7 +208,7 @@ fn resolve_client_range(
         }
         parsed
     });
-    ServeParams::from_parsed(parsed, total).ok()
+    ServeParams::from_parsed(parsed, total)
 }
 
 /// The `200 OK` / `206 Partial Content` head of a splice-served body: the
@@ -306,7 +317,7 @@ struct HeadValidators {
 /// Reserve the cache quota and open the file the body is written into: the
 /// quota reservation, the download file per the barrier's partial, the
 /// validator xattrs (plus the expected size on a partial), and the
-/// transitions from the `InitBarrier` to the `DownloadBarrier`.
+/// transition from the `InitBarrier` to the `DownloadBarrier`.
 ///
 /// `prev_file_size` is the size of the cached copy the commit replaces (the
 /// bytes the overwrite frees), `0` when there is none: the size
@@ -315,20 +326,8 @@ struct HeadValidators {
 /// counts bytes already freed -- the same drift a deletion during the body
 /// transfer already causes, which the post-cleanup quota reconcile repairs.
 ///
-/// The client's `Range` is resolved here too, once the file exists: an
-/// `If-Range` date is compared against the very `Last-Modified` the head
-/// then carries ([`HeadValidators::last_modified`]), which for a synthesized
-/// one is the download file's creation date and so cannot be known before the
-/// open. A retry that resumes a `.partial` with the date its first attempt
-/// sent therefore gets its `206`; a mismatching date gets the whole file.
-///
-/// `Ok(None)` means a rejection was already written to the client: the
-/// `503 Disk quota reached` (tagged `quota_phase`), the 500 for a
-/// `Resumable` partial that no longer holds exactly its offset's bytes, or
-/// the `416` (tagged `phase_416`; a `Fresh` partial stays behind empty,
-/// which the next attempt treats as no partial at all and replaces with a
-/// new file -- `partial_file::create_partial_file` -- so its creation date
-/// does not become that download's synthesized `Last-Modified`).
+/// `Ok(None)` means the `503 Disk quota reached` was already written to the
+/// client, tagged `quota_phase`.
 ///
 /// `stream_hash` is the digest to compute while writing, for a transport
 /// whose bytes pass through userspace; the writer hashes only when that can
@@ -345,10 +344,8 @@ async fn prepare_cache_target(
     prev_file_size: u64,
     ibarrier: InitBarrier,
     quota_phase: &'static str,
-    client_range: RangeRequestHeaders<'_>,
-    phase_416: &'static str,
     stream_hash: Option<HashAlgo>,
-) -> Result<Option<(CacheTarget, ServeParams)>, SpliceProxyError> {
+) -> Result<Option<CacheTarget>, SpliceProxyError> {
     // Not created here: `integrity::commit::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. Everything below tolerates its absence:
     // `dest_path` is pure path construction.
@@ -377,13 +374,16 @@ async fn prepare_cache_target(
         ),
         total,
     );
-    let (tbarrier, (last_modified, cache_time)) = ibarrier
-        .open(reservation, async |partial| {
-            let target = partial.into_target(filename, None).await?;
-            let dates: (LastModified, HttpDate) = if let Some(value) =
-                metadata.validators.last_modified.as_ref()
-            {
-                (value.clone(), value.time())
+    let validators = Arc::clone(&metadata.validators);
+    let (_settled, dbarrier, (download_file, lease), validators) = ibarrier
+        .download(reservation, total, validators, async |partial| {
+            let UpstreamMetadata {
+                etag,
+                last_modified,
+            } = metadata.validators.as_ref().clone();
+            let target = partial.into_target(filename, Some(metadata)).await?;
+            let last_modified = if let Some(value) = last_modified {
+                value
             } else {
                 // The creation date the synthesized `Last-Modified` falls back
                 // to; read now, before any byte lands, so a resumed partial
@@ -392,51 +392,30 @@ async fn prepare_cache_target(
                 // on it): a validated upstream value needs nothing from the file.
                 let file = &target.writer;
                 let mdata = regular_file_metadata_typed(file, &target.guard, "stat download file")?;
-                let file_date = cache_file_http_date(&mdata, birth_time(file, &mdata).ok());
-                (LastModified::from_date(file_date), file_date)
+                LastModified::from_date(cache_file_http_date(&mdata, birth_time(file, &mdata).ok()))
             };
-            Ok((target, dates))
+            let validators = HeadValidators {
+                etag,
+                last_modified,
+            };
+            Ok((target, validators))
         })
         .await
         .map_err(SpliceProxyError::ReportedBeforeHeader)?;
-    let validators = HeadValidators {
-        etag: metadata.validators.etag.clone(),
-        last_modified,
-    };
-    let Some(range_plan) = resolve_client_range(
-        conn_details,
-        &client_range,
-        total_content_length.get(),
-        cache_time,
-        validators.etag.as_deref(),
-    ) else {
-        let _settled = tbarrier.decline(Declined::RangeNotSatisfiable);
-        ResponseHead::range_not_satisfiable(total_content_length.get())
-            .write_to(client, WireBody::None)
-            .await
-            .map_err(SpliceProxyError::client(phase_416))?;
-        return Ok(None);
-    };
-    let target = tbarrier.target();
-    metadata.persist(target);
-    let download_path = CachePath::clone(&target.guard);
-    let (_settled, dbarrier, (download_file, lease)) =
-        tbarrier.download(total, metadata.validators);
 
     let writer = CacheWriter::new(
         download_file,
         resume_offset.try_into().expect("download size fits in i64"),
         stream_hash,
         lease,
-        &download_path,
+        dbarrier.path(),
     );
-    let target = CacheTarget {
+    Ok(Some(CacheTarget {
         writer,
         dbarrier,
         dest_path,
         validators,
-    };
-    Ok(Some((target, range_plan)))
+    }))
 }
 
 /// Per-request rate-logging timestamps for the completion line
@@ -774,17 +753,17 @@ fn splice_body_count(
         })
 }
 
-/// The debug line opening a download; a `nudged` one (`detached`) names the
-/// client it runs without, which already moved on to its retry.
+/// The debug line opening a download; a `detached` one names the client it
+/// runs without.
 fn log_download_start(
     conn_details: &ConnectionDetails,
     conn_label: ConnLabel,
     resume_offset: u64,
     total_content_length: NonZero<u64>,
-    nudged: bool,
+    detached: bool,
 ) {
-    let (serving, client) = if nudged {
-        ("", " after nudging client")
+    let (serving, client) = if detached {
+        ("", " detached from client")
     } else {
         (" and serving", " for client")
     };
@@ -1218,7 +1197,7 @@ pub(crate) async fn splice_proxy(
         )
     };
 
-    let Some((target, range_plan)) = prepare_cache_target(
+    let Some(target) = prepare_cache_target(
         client,
         conn_details,
         &upstream_resp,
@@ -1226,14 +1205,18 @@ pub(crate) async fn splice_proxy(
         prev_file_size,
         ibarrier,
         "quota 503",
-        client_range,
-        "416 response",
         stream_hash,
     )
     .await?
     else {
         return Ok(SpliceProxyOutcome::Served);
     };
+    let range_plan = resolve_client_range(
+        conn_details,
+        &client_range,
+        total_content_length.get(),
+        &target.validators,
+    );
 
     let body_prefix = {
         let mut buf = header_buf;
@@ -1246,50 +1229,68 @@ pub(crate) async fn splice_proxy(
         }
     };
 
-    // The parallel-download hack, gated here: quota, the resume-size check,
-    // the 416 and the framing rejections have all had their say, the total
-    // size is known and the registry entry exists, so a nudged request can
-    // be joined by its own retry. Hand the client a `Retry-After` and
-    // let a detached, client-less task finish the download; the retry
-    // joins it through `join()` on the same keep-alive connection.
-    // Range and resumed requests are nudged too, as on the hyper backend:
-    // the retry's Range is honoured by the joiner path.
     let bytes = CompletionBytes {
         total: total_content_length,
         upstream: body_content_length.get(),
         resume_offset,
     };
     let config = global_config();
-    if should_nudge(
-        config,
-        conn_details.cached_flavor(),
-        || appstate.active_downloads.upstream_slots(),
-        total_content_length,
-    ) {
-        log_nudge(conn_details, config, "splice proxy: ");
-        // Spawn before writing the nudge, as the hyper backend does: a
-        // failed nudge write closes the connection, but the download still
-        // lands in the cache.
-        DetachedDownload {
-            upstream,
-            body_prefix,
-            target,
-            conn_details: conn_details.clone(),
-            conn_label,
-            bytes,
-            splice_count,
-            request_sent_at: upstream_resp.request_sent_at,
-            head_at: upstream_resp.head_at,
+    let delivery = match range_plan {
+        Err(RangeNotSatisfiable) => Err((
+            ResponseHead::range_not_satisfiable(total_content_length.get()),
+            WireBody::None,
+            "416 response",
+        )),
+        // The parallel-download hack, gated here: quota, the resume-size
+        // check, the 416 and the framing rejections have all had their say,
+        // the total size is known and the registry entry exists, so a nudged
+        // request can be joined by its own retry, on the same keep-alive
+        // connection. Range and resumed requests are nudged too, as on the
+        // hyper backend: the retry's Range is honoured by the joiner path.
+        Ok(_)
+            if should_nudge(
+                config,
+                conn_details.cached_flavor(),
+                || appstate.active_downloads.upstream_slots(),
+                total_content_length,
+            ) =>
+        {
+            log_nudge(conn_details, config, "splice proxy: ");
+            Err((
+                nudge_head(config),
+                WireBody::Inline(NUDGE_BODY),
+                "parallel hack nudge",
+            ))
         }
-        .spawn();
-        // `REQUESTS_SPLICE` stays unbumped -- no splice response was served;
-        // `write_to` records the client-status metric for the nudge itself.
-        return nudge_head(config)
-            .write_to(client, WireBody::Inline(NUDGE_BODY))
-            .await
-            .map(|()| SpliceProxyOutcome::Served)
-            .map_err(SpliceProxyError::client("parallel hack nudge"));
-    }
+        Ok(range_plan) => Ok(range_plan),
+    };
+    let range_plan = match delivery {
+        Ok(range_plan) => range_plan,
+        Err((head, body, phase)) => {
+            // Spawn before writing the answer, as the hyper backend does for
+            // the nudge: a failed write closes the connection, but the
+            // download still lands in the cache.
+            DetachedDownload {
+                upstream,
+                body_prefix,
+                target,
+                conn_details: conn_details.clone(),
+                conn_label,
+                bytes,
+                splice_count,
+                request_sent_at: upstream_resp.request_sent_at,
+                head_at: upstream_resp.head_at,
+            }
+            .spawn();
+            // `REQUESTS_SPLICE` stays unbumped -- no splice response was
+            // served; `write_to` records the client-status metric.
+            return head
+                .write_to(client, body)
+                .await
+                .map(|()| SpliceProxyOutcome::Served)
+                .map_err(SpliceProxyError::client(phase));
+        }
+    };
 
     let start = PreciseInstant::now();
 

@@ -72,10 +72,6 @@ pub(crate) enum Declined {
     QuotaExceeded,
     /// Recent checksum failures throttle downloads of this file.
     VerifyThrottled { remaining: std::time::Duration },
-    /// The originating client's own `Range` was unsatisfiable. Nothing is
-    /// wrong with the resource; the joiner still has no bytes to serve.
-    #[cfg(feature = "splice")]
-    RangeNotSatisfiable,
 }
 
 impl Declined {
@@ -94,8 +90,6 @@ impl Declined {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Recently failed checksum verification",
             ),
-            #[cfg(feature = "splice")]
-            Self::RangeNotSatisfiable => (StatusCode::INTERNAL_SERVER_ERROR, "Download Aborted"),
         }
     }
 
@@ -105,7 +99,7 @@ impl Declined {
             Self::VerifyThrottled { remaining } => Some(remaining),
             Self::Relay(_) | Self::Rejected(_) | Self::RelayRefused | Self::QuotaExceeded => None,
             #[cfg(feature = "splice")]
-            Self::EmptyVolatileBody | Self::RangeNotSatisfiable => None,
+            Self::EmptyVolatileBody => None,
         }
     }
 }
@@ -124,10 +118,6 @@ impl std::fmt::Display for Declined {
                 "recently failed checksum verification, retry in {}",
                 HumanFmt::Time(*remaining)
             ),
-            #[cfg(feature = "splice")]
-            Self::RangeNotSatisfiable => {
-                f.write_str("the originating client's Range was not satisfiable")
-            }
         }
     }
 }

@@ -88,9 +88,9 @@ pub(super) enum CompletionClient {
     /// The client was lost mid-body -- disconnect, stall, or a failed
     /// demoted file-serve -- and the owner that ended it concluded it.
     Aborted(ReportedDelivery),
-    /// No client was ever attached: the parallel-hack nudge answered the
-    /// request and the download ran detached. Reports the upstream side
-    /// only, in hyper's "Finished download of ..." wording.
+    /// No client was ever attached: a nudge or a 416 answered the request.
+    /// Reports the upstream side only, in hyper's "Finished download of ..."
+    /// wording.
     Absent,
 }
 

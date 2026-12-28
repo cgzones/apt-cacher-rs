@@ -71,12 +71,12 @@ A new concept gets its entry here in the change that introduces it; a plan adds 
 - **serve**: to answer a request, as a verb. `SERVED_*` counts bodies fully delivered.
 - **in flight**: registered in active downloads and not yet retired.
 - **originator**: the request that registers an active-downloads entry and drives its fetch. Not: owner.
-- **joiner**: a request that finds an in-flight entry and is answered from it instead of fetching: it joins, and gets the originator's outcome. Not: late joiner, attach. Other senses of join: path join, SQL join.
+- **joiner**: a request that finds an in-flight entry and is answered from it instead of fetching: it joins, and gets the download's outcome. Not: late joiner, attach. Other senses of join: path join, SQL join.
 - **attached client**: in splice, the client socket a download also writes to while it runs. Distinct from joiner (a role) and from detached download (a splice download that continues without a client).
 - **registration**: sole ownership of an active-downloads entry and its status; whoever drops it ends the download. `Registration`.
 - **status**: how far an in-flight download has come, and how it ended. Its `StatusWriter` belongs to the registration; joiners and readers of the growing file follow it through a `StatusReader`.
-- **barrier**: the typestate chain `InitBarrier`, `TargetBarrier`, `DownloadBarrier`, `RenameBarrier` that owns a download's registration and partial.
-- **decline**: end an `InitBarrier` or `TargetBarrier` for a request answered without downloading.
+- **barrier**: the typestate chain `InitBarrier`, `DownloadBarrier`, `RenameBarrier` that owns a download's registration and partial.
+- **decline**: end an `InitBarrier` for a request answered without downloading.
 - **commit**: verify a finished download and rename it into the cache. Its blocking job owns the download as a `PendingCommit`. Other senses: SQL commit, git commit.
 - **salvage**: keep a failed download's bytes as a resumable partial. `FailedDownload`.
 - **revalidate**: ask the upstream again about a stale volatile file, conditionally when validators are stored.

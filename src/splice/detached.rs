@@ -1,9 +1,10 @@
-//! The client-less half of the parallel-download hack in splice builds.
+//! A splice download whose originating client is answered without its body.
 //!
-//! `splice_proxy`'s nudge gate answers the client with a `429` plus
-//! `Retry-After` (see `crate::parallel_hack`) and hands everything the
-//! download still needs to a [`DetachedDownload`], which finishes it on its
-//! own task. The client's retry joins through `ActiveDownloads::join`
+//! `splice_proxy` answers a client whose `Range` is unsatisfiable with a
+//! `416`, and one it nudges with a `429` plus `Retry-After` (see
+//! `crate::parallel_hack`). It hands everything the download still needs to a
+//! [`DetachedDownload`], which finishes it on its own task for the joiners and
+//! the cache. A nudged client's retry joins through `ActiveDownloads::join`
 //! like any other concurrent request for an in-flight download.
 //!
 //! `DetachedDownload::run` mirrors the tail of `splice_proxy` from the
@@ -26,9 +27,8 @@ use super::{
     transfer_body,
 };
 
-/// A download whose client has been nudged away: everything
-/// `splice_proxy` had in hand at the gate, owned rather than borrowed,
-/// so it can outlive the connection task.
+/// Everything `splice_proxy` had in hand when it dismissed its client, owned
+/// rather than borrowed, so it can outlive the connection task.
 pub(super) struct DetachedDownload {
     pub(super) upstream: ResponseBody,
     pub(super) body_prefix: Bytes,

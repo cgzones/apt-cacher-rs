@@ -68,11 +68,13 @@ fn unsatisfiable_range_returns_416() {
 
     let body = resp.bytes().expect("failed to read body");
     assert_eq!(body.len(), 0, "416 response should have empty body");
-    assert_eq!(
-        upstream.connection_count(),
-        1,
-        "proxy should fetch once to learn the file size"
+
+    // The fetch that revealed the file size goes on without the client.
+    server.assert_cached(
+        &upstream.cache_rel("debian/unsat_1.0_amd64.deb"),
+        resume_test_body(10_000),
     );
+    assert_eq!(upstream.connection_count(), 1);
 }
 
 #[test]

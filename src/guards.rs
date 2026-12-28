@@ -7,14 +7,12 @@
 //! - [`InitBarrier`] (registered, nothing fetched) holds the partial the
 //!   download may resume. It ends at a sink, [`InitBarrier::revalidated`] (the
 //!   file on disk stays valid) or [`InitBarrier::decline`] (joiners answer
-//!   what the originator answered), or [`InitBarrier::open`]s the file.
-//! - [`TargetBarrier`] (file open, nothing written) holds that file and the
-//!   `QuotaReservation`. It can still be declined, which only splice needs;
-//!   [`TargetBarrier::download`]'s write lease takes both over.
-//!   Every sink returns the [`Settled`] proof. A barrier merely dropped
-//!   publishes `Cancelled`, which joiners report as a failure of unknown
-//!   cause, so a failing setup step's concluded cause is published by the
-//!   barrier that ran it.
+//!   what the originator answered), or [`InitBarrier::download`] opens the
+//!   file, whose write lease takes over the partial and the
+//!   `QuotaReservation`. Every sink returns the [`Settled`] proof. A barrier
+//!   merely dropped publishes `Cancelled`, which joiners report as a failure
+//!   of unknown cause, so a failing setup step's concluded cause is published
+//!   by the barrier that ran it.
 //! - [`DownloadBarrier`] (bytes flowing, readers ping-woken): a failure
 //!   turns it into a [`FailedDownload`]. After draining any received bytes,
 //!   its drop publishes the concluded cause.
@@ -115,7 +113,7 @@ fn conclude(
     )
 }
 
-/// Proof that an [`InitBarrier`] or [`TargetBarrier`] reached a sink. Hyper's
+/// Proof that an [`InitBarrier`] reached a sink or its download. Hyper's
 /// worker returns one with every response, so an answered request cannot leave
 /// the entry to a drop's `Cancelled`.
 #[must_use = "the barrier's sink is only proven by handing this on"]
@@ -393,31 +391,60 @@ impl InitBarrier {
             .await
     }
 
-    /// Open the file the body is written into. `step` turns the partial into
-    /// it ([`PartialDownload::into_target`]), along with whatever else may
-    /// fail before the download starts. On a failure all that `step` owns is
-    /// dropped before the slot is freed, so hyper hands it the upstream's
-    /// body.
-    pub(crate) async fn open<T>(
+    /// Start the download: joiners share the file's read handle, and the
+    /// caller writes to the returned file under the [`WriterLease`].
+    ///
+    /// `open` turns the partial into that file
+    /// ([`PartialDownload::into_target`]), along with whatever else may fail
+    /// before the download starts. On a failure all that `open` owns is dropped
+    /// before the slot is freed, so hyper hands it the upstream's body.
+    pub(crate) async fn download<T>(
         mut self,
         reservation: QuotaReservation,
-        step: impl AsyncFnOnce(PartialDownload) -> Result<(DownloadTarget, T), DownloadFailure>,
-    ) -> Result<(TargetBarrier, T), ReportedDownloadFailure> {
+        content_length: ContentLength,
+        meta: Arc<UpstreamMetadata>,
+        open: impl AsyncFnOnce(PartialDownload) -> Result<(DownloadTarget, T), DownloadFailure>,
+    ) -> Result<(Settled, DownloadBarrier, (CacheFile, WriterLease), T), ReportedDownloadFailure>
+    {
         let partial = std::mem::replace(&mut self.partial, PartialDownload::Scratch);
-        match step(partial).await {
-            Ok((target, result)) => {
-                let barrier = TargetBarrier {
-                    target,
-                    reservation,
-                    init: self,
-                };
-                Ok((barrier, result))
-            }
+        let (target, opened) = match open(partial).await {
+            Ok(opened) => opened,
             Err(failure) => {
                 drop(reservation);
-                Err(self.fail(failure))
+                return Err(self.fail(failure));
             }
-        }
+        };
+        let DownloadTarget {
+            writer: file,
+            reader,
+            guard,
+        } = target;
+        let Self {
+            slot,
+            partial: _,
+            registration: Registration { entry, status },
+            resource_kind,
+            raw_uri_path,
+        } = self;
+        let path = CachePath::clone(&guard);
+        let lease = Arc::new(DownloadWriteLease {
+            guard,
+            reservation,
+            entry,
+        });
+        let writer = WriterLease(Arc::clone(&lease));
+        let published = status.start_download(reader, path, content_length, meta);
+        debug_assert!(published, "an init barrier owns an `Init` status");
+        let download = DownloadBarrier {
+            slot,
+            lease,
+            status,
+            resource_kind,
+            raw_uri_path,
+            bytes_since_ping: 0,
+            pinged_once: sticky::Bool::new(),
+        };
+        Ok((Settled(()), download, (file, writer), opened))
     }
 
     fn fail(self, failure: DownloadFailure) -> ReportedDownloadFailure {
@@ -487,91 +514,6 @@ impl fmt::Debug for InitBarrier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InitBarrier")
             .field("key", self.registration.key())
-            .finish_non_exhaustive()
-    }
-}
-
-/// The file is open and accounted, but the request can still be declined.
-/// Dropped without a sink, it ends as `Cancelled` like its [`InitBarrier`],
-/// which goes last: both fields before it hold the claim on the partial.
-#[must_use]
-pub(crate) struct TargetBarrier {
-    target: DownloadTarget,
-    reservation: QuotaReservation,
-    init: InitBarrier,
-}
-
-impl TargetBarrier {
-    #[must_use]
-    pub(crate) const fn target(&self) -> &DownloadTarget {
-        &self.target
-    }
-
-    /// [`InitBarrier::decline`] with the file already open.
-    #[cfg(any(feature = "splice", test))]
-    pub(crate) fn decline(self, why: Declined) -> Settled {
-        let Self {
-            target,
-            reservation,
-            init,
-        } = self;
-        drop((target, reservation));
-        init.decline(why)
-    }
-
-    /// Start the download: joiners share the target's read handle, and the
-    /// caller writes to the returned file under the [`WriterLease`].
-    pub(crate) fn download(
-        self,
-        content_length: ContentLength,
-        meta: Arc<UpstreamMetadata>,
-    ) -> (Settled, DownloadBarrier, (CacheFile, WriterLease)) {
-        let Self {
-            target:
-                DownloadTarget {
-                    writer: file,
-                    reader,
-                    guard,
-                },
-            reservation,
-            init:
-                InitBarrier {
-                    slot,
-                    partial: _,
-                    registration: Registration { entry, status },
-                    resource_kind,
-                    raw_uri_path,
-                },
-        } = self;
-        let path = CachePath::clone(&guard);
-        let lease = Arc::new(DownloadWriteLease {
-            guard,
-            reservation,
-            entry,
-        });
-        let download = DownloadBarrier {
-            slot,
-            lease,
-            status,
-            resource_kind,
-            raw_uri_path,
-            bytes_since_ping: 0,
-            pinged_once: sticky::Bool::new(),
-        };
-        let published = download
-            .status
-            .start_download(reader, path, content_length, meta);
-        debug_assert!(published, "an init barrier owns an `Init` status");
-        let writer = WriterLease(Arc::clone(&download.lease));
-        (Settled(()), download, (file, writer))
-    }
-}
-
-impl fmt::Debug for TargetBarrier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TargetBarrier")
-            .field("target", &self.target)
-            .field("key", self.init.registration.key())
             .finish_non_exhaustive()
     }
 }
@@ -677,6 +619,10 @@ impl DownloadBarrier {
             resource_kind,
             raw_uri_path,
         }
+    }
+
+    pub(crate) fn path(&self) -> &CachePath {
+        &self.lease.guard
     }
 
     /// A reader of the growing file ([`StatusWriter::reader`]).
@@ -1215,12 +1161,13 @@ mod tests {
             &details,
             "/debian/pool/test.deb",
         );
-        let (barrier, ()) = init
-            .open(quota, async |_partial| Ok((download_target(guard), ())))
+        let meta = Arc::new(UpstreamMetadata::default());
+        let (_settled, barrier, (_, writer), ()) = init
+            .download(quota, length, meta, async |_partial| {
+                Ok((download_target(guard), ()))
+            })
             .await
-            .expect("the step succeeds");
-        let (_settled, barrier, (_, writer)) =
-            barrier.download(length, Arc::new(UpstreamMetadata::default()));
+            .expect("the file opens");
         (barrier, writer)
     }
 
@@ -1293,36 +1240,30 @@ mod tests {
             assert_freed(&path, name);
         }
 
-        let target_ends: [End<TargetBarrier>; 4] = [
-            ("target dropped", drop),
-            ("target declined", |barrier| {
-                let _settled = barrier.decline(THROTTLED);
-            }),
-            ("download dropped", |barrier| {
-                let length = ContentLength::Exact(crate::nonzero!(1024));
-                drop(barrier.download(length, Arc::new(UpstreamMetadata::default())));
-            }),
-            ("commit dropped", |barrier| {
-                let length = ContentLength::Exact(crate::nonzero!(1024));
-                let (_settled, barrier, (_file, writer)) =
-                    barrier.download(length, Arc::new(UpstreamMetadata::default()));
+        let download_ends: [End<(DownloadBarrier, WriterLease)>; 2] = [
+            ("download dropped", drop),
+            ("commit dropped", |(barrier, writer)| {
                 drop(barrier.begin_rename(writer));
             }),
         ];
-        for (name, end) in target_ends {
+        let length = ContentLength::Exact(crate::nonzero!(1024));
+        let meta = Arc::new(UpstreamMetadata::default());
+        for (name, end) in download_ends {
             let (barrier, reservation, path) = holding_partial(&active, &key).await;
-            let (barrier, ()) = barrier
-                .open(reservation, async |partial| Ok((open_fresh(partial)?, ())))
+            let (_settled, barrier, (_file, writer), ()) = barrier
+                .download(reservation, length, Arc::clone(&meta), async |partial| {
+                    Ok((open_fresh(partial)?, ()))
+                })
                 .await
                 .expect(name);
             assert!(is_claimed(&path), "{name}");
-            end(barrier);
+            end((barrier, writer));
             assert_freed(&path, name);
         }
 
         let (barrier, reservation, path) = holding_partial(&active, &key).await;
         let failed = barrier
-            .open(reservation, async |_partial| {
+            .download(reservation, length, Arc::clone(&meta), async |_partial| {
                 Err::<(DownloadTarget, ()), _>(broken_pipe())
             })
             .await;
@@ -1330,7 +1271,7 @@ mod tests {
         assert_freed(&path, "open failed");
 
         let (barrier, reservation, path) = holding_partial(&active, &key).await;
-        let opening = barrier.open(reservation, async |_partial| {
+        let opening = barrier.download(reservation, length, meta, async |_partial| {
             std::future::pending::<Result<(DownloadTarget, ()), _>>().await
         });
         assert!(opening.now_or_never().is_none());
@@ -1353,8 +1294,10 @@ mod tests {
 
         let body = Body(&active, &at_drop);
         let (barrier, reservation, _) = holding_partial(&active, &key).await;
+        let length = ContentLength::Exact(crate::nonzero!(1024));
+        let meta = Arc::new(UpstreamMetadata::default());
         let failed = barrier
-            .open(reservation, async |_partial| {
+            .download(reservation, length, meta, async |_partial| {
                 Ok((open_fresh(PartialDownload::Scratch)?, body))
             })
             .await;
@@ -2010,14 +1953,13 @@ mod tests {
             .acquire(&details.client, length, 0, None, &key.cache_name)
             .await
             .expect("unlimited quota");
-        let (target, ()) = init
-            .open(quota, async |_partial| {
+        let meta = Arc::new(UpstreamMetadata::default());
+        let (_settled, download, (_, writer), ()) = init
+            .download(quota, length, meta, async |_partial| {
                 Ok((download_target(partial_guard()), ()))
             })
             .await
-            .expect("the step succeeds");
-        let (_settled, download, (_, writer)) =
-            target.download(length, Arc::new(UpstreamMetadata::default()));
+            .expect("the file opens");
         let rename = download.begin_rename(writer);
         assert!(Arc::ptr_eq(&identity, rename.download.registration.key()));
         drop(rename);
