@@ -1074,41 +1074,54 @@ mod tests {
         );
     }
 
-    /// Cleanup's synthetic client skips the pre-upstream verify-throttle
-    /// gate, so a throttled originator's decline neither rejects nor counts
-    /// it: the joiner is told to fetch the file itself.
+    /// Cleanup is exempt from these refusals, so a joining one is neither
+    /// rejected nor counted: it is told to fetch the file itself. An answer
+    /// about the resource holds for it as for any joiner.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn verify_throttled_decline_exempts_a_cleanup_joiner() {
+    async fn a_refusal_cleanup_is_exempt_from_does_not_bind_it_as_a_joiner() {
         use crate::active_downloads::await_serveable;
         use crate::client_info::ClientInfo;
         use crate::test_support::events_during;
+        use crate::upstream_head::ResponseRejection;
         use futures_util::FutureExt as _;
         let active = ActiveDownloads::new();
-        let key = key("cleanup-throttled.deb");
+        let key = key("cleanup-refused.deb");
         let details = details_for(&key);
-        let mut status = decline(&active, &key, THROTTLED);
         let cleanup = ConnectionDetails {
             client: ClientInfo::new_cleanup(),
             ..details_for(&key)
         };
-        let mut joined = None;
-        let events = events_during(|| {
-            joined = await_serveable(&mut status, &cleanup).now_or_never();
-        });
-        let failure = joined
-            .expect("a retired entry answers at once")
-            .err()
-            .expect("a declined download serves nothing");
-        assert!(failure.exempts(&cleanup.client), "{failure:?}");
-        assert!(!failure.exempts(&details.client), "{failure:?}");
-        // The exempt branch returns ahead of the rejection counter, which is
-        // process-wide and so cannot be compared here.
-        assert!(
-            events
-                .iter()
-                .any(|(_, message)| message.contains("the exempt joining client")),
-            "{events:?}"
-        );
+        for (why, exempt) in [
+            (THROTTLED, true),
+            (Declined::QuotaExceeded, true),
+            (Declined::RelayRefused, true),
+            (Declined::Relay(http::StatusCode::NOT_FOUND), false),
+            (
+                Declined::Rejected(ResponseRejection::ZeroContentLength),
+                false,
+            ),
+        ] {
+            let mut status = decline(&active, &key, why);
+            let mut joined = None;
+            let events = events_during(|| {
+                joined = await_serveable(&mut status, &cleanup).now_or_never();
+            });
+            let failure = joined
+                .expect("a retired entry answers at once")
+                .err()
+                .expect("a declined download serves nothing");
+            assert_eq!(failure.exempts(&cleanup.client), exempt, "{failure:?}");
+            assert!(!failure.exempts(&details.client), "{failure:?}");
+            // The exempt branch returns ahead of the rejection counter, which
+            // is process-wide and so cannot be compared here.
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|(_, message)| message.contains("the exempt joining client")),
+                exempt,
+                "{events:?}"
+            );
+        }
     }
 
     fn details_for(key: &CacheEntryKey) -> ConnectionDetails {

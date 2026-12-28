@@ -476,6 +476,67 @@ fn cleanup_skips_a_mirror_whose_packages_index_exceeds_max_object_size() {
     }
 }
 
+/// A client refused for the disk quota does not take the index away from
+/// cleanup, which had joined its request: cleanup is what frees the space.
+/// Hyper-less builds fetch cleanup's indexes without joining anyone.
+#[cfg(feature = "hyper")]
+#[test]
+fn cleanup_fetches_an_index_its_originator_was_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const INDEX: &str = "/debian/dists/sid/main/binary-amd64/Packages";
+    const INDEX_XZ: &str = "/debian/dists/sid/main/binary-amd64/Packages.xz";
+    let packages: &[u8] = b"Package: keep\nFilename: pool/main/k/keep/keep_1.0_amd64.deb\n\n";
+    let gate = Gate::default();
+    let held = gate.clone();
+    let requested = AtomicBool::new(false);
+    let upstream = MockUpstream::serve(move |req, _| {
+        // Closing here would let cleanup's request die on a pooled connection.
+        Reply::Linger(if req.is_get_of(INDEX) {
+            ResponseSpec::new(200, packages)
+        } else if req.is_get_of(INDEX_XZ) && !requested.swap(true, Ordering::Relaxed) {
+            held.wait();
+            // Over the quota on its own.
+            ResponseSpec::new(200, vec![0; 2 * 1024 * 1024])
+        } else {
+            ResponseSpec::new(404, b"")
+        })
+    });
+    let server = TestServer::for_mock("disk_quota = '1Mi'\ndb_batch_flush_interval_secs = 1");
+    // Without a pool file to judge, cleanup fetches no index.
+    server.seed_cache(
+        &upstream.cache_rel("debian/keep_1.0_amd64.deb"),
+        b"cached deb content",
+    );
+    assert_served(&server, upstream.url(INDEX), packages);
+    server.expect_next_db_flush(Duration::from_secs(20) * timing_scale());
+
+    let xz_requests = || {
+        let paths = upstream.recorded_paths();
+        paths.iter().filter(|path| *path == INDEX_XZ).count()
+    };
+    std::thread::scope(|scope| {
+        let refused = scope.spawn(|| server.get(upstream.url(INDEX_XZ)).status());
+        assert!(
+            wait_until(Duration::from_secs(10), || xz_requests() == 1),
+            "the client's index request did not reach the upstream"
+        );
+        let cleanup = scope.spawn(|| server.run_cleanup(1));
+        let joined = server.wait_for_log("already in download", Duration::from_secs(10));
+        gate.open();
+        assert_eq!(refused.join().expect("client thread"), 503);
+        cleanup.join().expect("cleanup thread");
+        assert!(joined, "cleanup did not join the client's download");
+    });
+
+    assert_eq!(xz_requests(), 2, "cleanup asks the mirror itself");
+    assert!(
+        !server.log_has("Failed to fetch the Packages index"),
+        "{}",
+        server.log_snapshot().join("\n")
+    );
+}
+
 /// A lone 1xx head is no answer: the hyper-less bridge must fail the fetch
 /// and drop the connection, which still owes the final response. Pooled, it
 /// would hand that response to the next request to the mirror.

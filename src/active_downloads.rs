@@ -507,14 +507,18 @@ impl JoinFailure {
 
     /// Whether the originator declined on a gate `client` is exempt from, so
     /// the caller fetches the resource itself instead of answering this
-    /// failure: cleanup's synthetic client skips the pre-upstream
-    /// verify-throttle gate (a 503 would bail the mirror's cleanup), so a
-    /// throttled originator's decline is no answer for it.
+    /// failure: a 503 would make cleanup skip the mirror, so its synthetic
+    /// client passes the verify throttle and the quota, and takes no relay
+    /// slot.
     #[must_use]
     pub(crate) fn exempts(&self, client: &ClientInfo) -> bool {
         matches!(
             self,
-            Self::Declined(Declined::VerifyThrottled { remaining: _ })
+            Self::Declined(
+                Declined::VerifyThrottled { remaining: _ }
+                    | Declined::QuotaExceeded
+                    | Declined::RelayRefused
+            )
         ) && client.is_cleanup_synthetic()
     }
 
@@ -605,7 +609,7 @@ pub(crate) async fn await_serveable(
                         let failure = JoinFailure::Declined(why);
                         if failure.exempts(&conn_details.client) {
                             // Not rejected: the caller fetches it itself, as
-                            // the pre-upstream gate would have let it.
+                            // the gate would have let it.
                             debug!(
                                 "Download of {} from mirror {}{} was declined ({why}); the exempt joining client {} fetches it itself",
                                 conn_details.cache_name,

@@ -1097,9 +1097,9 @@ async fn serve_volatile_file(
 /// happened, so nothing is bumped here.
 ///
 /// A joiner the originator's decline does not bind
-/// ([`JoinFailure::exempts`]: cleanup behind a verify-throttled client)
-/// registers again: the declined entry is retired by then, so it originates
-/// the fetch the pre-upstream gate lets it make.
+/// ([`JoinFailure::exempts`]: cleanup behind a refused client) registers
+/// again: the declined entry is retired by then, so it originates the fetch
+/// the gate lets it make.
 async fn serve_cache_miss(
     conn_details: ConnectionDetails,
     req: Request<Empty<()>>,
