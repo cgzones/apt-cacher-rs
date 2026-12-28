@@ -888,9 +888,8 @@ pub(crate) static DOWNLOADS_ABORTED_CHECKSUM: Signal = Signal::new();
 /// task broke on this side.
 pub(crate) static DOWNLOADS_ABORTED_INTERNAL: Signal = Signal::new();
 /// The download's barrier was dropped without a verdict
-/// (`DownloadFailure::Cancelled`): its task was cancelled, typically
-/// because every client it served went away. Also a commit job the runtime
-/// never ran (shutdown).
+/// (`DownloadFailure::Cancelled`): the runtime shut down before its task
+/// or commit job was done.
 pub(crate) static DOWNLOADS_ABORTED_CANCELLED: Signal = Signal::new();
 /// Registered downloads the originator ended without caching anything
 /// (`InitBarrier::decline`): the upstream status is relayed uncached, the

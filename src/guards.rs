@@ -34,12 +34,13 @@
 //! `max_upstream_downloads` slot goes before any status that ends the
 //! transfer: publishing one wakes the readers, whose next request must not
 //! find the slot taken. The claim on the partial goes before the registry
-//! entry, so the next originator can resume it; only a request cancelled during
-//! setup can leave the claim to a blocking job for a moment, and the next one
-//! then downloads to a scratch file. The entry goes before the status that
-//! tells the joiners and readers of the end, so that a retry does not join the
-//! ended download. Only where the cache writer, a sync or the commit job
-//! still holds the entry is the status published first.
+//! entry, so the next originator can resume it. The entry goes before the
+//! status that tells the joiners and readers of the end, so that a retry does
+//! not join the ended download. Only where the cache writer, a sync or the
+//! commit job still holds the entry is the status published first.
+//!
+//! No client's departure ends a download: the setup runs where its originator's
+//! hang-up goes unnoticed, on a task of its own in hyper.
 //!
 //! No backend commits on its connection task, so a completed response never
 //! proves the cache file exists: hyper spawns `download_file`, splice spawns

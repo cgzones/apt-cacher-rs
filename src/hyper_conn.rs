@@ -999,10 +999,7 @@ fn serve_cached_file(
 /// Spawn the task `download` makes, and return what its originator serves. The
 /// file is taken first: a tiny download can be over, and its file rejected,
 /// before the originator runs again.
-///
-/// Not `async`: joiners know of the download already, and an originator whose
-/// client left would drop it at an `.await`.
-fn spawn_download<F>(
+async fn spawn_download<F>(
     status: &mut StatusReader,
     conn_details: &ConnectionDetails,
     download: impl FnOnce() -> F,
@@ -1010,12 +1007,7 @@ fn spawn_download<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    use futures_util::FutureExt as _;
-
-    // Unconstrained, or it would yield where the task's budget is used up.
-    let serveable = tokio::task::unconstrained(await_serveable(status, conn_details))
-        .now_or_never()
-        .expect("the download has started");
+    let serveable = await_serveable(status, conn_details).await;
     tokio::task::spawn(download());
     serveable
 }
@@ -1503,16 +1495,50 @@ fn reopen_stale(miss: MissReason, path: &Path) -> Result<Option<RegularCacheFile
     }
 }
 
+/// What the client that started a download is answered with. The setup can
+/// outlive that client, so its delivery begins, and is accounted, only in
+/// [`Self::into_response`].
+enum OriginatorAnswer {
+    Ready(Response<ProxyCacheBody>),
+    Relay(Response<Incoming>, Subject),
+    Revalidated {
+        cached: RegularCacheFile,
+        path: CachePath,
+        meta: Arc<UpstreamMetadata>,
+    },
+    Download {
+        serveable: Result<Serveable, JoinFailure>,
+        status: StatusReader,
+    },
+}
+
+impl OriginatorAnswer {
+    fn into_response(
+        self,
+        conn_details: ConnectionDetails,
+        req: &Request<Empty<()>>,
+    ) -> Response<ProxyCacheBody> {
+        match self {
+            Self::Ready(response) => response,
+            Self::Relay(response, subject) => relay_response(response, subject),
+            Self::Revalidated { cached, path, meta } => {
+                serve_cached_file(conn_details, req, cached, path, Some(&meta))
+            }
+            Self::Download { serveable, status } => {
+                serve_joined(serveable, conn_details, req, status, Role::Originator)
+            }
+        }
+    }
+}
+
 /// Decline `ibarrier`'s download as `why` and build the response its joiners
 /// answer too ([`Declined::response_parts`], with its `Retry-After`).
-fn decline_with_response(
-    ibarrier: InitBarrier,
-    why: Declined,
-) -> (Settled, Response<ProxyCacheBody>) {
+fn decline_with_response(ibarrier: InitBarrier, why: Declined) -> (Settled, OriginatorAnswer) {
     let settled = ibarrier.decline(why);
     let (status, msg) = why.response_parts();
     let head = ResponseHead::error_with_retry(status, why.retry_after());
-    (settled, head.into_hyper(full_body(msg)))
+    let response = head.into_hyper(full_body(msg));
+    (settled, OriginatorAnswer::Ready(response))
 }
 
 /// A client request header's value for a log line, withheld for the headers
@@ -1563,6 +1589,9 @@ fn withhold_userinfo(headers: &mut http::HeaderMap) {
 
 /// Originate the download and answer its client. A setup failure was reported
 /// and published to the joiners by the barrier that ended with it.
+///
+/// On a task of its own: hyper drops this future when its client leaves, which
+/// must not end the download for those that joined it.
 #[must_use]
 async fn serve_new_file(
     conn_details: ConnectionDetails,
@@ -1573,8 +1602,24 @@ async fn serve_new_file(
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
     let barrier = InitBarrier::new(origination, &conn_details, req.uri().path());
-    match serve_new_file_worker(&conn_details, barrier, &req, miss, cache_path, &appstate).await {
-        Ok((_settled, response)) => response,
+    let setup = tokio::task::spawn(async move {
+        let answer =
+            serve_new_file_worker(&conn_details, barrier, &req, miss, cache_path, &appstate).await;
+        (answer, conn_details, req)
+    });
+    let (answer, conn_details, req) = match setup.await {
+        Ok(done) => done,
+        Err(err) => match err.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // Runtime shutdown.
+            Err(_cancelled @ JoinError { .. }) => {
+                let (status, body) = DownloadFailure::Cancelled.response_parts();
+                return quick_response(status, body);
+            }
+        },
+    };
+    match answer {
+        Ok((_settled, answer)) => answer.into_response(conn_details, &req),
         Err(reported) => {
             // The status/body pair is the failure's own, and only an upstream
             // cause carries a transport reason cleanup can recover.
@@ -1786,10 +1831,10 @@ async fn fetch_new_file<'a>(
     })
 }
 
-/// Runs inline in the connection future, which puts it within roughly 2 KiB
-/// of clippy's 16 KiB `large_futures` threshold. Hence the by-reference
-/// parameters below: growing this body, or taking a large value by move, will
-/// trip the lint at `process_cache_request`. Box the offending inner future.
+/// Its future is within roughly 2 KiB of clippy's 16 KiB `large_futures`
+/// threshold. Hence the by-reference parameters below: growing this body, or
+/// taking a large value by move, will trip the lint at [`serve_new_file`]. Box
+/// the offending inner future.
 async fn serve_new_file_worker(
     conn_details: &ConnectionDetails,
     ibarrier: InitBarrier,
@@ -1797,7 +1842,7 @@ async fn serve_new_file_worker(
     miss: MissReason,
     cache_path: CachePath,
     appstate: &AppState,
-) -> Result<(Settled, Response<ProxyCacheBody>), ReportedDownloadFailure> {
+) -> Result<(Settled, OriginatorAnswer), ReportedDownloadFailure> {
     // TODO: upstream constant
     const PROXY_CONNECTION: HeaderName = HeaderName::from_static("proxy-connection");
 
@@ -1885,22 +1930,18 @@ async fn serve_new_file_worker(
 
     let (total_content_length, body_content_length, resume_offset) = match plan {
         DownloadPlan::NotModified(cached) => {
-            let (settled, cached, updated) = ibarrier.revalidated(
+            let (settled, cached, meta) = ibarrier.revalidated(
                 conn_details,
                 cached,
                 &cache_path,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
-            return Ok((
-                settled,
-                serve_cached_file(
-                    conn_details.clone(),
-                    req,
-                    cached,
-                    cache_path,
-                    Some(&updated),
-                ),
-            ));
+            let answer = OriginatorAnswer::Revalidated {
+                cached,
+                path: cache_path,
+                meta,
+            };
+            return Ok((settled, answer));
         }
         DownloadPlan::Relay => {
             let cleanup_probe = conn_details.client.is_cleanup_synthetic();
@@ -1948,24 +1989,20 @@ async fn serve_new_file_worker(
             // body just makes the consumer drop it undrained (a spurious
             // "aborted relay" log), and these are not client relays.
             let Some(relay_slot) = relay_slot else {
-                return Ok((settled, quick_response(fwd_response.status(), "")));
+                let response = quick_response(fwd_response.status(), "");
+                return Ok((settled, OriginatorAnswer::Ready(response)));
             };
 
-            return Ok((
-                settled,
-                relay_response(
-                    fwd_response,
-                    Subject::Relay {
-                        // What was dialled: an alias, or a redirect's target.
-                        host: endpoint_of(&req_uri),
-                        path: req_uri.path().to_owned(),
-                        client: conn_details.client,
-                        request_received_at: conn_details.request_received_at,
-                        request_sent: upstream_request_sent,
-                        relay_slot,
-                    },
-                ),
-            ));
+            let subject = Subject::Relay {
+                // What was dialled: an alias, or a redirect's target.
+                host: endpoint_of(&req_uri),
+                path: req_uri.path().to_owned(),
+                client: conn_details.client,
+                request_received_at: conn_details.request_received_at,
+                request_sent: upstream_request_sent,
+                relay_slot,
+            };
+            return Ok((settled, OriginatorAnswer::Relay(fwd_response, subject)));
         }
         DownloadPlan::Reject(reason) => {
             /// One gate per reason: a mirror tripping `max_object_size` must
@@ -2072,7 +2109,8 @@ async fn serve_new_file_worker(
             )
             .await;
         }
-    });
+    })
+    .await;
 
     // The parallel-download hack: hand the client a `Retry-After` nudge and
     // let the spawned `download_file` above finish on its own; the retry
@@ -2086,19 +2124,10 @@ async fn serve_new_file_worker(
         log_nudge(conn_details, config, "");
         let response = nudge_head(config).into_hyper(full_body(NUDGE_BODY));
         trace!("Outgoing parallel download hack response: {response:?}");
-        return Ok((settled, response));
+        return Ok((settled, OriginatorAnswer::Ready(response)));
     }
 
-    Ok((
-        settled,
-        serve_joined(
-            serveable,
-            conn_details.clone(),
-            req,
-            status,
-            Role::Originator,
-        ),
-    ))
+    Ok((settled, OriginatorAnswer::Download { serveable, status }))
 }
 
 /// Cache lookup plus hit/miss accounting for a request hyper classified
@@ -3858,7 +3887,6 @@ mod tests {
             nonzero,
             test_support::connection_details,
         };
-        use futures_util::FutureExt as _;
         use std::task::Poll;
         use tokio::task::coop::poll_proceed;
 
@@ -3877,14 +3905,14 @@ mod tests {
             async move { ran.send(()).unwrap() }
         };
 
-        let serveable = std::future::poll_fn(|cx| {
+        std::future::poll_fn(|cx| {
             while let Poll::Ready(budget) = poll_proceed(cx) {
                 budget.made_progress();
             }
             Poll::Ready(())
         })
-        .map(|()| spawn_download(&mut status, &details, download))
         .await;
+        let serveable = spawn_download(&mut status, &details, download).await;
 
         assert!(matches!(serveable, Ok(Serveable::InProgress { .. })));
         has_run.await.expect("the download runs");

@@ -1015,8 +1015,8 @@ fn build_upstream_group(g: &mut Groups, shown: Shown) {
     });
     let cancelled = &metrics::DOWNLOADS_ABORTED_CANCELLED;
     let (cancelled_count, cancelled_last) = (cancelled.get(), cancelled.last());
-    // The total warns only for a failure: cancellations alone (clients that
-    // walked away) are no alarm, like their own row.
+    // The total warns only for a failure: cancellations alone are no alarm,
+    // like their own row.
     let failed = abort_causes.iter().any(|(_, _, _, value, _, _)| *value > 0);
     let aborted = &metrics::DOWNLOADS_ABORTED;
     let (aborted_count, aborted_last) = (aborted.get(), aborted.last());
@@ -1084,7 +1084,7 @@ fn build_upstream_group(g: &mut Groups, shown: Shown) {
                         .value(Nonzero { value, level });
                 }
                 p.entry("Aborted (cancelled)")
-                    .tip("The download was dropped without a verdict, typically because every client it served went away. No alarm on its own; a climb together with client disconnects points at the clients.")
+                    .tip("The download was dropped without a verdict, as when the proxy shuts down. A client that leaves does not cause this: its download goes on.")
                     .last(cancelled_last)
                     .figure(cancelled_count)
                     .value(Count(cancelled_count));

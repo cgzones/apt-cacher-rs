@@ -1924,6 +1924,137 @@ fn down_mirror_fan_out_is_once_gated() {
     }
 }
 
+/// A download whose upstream holds back even the response head, with the
+/// client that started it and one that joined it.
+struct HeldDownload {
+    upstream: MockUpstream,
+    gate: Gate,
+    server: TestServer,
+    originator: TcpStream,
+    joiner: std::thread::JoinHandle<(reqwest::StatusCode, Vec<u8>)>,
+}
+
+impl HeldDownload {
+    /// `headers` are the originator's own, each line with its CRLF.
+    fn start(spec: ResponseSpec, path: &str, headers: &str) -> Self {
+        let gate = Gate::default();
+        let reply_gate = gate.clone();
+        let upstream = MockUpstream::serve(move |_, _| {
+            reply_gate.wait();
+            Reply::Respond(spec.clone())
+        });
+        let server = TestServer::for_mock("");
+        let url = upstream.url(path);
+
+        let mut originator =
+            TcpStream::connect(("127.0.0.1", server.port)).expect("connect originator");
+        write!(
+            originator,
+            "GET {url} HTTP/1.1\r\nHost: localhost\r\n{headers}\r\n"
+        )
+        .expect("originator request");
+        assert!(
+            wait_until(Duration::from_secs(10), || upstream.connection_count() == 1),
+            "the first request did not reach the upstream"
+        );
+
+        let client = proxy_client(&server);
+        let joiner = std::thread::spawn(move || {
+            let response = client.get(url).send().expect("joiner request");
+            (response.status(), response.bytes().expect("body").to_vec())
+        });
+        assert!(
+            wait_until(Duration::from_secs(10), || metric_cell(
+                &dashboard(&server),
+                "Joiners (coalesced)"
+            ) == "1"),
+            "the second request did not join the download"
+        );
+        Self {
+            upstream,
+            gate,
+            server,
+            originator,
+            joiner,
+        }
+    }
+
+    /// Hang up the originator. If its backend `watches` the client while it
+    /// waits for the upstream, return only once it has noticed.
+    fn originator_leaves(&mut self, watches: bool) {
+        self.originator
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown");
+        if watches {
+            self.originator
+                .set_read_timeout(Some(Duration::from_secs(10) * timing_scale()))
+                .expect("read timeout");
+            let read = self.originator.read(&mut [0; 1]).expect("the proxy closes");
+            assert_eq!(read, 0, "nothing is answered before the head");
+        }
+    }
+
+    /// The joiner gets `body` out of the one fetch, which is cached at
+    /// `cache_rel`.
+    fn expect_joiner_served(self, body: &[u8], cache_rel: &str) {
+        let (status, received) = self.joiner.join().expect("joiner panicked");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&received));
+        assert!(received == body, "joiner body corrupted");
+        self.server
+            .assert_cached(&self.upstream.cache_rel(cache_rel), body);
+        assert_eq!(self.upstream.connection_count(), 1);
+    }
+}
+
+/// The client that started a download may leave before the upstream answered;
+/// one that joined it still gets the file.
+#[test]
+fn joiner_outlives_an_originator_that_leaves_before_the_head() {
+    let body = resume_test_body(64 * 1024);
+    for headers in ["", "Connection: close\r\n"] {
+        let mut download = HeldDownload::start(
+            ResponseSpec::deb(&body),
+            "/debian/pool/main/l/leave/leave_1.0_amd64.deb",
+            headers,
+        );
+        // With sendfile, hyper sees the client only on a request that closes.
+        let watches = cfg!(not(feature = "splice"))
+            && (cfg!(not(feature = "sendfile")) || !headers.is_empty());
+        download.originator_leaves(watches);
+
+        download.gate.open();
+        download.expect_joiner_served(&body, "debian/leave_1.0_amd64.deb");
+    }
+}
+
+/// An answer nobody is left to take is no delivery, not even an empty one.
+#[cfg(not(feature = "splice"))]
+#[test]
+fn a_relay_for_an_originator_that_left_is_not_counted_as_served() {
+    let mut download = HeldDownload::start(
+        ResponseSpec::new(404, b""),
+        "/debian/pool/main/g/gone/gone_1.0_amd64.deb",
+        "Connection: close\r\n",
+    );
+    download.originator_leaves(true);
+    download.gate.open();
+
+    let (status, _body) = download.joiner.join().expect("joiner panicked");
+    assert_eq!(status, 404);
+    let server = download.server;
+    server.expect_log("failed with status 404", Duration::from_secs(5));
+    // The answer holds the relay's slot, so once that is free it is gone.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            metric_cell(&dashboard(&server), "Relays").starts_with("0 ")
+        }),
+        "the relay did not end"
+    );
+    let page = dashboard(&server);
+    let relays = metric_cell(&page, "relay Requests \u{2192} Served");
+    assert!(relays.starts_with("0 \u{2192} 0"), "{relays}");
+}
+
 /// hyper streams a cache miss to the client that started it through the
 /// same channel body a joiner gets; its completion line must still name
 /// a plain client, since "joining client" marks joiners only.
