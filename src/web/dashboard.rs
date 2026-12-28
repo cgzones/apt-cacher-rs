@@ -527,9 +527,8 @@ impl Display for StoreUsage {
     }
 }
 
-/// The SQLite row's tip. Only glibc's allocator row covers SQLite: on musl
-/// its C code bypasses mimalloc.
-const SQLITE_TIP: &str = if cfg!(target_env = "gnu") {
+/// The SQLite row's tip. Other targets have no allocator row to refer to.
+const SQLITE_TIP: &str = if cfg!(any(target_env = "gnu", target_env = "musl")) {
     "What the database engine holds: the page cache of each pool connection (up to 2 MiB each by default), prepared statements and schema copies. Part of the allocator heap above."
 } else {
     "What the database engine holds: the page cache of each pool connection (up to 2 MiB each by default), prepared statements and schema copies."
@@ -599,7 +598,7 @@ fn build_memory_html(
         let heap = t
             .entry("Allocator Heap")
             .kind(Kind::Live)
-            .tip("mimalloc's account of the heap: the bytes handed out and still held, and the bytes it keeps ready beyond those: blocks freed since, and room set aside per thread and block size, not all of it resident. The allocator gives memory back only in passing, as later allocations and frees reach it, so a burst (an index decode, a large dashboard query) can leave the retained figure high for long; it is not a leak. Left out: SQLite and the TLS crypto, C code that uses the C library's allocator.");
+            .tip("mimalloc's account of the heap: the bytes handed out and still held, and the bytes it keeps ready beyond those: blocks freed since, and room set aside per thread and block size, not all of it resident. The allocator gives memory back only in passing, as later allocations and frees reach it, so a burst (an index decode, a large dashboard query) can leave the retained figure high for long; it is not a leak. Blocks in partly filled pages are counted late, so on a small heap the in-use figure can read below SQLite's.");
         match mem_usage::mimalloc_stats() {
             Some(stats) => heap
                 .note(format_args!(

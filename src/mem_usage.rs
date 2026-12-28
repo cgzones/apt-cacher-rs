@@ -148,13 +148,14 @@ pub(crate) fn allocator_stats() -> AllocatorStats {
     }
 }
 
-/// mimalloc's account of the heap, in bytes. It serves the Rust side only:
-/// C code (SQLite, the TLS crypto) calls musl's own `malloc(3)`.
+/// mimalloc's account of the heap, in bytes. Its `override` feature makes it
+/// serve C code (SQLite, the TLS crypto) as well.
 #[cfg(any(target_env = "musl", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MimallocStats {
     /// Bytes handed out and not yet freed, behind by what each thread has
-    /// not reported yet (see [`tune_mimalloc`]).
+    /// not reported yet (see [`tune_mimalloc`]) and by blocks in partly
+    /// filled pages, which mimalloc counts late.
     pub(crate) in_use: u64,
     /// Bytes committed beyond those: blocks freed and kept for reuse, and
     /// room in each thread's pages not handed out yet. Not all resident.
@@ -464,6 +465,24 @@ mod tests {
         assert!(
             after.in_use < before.in_use + SIZE / 2,
             "{during:?} -> {after:?}"
+        );
+    }
+
+    /// Without mimalloc's `override` feature C code gets musl's own heap.
+    #[cfg(target_env = "musl")]
+    #[test]
+    fn mimalloc_serves_c_code() {
+        const SIZE: usize = 64 << 20;
+        let before = mimalloc_stats().expect("mimalloc reports its figures");
+        // SAFETY: `malloc(3)` has no preconditions.
+        let block = unsafe { nix::libc::malloc(SIZE) };
+        assert!(!block.is_null(), "64 MiB are available");
+        let during = mimalloc_stats().expect("mimalloc reports its figures");
+        // SAFETY: `block` came from `malloc(3)` and is not used again.
+        unsafe { nix::libc::free(block) };
+        assert!(
+            during.in_use >= before.in_use + SIZE as u64,
+            "{before:?} -> {during:?}"
         );
     }
 

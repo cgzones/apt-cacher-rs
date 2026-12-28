@@ -106,7 +106,9 @@ webpki-roots = { version = "1.0.7", optional = true }
 xattr = "1.6.1"
 
 [target.'cfg(target_env = "musl")'.dependencies]
-mimalloc = "3.7.3"
+# `override` serves C code (SQLite, the TLS crypto) too; `secure_basic` stands in
+# for the heap corruption checks of musl's malloc, which that code loses.
+mimalloc = { version = "3.7.3", features = ["override", "secure_basic"] }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["test-util"] }
