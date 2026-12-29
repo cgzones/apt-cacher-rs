@@ -50,13 +50,6 @@ const POOL_IDLE_TIMEOUT: coarsetime::Duration = coarsetime::Duration::from_secs(
 /// batch instead.
 pub(super) const TLS_READ_BUF_SIZE: usize = 256 * 1024;
 
-#[cfg_attr(
-    feature = "tls_rustls",
-    expect(
-        clippy::large_enum_variant,
-        reason = "tokio_rustls::client::TlsStream is the biggest variant, but also the one most likely to be used"
-    )
-)]
 pub(super) enum UpstreamConn {
     Tcp(TcpStream),
     Tls(TlsStream),
@@ -82,9 +75,11 @@ impl std::fmt::Display for ConnLabel {
     }
 }
 
-/// Userspace-TLS upstream stream of the selected TLS backend.
+/// Allocate the Rustls session once per connection. Keeping it inline
+/// reserves its full size in every exchange, even for plain TCP, as the
+/// connection moves between the pool, response and download.
 #[cfg(feature = "tls_rustls")]
-type TlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+type TlsStream = Box<tokio_rustls::client::TlsStream<TcpStream>>;
 
 #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
 type TlsStream = tokio_native_tls::TlsStream<TcpStream>;
@@ -219,13 +214,6 @@ fn named_port(port: u16, is_tls: bool) -> Option<NonZero<u16>> {
     NonZero::new(port).filter(|port| port.get() != if is_tls { 443 } else { 80 })
 }
 
-#[cfg_attr(
-    feature = "tls_rustls",
-    expect(
-        clippy::large_enum_variant,
-        reason = "carries an UpstreamConn, whose TLS variant is the large one; a checkout is moved once"
-    )
-)]
 pub(super) enum PoolCheckout {
     /// A connection whose peer has not hung up ([`UpstreamConn::check_alive`]).
     Live(UpstreamConn),
@@ -747,7 +735,7 @@ async fn tls_connect(tcp: TcpStream, host: &WireHost) -> Result<TlsStream, Conne
             )
         })?;
     debug!("splice proxy: TLS handshake completed with {host}");
-    Ok(tls_stream)
+    Ok(Box::new(tls_stream))
 }
 
 #[cfg(all(feature = "tls_hyper", not(feature = "tls_rustls")))]
