@@ -71,7 +71,6 @@ use crate::{
     integrity::{self, CommitError, RenamePlan},
     mirror_health::{self, MirrorFault},
     partial_file::{self, DownloadPath, DownloadTarget, PartialDownload, ResumeLog},
-    sticky,
     transfer_error::{CacheError, DownloadFailure, ReportedDownloadFailure},
     upstream_head::ContentLength,
     verify_throttle::VerifyThrottle,
@@ -428,8 +427,7 @@ impl InitBarrier {
             status,
             resource_kind,
             raw_uri_path,
-            bytes_since_ping: 0,
-            pinged_once: sticky::Bool::new(),
+            bytes_until_ping: 0,
         };
         Ok((settled, download, (file, writer), opened))
     }
@@ -528,32 +526,27 @@ pub(crate) struct DownloadBarrier {
     status: DownloadStatusWriter,
     resource_kind: ResourceKind,
     raw_uri_path: String,
-    bytes_since_ping: u64,
-    /// Whether any ping was sent yet — the first one is unbatched.
-    pinged_once: sticky::Bool,
+    /// Zero initially so even a small download wakes readers on its first
+    /// write. Only publishing the ping starts a new batch.
+    bytes_until_ping: u64,
 }
 
 impl DownloadBarrier {
-    /// Accumulate `bytes`; whether a ping is due: `PING_BATCH_THRESHOLD` is
-    /// crossed, or none was sent yet. The very first ping is unbatched: the
-    /// originating client reads the partial file itself, so a download
-    /// smaller than the threshold would otherwise deliver its first byte
-    /// only when finished.
+    /// Count received bytes. If a ping is due the caller first flushes
+    /// any buffered bytes, then calls [`Self::ping`].
     #[must_use]
     pub(crate) fn ping_due(&mut self, bytes: u64) -> bool {
-        /// Roughly 1 MiB; tunes between wake-up overhead and joiner latency.
-        const PING_BATCH_THRESHOLD: u64 = 1024 * 1024;
-
-        self.bytes_since_ping = self.bytes_since_ping.saturating_add(bytes);
-        !self.pinged_once.get() || self.bytes_since_ping >= PING_BATCH_THRESHOLD
+        self.bytes_until_ping = self.bytes_until_ping.saturating_sub(bytes);
+        self.bytes_until_ping == 0
     }
 
     /// Wake the readers of the growing file. They read it on waking, so
     /// every byte counted so far must already be readable there.
     pub(crate) fn ping(&mut self) {
+        const PING_BATCH_THRESHOLD: u64 = 1024 * 1024;
+
         self.status.ping();
-        self.bytes_since_ping = 0;
-        self.pinged_once.set();
+        self.bytes_until_ping = PING_BATCH_THRESHOLD;
     }
 
     /// [`Self::ping_due`] then [`Self::ping`], for a writer whose bytes are
@@ -1119,6 +1112,31 @@ mod tests {
             .await
             .expect("the file opens");
         (barrier, writer)
+    }
+
+    #[tokio::test]
+    async fn only_publishing_a_ping_starts_the_next_batch() {
+        const MIB: u64 = 1024 * 1024;
+
+        let active = ActiveDownloads::new();
+        let (mut download, _writer) = downloading(&active, &key("ping.deb")).await;
+        let mut reader = download.status();
+
+        assert!(download.ping_due(1), "the first byte is unbatched");
+        assert!(
+            reader.progress().now_or_never().is_none(),
+            "still buffering"
+        );
+        download.ping();
+        assert!(matches!(reader.progress().now_or_never(), Some(None)));
+
+        assert!(!download.ping_due(MIB - 1));
+        assert!(download.ping_due(1));
+        assert!(download.ping_due(1), "still due until published");
+        assert!(reader.progress().now_or_never().is_none());
+        download.ping();
+        assert!(matches!(reader.progress().now_or_never(), Some(None)));
+        assert!(!download.ping_due(MIB - 1), "a fresh batch");
     }
 
     fn broken_pipe() -> DownloadFailure {
