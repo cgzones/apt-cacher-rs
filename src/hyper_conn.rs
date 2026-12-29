@@ -1690,21 +1690,18 @@ async fn fetch_new_file<'a>(
         .as_ref()
         .map(|file| cache_metadata::store().resolve(&conn_details.key(), file.file(), cache_path));
     let revalidate = metadata.as_deref();
-    let flavor = conn_details.cached_flavor();
+    let partial = ibarrier.prepare_partial(ResumeLog::Unprefixed).await?;
     debug_assert!(
-        !miss.is_stale() || flavor == CachedFlavor::Volatile,
+        !miss.is_stale() || partial.flavor() == CachedFlavor::Volatile,
         "only volatile files can require revalidation"
     );
-    let partial = ibarrier
-        .prepare_partial(flavor, ResumeLog::Unprefixed)
-        .await?;
 
     let mut revalidation = Revalidation::new(conn_details, revalidate);
     let upstream = upstream_uri(req.uri(), &conn_details.upstream_authority());
     let (mut exchange, redirect) = fetch_upstream(
         &appstate.https_client,
         &upstream,
-        partial.fetch_mode(flavor, revalidate),
+        partial.fetch_mode(revalidate),
         &conn_details.mirror,
         &conn_details.cache_name,
     )
@@ -1724,11 +1721,7 @@ async fn fetch_new_file<'a>(
         );
     }
 
-    let plan = match plan_download(
-        &head,
-        partial.fetch_mode(flavor, cached),
-        config.max_object_size,
-    ) {
+    let plan = match plan_download(&head, partial.fetch_mode(cached), config.max_object_size) {
         Ok(plan) => plan,
         Err(anomaly) => {
             static GATES: ResumeGates = ResumeGates::new();
@@ -1746,14 +1739,14 @@ async fn fetch_new_file<'a>(
             if anomaly.needs_refetch() {
                 // A failed resume is never a revalidation. Retry the final
                 // target unconditionally, without following another redirect.
-                exchange = forward_get(&appstate.https_client, &req_uri, FetchMode::Fresh(flavor))
+                exchange = forward_get(&appstate.https_client, &req_uri, partial.fetch_mode(None))
                     .await
                     .map_err(RequestFailure::into_failure)?;
             }
 
             plan_fresh_download(
                 &UpstreamHead::from_response(&exchange.response, exchange.framing),
-                flavor,
+                partial.flavor(),
                 None,
                 config.max_object_size,
             )
@@ -1953,7 +1946,7 @@ async fn serve_new_file_worker(
             ));
         }
         DownloadPlan::Download { total, body } => {
-            let resume_offset = ibarrier.partial().offset();
+            let resume_offset = ibarrier.resume_offset();
             if let (ContentLength::Exact(total), ContentLength::Exact(body)) = (total, body) {
                 log_resume(
                     ResumeLog::Unprefixed,

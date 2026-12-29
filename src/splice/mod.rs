@@ -339,7 +339,7 @@ async fn prepare_cache_target(
     stream_hash: Option<HashAlgo>,
 ) -> Result<Option<CacheTarget>, SpliceProxyError> {
     let total = ContentLength::Exact(total_content_length);
-    let resume_offset = ibarrier.partial().offset();
+    let resume_offset = ibarrier.resume_offset();
     let reserved = match ibarrier
         .reserve(&conn_details.client, total, prev_file_size)
         .await
@@ -534,7 +534,7 @@ async fn plan_upstream_response(
             exchange,
             conn_details,
             upstream_path,
-            resume.fetch_mode(conn_details.cached_flavor(), validators),
+            resume.fetch_mode(validators),
         ))
         .await?
     } else {
@@ -544,7 +544,7 @@ async fn plan_upstream_response(
 
     match plan_download(
         &exchange.response.head(),
-        resume.fetch_mode(conn_details.cached_flavor(), stale),
+        resume.fetch_mode(stale),
         global_config().max_object_size,
     ) {
         Ok(plan) => Ok((exchange, plan)),
@@ -592,7 +592,7 @@ async fn plan_upstream_response(
             // A resume never revalidates: there is no cached copy to serve.
             let plan = plan_fresh_download(
                 &exchange.response.head(),
-                conn_details.cached_flavor(),
+                resume.flavor(),
                 None,
                 global_config().max_object_size,
             );
@@ -984,9 +984,7 @@ pub(crate) async fn splice_proxy(
 
     let ((exchange, plan, prev_file_size), ibarrier) = ibarrier
         .run(async |barrier| {
-            let resume = barrier
-                .prepare_partial(conn_details.cached_flavor(), ResumeLog::SpliceProxy)
-                .await?;
+            let resume = barrier.prepare_partial(ResumeLog::SpliceProxy).await?;
             let (validators, stale) = read_volatile_validators(conn_details)?.unzip();
             // The size a download's commit frees by replacing the stale copy,
             // read before the planner takes the copy.
@@ -999,7 +997,7 @@ pub(crate) async fn splice_proxy(
                 UpstreamRequest {
                     authority: &host_authority,
                     path: upstream_path,
-                    conditions: resume.fetch_mode(conn_details.cached_flavor(), validators),
+                    conditions: resume.fetch_mode(validators),
                 },
                 None,
             )
@@ -1119,7 +1117,7 @@ pub(crate) async fn splice_proxy(
             total: ContentLength::Exact(total),
             body: ContentLength::Exact(body),
         } => {
-            let resume_offset = ibarrier.partial().offset();
+            let resume_offset = ibarrier.resume_offset();
             log_resume(
                 ResumeLog::SpliceProxy,
                 conn_details,

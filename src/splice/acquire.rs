@@ -624,9 +624,14 @@ pub(super) async fn discard_partial_and_retry(
     let scheme = exchange.conn.scheme();
     exchange.dispose("splice proxy:").await;
     partial.discard_resume().await?;
+    let conditions = partial.fetch_mode(None);
     let mut exchange = standard_upstream_connect(
         endpoint,
-        UpstreamRequest::plain(host_authority, upstream_path),
+        UpstreamRequest {
+            authority: host_authority,
+            path: upstream_path,
+            conditions,
+        },
         Some(scheme),
     )
     .await?;
@@ -637,7 +642,7 @@ pub(super) async fn discard_partial_and_retry(
             exchange,
             conn_details,
             upstream_path,
-            RequestConditions::Fresh(crate::cache_layout::CachedFlavor::Permanent),
+            conditions,
         ))
         .await?;
     }

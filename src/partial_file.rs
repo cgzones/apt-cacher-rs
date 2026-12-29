@@ -114,8 +114,9 @@ fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// Tri-state of an in-progress download's partial-file handling.
 ///
-/// - `Scratch`: non-permanent cache flavor — no partial-file semantics; caller creates a
-///   scratch file for the download.
+/// - `Scratch` carries the cache flavor. Volatile indexes can revalidate.
+///   A permanent file uses scratch when its partial is busy and always
+///   fetches the whole file in that case.
 /// - `Fresh`: permanent cache flavor with no valid existing partial; the guard reserves
 ///   the deterministic partial path so a failed download can be resumed on the next attempt.
 /// - `Resumable`: permanent cache flavor with an existing valid partial whose file handle
@@ -129,7 +130,7 @@ fn create_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
 /// a stale partial (a 200 answering an unsupported `Range`, a 416, an invalid
 /// `Content-Range`), `DownloadPath::remove_blocking` for known-bad bytes.
 pub(crate) enum PartialDownload {
-    Scratch,
+    Scratch(CachedFlavor),
     Fresh(DownloadPath),
     Resumable(ResumablePartial),
 }
@@ -145,12 +146,25 @@ pub(crate) struct ResumablePartial {
 }
 
 impl PartialDownload {
+    #[must_use]
+    pub(crate) const fn flavor(&self) -> CachedFlavor {
+        match self {
+            Self::Scratch(flavor) => *flavor,
+            Self::Fresh(_) | Self::Resumable(_) => CachedFlavor::Permanent,
+        }
+    }
+
+    /// The caller takes custody of any claimed path.
+    pub(crate) fn take(&mut self) -> Self {
+        let scratch = Self::Scratch(self.flavor());
+        std::mem::replace(self, scratch)
+    }
+
     /// Downgrade a `Resumable` state to `Fresh` by removing the stale partial file and
     /// re-creating the guard for the same path.  No-op for `Fresh` and `Scratch`.
     pub(crate) async fn discard_resume(&mut self) -> Result<(), CacheError> {
-        *self = match std::mem::replace(self, Self::Scratch) {
-            Self::Scratch => Self::Scratch,
-            Self::Fresh(guard) => Self::Fresh(guard),
+        *self = match self.take() {
+            unchanged @ (Self::Scratch(_) | Self::Fresh(_)) => unchanged,
             Self::Resumable(ResumablePartial { file, guard, .. }) => {
                 drop(file);
                 Self::Fresh(guard.renew().await?)
@@ -170,13 +184,13 @@ impl PartialDownload {
         // others are created with `O_EXCL`.
         let (resumed, target) = match self {
             Self::Resumable(ResumablePartial { stored, .. }) => (Some(stored), TargetFile::Resumed),
-            Self::Fresh(_) | Self::Scratch => (None, TargetFile::New),
+            Self::Fresh(_) | Self::Scratch(_) => (None, TargetFile::New),
         };
         // Lets a resume detect an upstream change; a scratch file is never
         // resumed.
         let expected_size = match (self, total) {
             (Self::Resumable(_) | Self::Fresh(_), ContentLength::Exact(total)) => Some(total.get()),
-            (Self::Scratch, _) | (_, ContentLength::Unknown(_)) => None,
+            (Self::Scratch(_), _) | (_, ContentLength::Unknown(_)) => None,
         };
         TargetMetadata {
             validators: Arc::new(upstream.inherit_resumed(resumed)),
@@ -188,25 +202,26 @@ impl PartialDownload {
     pub(crate) fn offset(&self) -> u64 {
         match self {
             Self::Resumable(partial) => partial.offset.get(),
-            Self::Fresh(_) | Self::Scratch => 0,
+            Self::Fresh(_) | Self::Scratch(_) => 0,
         }
     }
 
-    /// Select exactly one kind of upstream request. Scratch targets are also
-    /// used for permanent files whose deterministic partial is still claimed.
-    pub(crate) fn fetch_mode<C>(
-        &self,
-        flavor: CachedFlavor,
-        cached: Option<C>,
-    ) -> FetchMode<'_, C> {
-        match (flavor, self) {
-            (CachedFlavor::Permanent, Self::Resumable(partial)) => FetchMode::Resume(
-                ResumeState::new(partial.offset, partial.expected_total, &partial.validator),
-            ),
-            (CachedFlavor::Permanent, Self::Fresh(_) | Self::Scratch) => FetchMode::Fresh(flavor),
-            (CachedFlavor::Volatile, _) => {
-                cached.map_or(FetchMode::Fresh(flavor), FetchMode::Revalidate)
+    /// Select the same mode for the initial request, redirects and planning
+    /// the response. Only volatile scratch downloads can revalidate.
+    pub(crate) fn fetch_mode<C>(&self, cached: Option<C>) -> FetchMode<'_, C> {
+        match self {
+            Self::Resumable(partial) => FetchMode::Resume(ResumeState::new(
+                partial.offset,
+                partial.expected_total,
+                &partial.validator,
+            )),
+            Self::Fresh(_) | Self::Scratch(CachedFlavor::Permanent) => {
+                FetchMode::Fresh(CachedFlavor::Permanent)
             }
+            Self::Scratch(CachedFlavor::Volatile) => cached.map_or(
+                FetchMode::Fresh(CachedFlavor::Volatile),
+                FetchMode::Revalidate,
+            ),
         }
     }
 
@@ -215,7 +230,7 @@ impl PartialDownload {
     /// on the path, which the reservation's drop still measures.
     pub(crate) fn reserved_partial(&self) -> Option<ReservedPartial> {
         match self {
-            Self::Scratch => None,
+            Self::Scratch(_) => None,
             Self::Fresh(guard) => guard
                 .claim()
                 .map(|claim| ReservedPartial::new(claim.clone(), 0)),
@@ -275,7 +290,7 @@ impl PartialDownload {
                 .await
             }
             Self::Fresh(guard) => create_partial_file(guard, setup).await,
-            Self::Scratch => {
+            Self::Scratch(_) => {
                 let path = CachePaths::global().scratch_file(filename);
                 create_scratch_file(path, setup).await
             }
@@ -283,8 +298,7 @@ impl PartialDownload {
     }
 }
 
-/// Open any existing partial download of `key`'s file and decide whether it
-/// can be safely resumed. A volatile file has none.
+/// Inspect the registered permanent file for a resumable partial.
 ///
 /// Strong-validator requirement: a partial is only resumable when it carries
 /// a stored upstream `ETag` that is strong (no `W/`).  RFC 9110 §13.1.5
@@ -305,12 +319,8 @@ impl PartialDownload {
 /// On `Err` the partial path is left untouched on the filesystem.
 pub(crate) async fn prepare_partial_resume(
     registration: &Registration,
-    flavor: CachedFlavor,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, CacheError> {
-    if flavor != CachedFlavor::Permanent {
-        return Ok(PartialDownload::Scratch);
-    }
     let key = registration.key();
     let path = partial_path_for_key(CachePaths::global(), key);
     let claim = PartialClaim::for_entry(path, registration.hold_entry());
@@ -390,7 +400,7 @@ async fn prepare_partial_resume_at(
                 "{} download {path} for {cache_name} from mirror {mirror} is still held by an earlier download of it; downloading into a scratch file without resuming",
                 speaker.lead("partial")
             );
-            return Ok(PartialDownload::Scratch);
+            return Ok(PartialDownload::Scratch(CachedFlavor::Permanent));
         }
     };
     let mut guard = DownloadPath::keeping(claim, quota);
@@ -1008,7 +1018,7 @@ mod tests {
         use crate::xattr_helpers::XattrValue as _;
         let tag = ETag::parse("\"strong\"").unwrap().into_strong().unwrap();
         assert_eq!(
-            resume.fetch_mode::<()>(CachedFlavor::Permanent, None),
+            resume.fetch_mode::<()>(None),
             FetchMode::Resume(ResumeState::new(crate::nonzero!(13), expected_total, &tag))
         );
     }
@@ -1016,7 +1026,7 @@ mod tests {
     fn expect_fresh(partial: PartialDownload, why: &str) -> DownloadPath {
         let guard = match partial {
             PartialDownload::Fresh(guard) => Some(guard),
-            PartialDownload::Scratch | PartialDownload::Resumable(_) => None,
+            PartialDownload::Scratch(_) | PartialDownload::Resumable(_) => None,
         };
         assert!(guard.is_some(), "expected a fresh download: {why}");
         guard.expect("asserted above")
@@ -1047,7 +1057,16 @@ mod tests {
         for (partial, total, expected) in [
             (&fresh, exact, Some(4096)),
             (&fresh, ContentLength::Unknown(crate::nonzero!(4096)), None),
-            (&PartialDownload::Scratch, exact, None),
+            (
+                &PartialDownload::Scratch(CachedFlavor::Permanent),
+                exact,
+                None,
+            ),
+            (
+                &PartialDownload::Scratch(CachedFlavor::Volatile),
+                exact,
+                None,
+            ),
         ] {
             let metadata = partial.target_metadata(UpstreamMetadata::default(), total);
             assert_eq!(metadata.expected_size, expected, "{total}");
@@ -1086,7 +1105,14 @@ mod tests {
             .await
             .expect("a scratch download, not a failure");
         assert_eq!(resume.offset(), 0);
-        assert!(matches!(resume, PartialDownload::Scratch));
+        assert!(matches!(
+            resume,
+            PartialDownload::Scratch(CachedFlavor::Permanent)
+        ));
+        assert_eq!(
+            resume.fetch_mode(Some(())),
+            FetchMode::Fresh(CachedFlavor::Permanent)
+        );
         assert!(resume.reserved_partial().is_none());
         assert_eq!(metrics::PARTIAL_CLAIM_CONTENDED.get(), before + 1);
         assert_eq!(
@@ -1621,7 +1647,7 @@ mod tests {
         let resume = prepare(&path).await.expect("the partial reopens");
         let file = match &resume {
             PartialDownload::Resumable(ResumablePartial { file, .. }) => Some(file),
-            PartialDownload::Fresh(_) | PartialDownload::Scratch => None,
+            PartialDownload::Fresh(_) | PartialDownload::Scratch(_) => None,
         };
         assert!(file.is_some(), "the partial is resumable");
         let flags = OFlag::from_bits_truncate(
@@ -1739,7 +1765,7 @@ mod tests {
             .expect("a discarded partial is a fresh download");
         assert_eq!(resume.offset(), 0);
         assert_eq!(
-            resume.fetch_mode::<()>(CachedFlavor::Permanent, None),
+            resume.fetch_mode::<()>(None),
             FetchMode::Fresh(CachedFlavor::Permanent),
             "a weak tag must never be sent as If-Range"
         );

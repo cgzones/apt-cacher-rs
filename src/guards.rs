@@ -380,7 +380,7 @@ impl InitBarrier {
         } = origination;
         Self {
             slot,
-            partial: PartialDownload::Scratch,
+            partial: PartialDownload::Scratch(resource_kind.cached_flavor()),
             registration,
             resource: DownloadResource {
                 kind: resource_kind,
@@ -399,22 +399,26 @@ impl InitBarrier {
         run_step((step, self), Self::fail)
     }
 
-    /// Claim and inspect what an earlier attempt left of this file, for the
-    /// barrier to hold from here on.
+    /// Only a permanent download can claim a partial. Keep any existing
+    /// claim when the caller inspects it again.
     pub(crate) async fn prepare_partial(
         &mut self,
-        flavor: CachedFlavor,
         speaker: ResumeLog,
     ) -> Result<&mut PartialDownload, CacheError> {
-        self.partial =
-            partial_file::prepare_partial_resume(&self.registration, flavor, speaker).await?;
+        if matches!(
+            self.partial,
+            PartialDownload::Scratch(CachedFlavor::Permanent)
+        ) {
+            self.partial =
+                partial_file::prepare_partial_resume(&self.registration, speaker).await?;
+        }
         Ok(&mut self.partial)
     }
 
-    /// A scratch download until [`Self::prepare_partial`] ran.
+    /// Bytes already present and still valid after any upstream retry.
     #[must_use]
-    pub(crate) const fn partial(&self) -> &PartialDownload {
-        &self.partial
+    pub(crate) fn resume_offset(&self) -> u64 {
+        self.partial.offset()
     }
 
     /// Reserve the total size, including a resumed prefix. On refusal,
@@ -562,7 +566,7 @@ impl ReservedDownload {
         inspect: impl FnOnce(&DownloadTarget, &UpstreamMetadata) -> Result<T, DownloadFailure>,
     ) -> impl Future<Output = Result<StartedDownload<T>, ReportedDownloadFailure>> {
         let open = async move |reserved: &mut Self| {
-            let partial = std::mem::replace(&mut reserved.init.partial, PartialDownload::Scratch);
+            let partial = reserved.init.partial.take();
             let metadata = partial.target_metadata(upstream, reserved.total);
             let validators = Arc::clone(&metadata.validators);
             let setup = TargetSetup {
@@ -1427,6 +1431,50 @@ mod tests {
         download.ping();
         assert!(matches!(reader.progress().now_or_never(), Some(None)));
         assert!(!download.ping_due(MIB - 1), "a fresh batch");
+    }
+
+    #[tokio::test]
+    async fn a_volatile_download_can_revalidate_without_claiming_a_partial() {
+        use crate::upstream_head::FetchMode;
+
+        let active = ActiveDownloads::new();
+        let mut details = crate::test_support::connection_details("sid_Release");
+        details.resource_kind = ResourceKind::Release;
+        let mut barrier = InitBarrier::new(active.originate(&details), "/debian/dists/sid/Release");
+        let target = barrier
+            .prepare_partial(ResumeLog::Unprefixed)
+            .await
+            .unwrap();
+        assert_eq!(
+            target.fetch_mode(None::<()>),
+            FetchMode::Fresh(CachedFlavor::Volatile)
+        );
+        assert_eq!(target.fetch_mode(Some(())), FetchMode::Revalidate(()));
+        assert!(target.reserved_partial().is_none());
+    }
+
+    #[tokio::test]
+    async fn preparing_a_permanent_download_twice_keeps_the_same_claim() {
+        use crate::upstream_head::FetchMode;
+
+        let _dir = crate::test_support::install_test_cache();
+        let active = ActiveDownloads::new();
+        let details = crate::test_support::connection_details("pkg.deb");
+        let mut barrier = InitBarrier::new(active.originate(&details), "/debian/pool/pkg.deb");
+        for _ in 0..2 {
+            let target = barrier
+                .prepare_partial(ResumeLog::Unprefixed)
+                .await
+                .unwrap();
+            assert!(target.reserved_partial().is_some());
+            assert_eq!(
+                target.fetch_mode(None::<()>),
+                FetchMode::Fresh(CachedFlavor::Permanent)
+            );
+        }
+        assert_eq!(metrics::PARTIAL_CLAIM_CONTENDED.get(), 0);
+        drop(barrier);
+        assert!(crate::partial_claim::claimed().is_empty());
     }
 
     fn broken_pipe() -> DownloadFailure {

@@ -159,7 +159,7 @@ impl ByHashContent {
 
 impl ResourceKind {
     #[must_use]
-    const fn cached_flavor(self) -> CachedFlavor {
+    pub(crate) const fn cached_flavor(self) -> CachedFlavor {
         match self {
             Self::Pool | Self::ByHash(..) | Self::FlatPool | Self::FlatByHash(..) | Self::Pdiff => {
                 CachedFlavor::Permanent
