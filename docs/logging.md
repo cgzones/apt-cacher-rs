@@ -94,10 +94,11 @@ logging secrets at any level. Apply header redaction before formatting a
 value. The [Hyper header formatter](../src/hyper_conn.rs) recognises likely
 credential headers by name, so unusual names can escape detection. A
 parsed request or redirect target has lost its userinfo
-(`user:password@host`) and is safe to log once its port is validated: in
-`http://user:password#x@host/` the parser takes the password for the
-port. Wrap raw text that may still carry one, such as an unparsable
-`Location`, in [`WithoutUserinfo`](../src/log_value.rs). URL paths and
+(`user:password@host`). Validate its port before logging the authority.
+In `http://user:password#x@host/` the parser takes the password for the
+port. Omit the raw `Location` when reporting an unusable redirect.
+Wrap other raw text that may carry userinfo in
+[`WithoutUserinfo`](../src/log_value.rs). URL paths and
 queries are logged and may also contain secrets. Review logs before
 sharing them, especially `debug` and `trace` output, which can include
 request headers. See the [threat model](threat-model.md#clients) for the

@@ -1533,8 +1533,8 @@ fn resume_refetch_gets_its_own_single_redirect() {
     assert_eq!(last.connection_count(), 0);
 }
 
-/// Compare the redirect with the scheme that answered. An upgraded HTTP
-/// request has already reached the HTTPS endpoint in the Location.
+/// Compare both ends after scheme selection. An HTTP Location can upgrade
+/// straight back to the HTTPS endpoint that answered.
 #[cfg(not(feature = "webpki-roots"))]
 #[test]
 fn redirect_at_the_same_address_uses_the_scheme_that_answered() {
@@ -1542,6 +1542,8 @@ fn redirect_at_the_same_address_uses_the_scheme_that_answered() {
         ("Never", "https", true),
         ("Never", "http", false),
         ("Always", "https", false),
+        ("Always", "http", false),
+        ("Auto", "http", false),
     ] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
         let port = listener.local_addr().expect("address").port();
@@ -1575,10 +1577,46 @@ fn redirect_at_the_same_address_uses_the_scheme_that_answered() {
             server.wait_for_cached(&upstream.cache_rel("debian/package_1_amd64.deb"), 7);
             assert_eq!(upstream.connection_count(), 2);
         } else {
-            assert_eq!(response.status(), 302);
+            assert_eq!(response.status(), 302, "{upgrade}, {scheme}");
             assert_eq!(upstream.connection_count(), 1);
         }
     }
+}
+
+/// An explicit HTTPS redirect bypasses the scheme cache. A fresh GET after
+/// the 416 must still use TLS even when the host is listed as HTTP-only.
+#[cfg(not(feature = "webpki-roots"))]
+#[test]
+fn resume_refetch_keeps_an_explicit_https_redirect() {
+    let target = MockUpstream::tls(TlsOpts::default(), |request, _| {
+        Reply::Respond(if request.header("range").is_some() {
+            ResponseSpec::new(416, b"")
+        } else {
+            ResponseSpec::deb(b"whole package")
+        })
+    });
+    let mirror = MockUpstream::fixed(ResponseSpec::new(302, b"").header(format!(
+        "Location: https://127.0.0.1:{}/moved?version=1",
+        target.port()
+    )));
+    let server = TestServerBuilder::new()
+        .config(&mock_config(""))
+        .trust_ca(target.ca_pem())
+        .start();
+    seed_partial(
+        &server,
+        &mirror,
+        "resume_1.0_amd64.deb",
+        b"part",
+        Some("\"old\""),
+    );
+
+    assert_served(&server, deb_url(&mirror), b"whole package");
+    assert_eq!(target.recorded_paths(), ["/moved?version=1"; 2]);
+    let requests = target.recorded_requests();
+    assert_eq!(requests[0].header("range"), Some("bytes=4-"));
+    assert_eq!(requests[1].header("range"), None);
+    assert_eq!(requests[1].header("if-range"), None);
 }
 
 /// A redirect `Location` naming a permitted host in another case is

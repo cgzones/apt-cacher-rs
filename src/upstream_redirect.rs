@@ -11,8 +11,9 @@ use crate::{
     Scheme,
     cache_layout::ConnectionDetails,
     config::WireHost,
+    global_config,
     permitted_host_cache::{HostReject, permitted_host, permitted_port},
-    scheme_cache::SchemeKeyRef,
+    scheme_cache::{self, SchemeKeyRef},
     uri_authority, warn_once_or_info,
 };
 
@@ -33,8 +34,34 @@ pub(crate) struct RedirectTarget {
     pub(crate) path: PathAndQuery,
 }
 
-#[cfg(feature = "hyper")]
 impl RedirectTarget {
+    /// An HTTP Location can upgrade straight back to the HTTPS resource
+    /// that answered. Compare ports using that connection's scheme, so an
+    /// omitted port and an explicit default are equivalent.
+    fn repeats(&self, from: &Redirect<'_>) -> bool {
+        if self.host.as_str() != from.endpoint.host || self.path.as_str() != from.path {
+            return false;
+        }
+        let endpoint = SchemeKeyRef {
+            host: self.host.as_str(),
+            port: self.port.map(NonZero::get),
+        };
+        let default = uri_authority::default_port(from.scheme == Scheme::Https);
+        if endpoint.port.unwrap_or(default) != from.endpoint.port.unwrap_or(default) {
+            return false;
+        }
+        match (from.scheme, self.scheme) {
+            (Scheme::Http, Scheme::Https) => false,
+            (Scheme::Https, Scheme::Http) => {
+                // An undecided Auto probe also starts with HTTPS.
+                scheme_cache::resolve(endpoint, global_config()).fixed_scheme()
+                    != Some(Scheme::Http)
+            }
+            _ => true,
+        }
+    }
+
+    #[cfg(feature = "hyper")]
     pub(crate) fn into_uri(self) -> Uri {
         Uri::builder()
             .scheme(http::uri::Scheme::from(self.scheme))
@@ -65,20 +92,16 @@ pub(crate) fn redirect_target<'a>(
     let from = redirect();
     let mirror = &details.mirror;
     let file = &details.cache_name;
-    let Some(location) = from.location else {
+    // A malformed Location can contain credentials even outside the parsed
+    // authority. Never log the raw header.
+    let Some(uri) = from
+        .location
+        .and_then(|location| location.parse::<Uri>().ok())
+        .and_then(uri_authority::without_userinfo)
+    else {
         warn_once_or_info!(
             "Upstream {mirror} answered {status} for {file} without a usable Location header"
         );
-        return None;
-    };
-    // A malformed Location can contain credentials even outside the parsed
-    // authority. Never log the raw header.
-    let Some(uri) = location
-        .parse::<Uri>()
-        .ok()
-        .and_then(uri_authority::without_userinfo)
-    else {
-        debug!("Upstream {mirror} sent an unusable Location on {status} for {file}");
         return None;
     };
     let Some(uri_scheme) = uri.scheme() else {
@@ -115,34 +138,27 @@ pub(crate) fn redirect_target<'a>(
             return None;
         }
     };
-    let https = scheme == Scheme::Https;
-    if !permitted_port(port, https) {
+    if !permitted_port(port, scheme == Scheme::Https) {
         debug!("Ignoring {status} redirect to `{authority}` outside allowed_mirror_ports");
         return None;
     }
 
-    let port = uri_authority::normalize_http_port(port, uri.scheme());
-    let path = redirect_path(uri)?;
-    let default_port = uri_authority::default_port(https);
-    if scheme == from.scheme
-        && host.as_str() == from.endpoint.host
-        && port.map_or(default_port, NonZero::get) == from.endpoint.port.unwrap_or(default_port)
-        && path.as_str() == from.path
-    {
+    let target = RedirectTarget {
+        scheme,
+        host,
+        port: uri_authority::normalize_http_port(port, uri.scheme()),
+        path: redirect_path(uri)?,
+    };
+    if target.repeats(&from) {
         debug!("Ignoring {status} redirect from {mirror} to the same resource");
         return None;
     }
 
     debug!(
         "Following {status} redirect from {mirror} for {file} to {scheme}://{}",
-        host.format_authority(port)
+        target.host.format_authority(target.port)
     );
-    Some(RedirectTarget {
-        scheme,
-        host,
-        port,
-        path,
-    })
+    Some(target)
 }
 
 /// Origin form needs a leading slash even when the absolute URI specifies
@@ -250,6 +266,21 @@ mod tests {
             assert_eq!(target.scheme, Scheme::Https);
             assert_eq!(target.port, NonZero::new(80));
         }
+    }
+
+    #[test]
+    fn a_redirect_to_http_depends_on_the_targets_upgrade_policy() {
+        allow_mirrors();
+        let http = Some("http://mirror.example:80/package.deb?version=1");
+        // Auto upgrades this target to the answering endpoint on port 443.
+        assert!(target(302, http, Scheme::Https).is_none());
+        let key = SchemeKeyRef {
+            host: "mirror.example",
+            port: None,
+        };
+        assert!(scheme_cache::record_success(key, Scheme::Http));
+        // The remembered fallback would really send the next GET to port 80.
+        assert!(target(302, http, Scheme::Https).is_some());
     }
 
     #[test]

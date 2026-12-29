@@ -133,6 +133,7 @@ fn a_redirect_not_followed_logs_no_userinfo() {
     ] {
         relay_redirect(&server, &location);
     }
+    server.expect_log("without a usable Location header", Duration::from_secs(5));
     assert_no_credentials_logged(&server);
     let logs = webif_body(&server, "/logs");
     assert!(!logs.contains(SECRET), "{logs}");
