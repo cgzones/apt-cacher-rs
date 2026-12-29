@@ -796,8 +796,8 @@ impl Drop for UpstreamSlot {
     }
 }
 
-/// Retires its registry entry when dropped. Only an origination mints one, so
-/// an entry is retired once, by whoever holds the download then.
+/// Only an origination mints one. Its last holder retires the entry.
+/// A partial claim can outlive setup while a blocking unlink is pending.
 #[derive(Debug)]
 pub(crate) struct EntryGuard {
     registry: ActiveDownloads,
@@ -825,17 +825,22 @@ pub(crate) struct Settled(());
 
 /// The entry and sender while the download is in `Init`. Retire the entry
 /// before publishing an answer so a retry cannot rejoin it. Field order
-/// does the same on cancellation. Only starting a download splits the two,
-/// since a blocking cache write can hold the entry longer than the sender.
+/// does the same on cancellation. Only a file operation still using
+/// the path can keep the entry registered longer than the sender.
 #[derive(Debug)]
 pub(crate) struct Registration {
-    entry: EntryGuard,
+    entry: Arc<EntryGuard>,
     status: PendingAbort,
 }
 
 impl Registration {
+    /// Keep a retry off a path a blocking file operation can still touch.
+    pub(crate) fn hold_entry(&self) -> Arc<EntryGuard> {
+        Arc::clone(&self.entry)
+    }
+
     #[must_use]
-    pub(crate) const fn key(&self) -> &Arc<CacheEntryKey> {
+    pub(crate) fn key(&self) -> &Arc<CacheEntryKey> {
         self.entry.key()
     }
 
@@ -850,7 +855,7 @@ impl Registration {
         path: CachePath,
         content_length: ContentLength,
         meta: Arc<UpstreamMetadata>,
-    ) -> (Settled, EntryGuard, DownloadStatusWriter) {
+    ) -> (Settled, Arc<EntryGuard>, DownloadStatusWriter) {
         let writer = DownloadStatusWriter::start(self.status, file, path, content_length, meta);
         (Settled(()), self.entry, writer)
     }
@@ -973,9 +978,9 @@ impl ActiveDownloads {
         self.inner.read().entries.len()
     }
 
-    /// Entries and the heap they take: the table, each shared key with its
-    /// mirror and name, and each entry's shared status. The estimate skips
-    /// the watch channel's own fields and the length of the status' path.
+    /// Count the table and each entry's shared key, guard and status once.
+    /// The estimate skips the watch channel's own fields and the length
+    /// of the status' path.
     pub(crate) fn footprint(&self) -> Footprint {
         let inner = self.inner.read();
         let keys: usize = inner
@@ -988,10 +993,12 @@ impl ActiveDownloads {
                     + key.cache_name.capacity()
             })
             .sum();
-        let statuses = inner.entries.len() * (ARC_HEADER + size_of::<ActiveDownloadStatus>());
+        let entries = inner.entries.len();
+        let guards = entries * (ARC_HEADER + size_of::<EntryGuard>());
+        let statuses = entries * (ARC_HEADER + size_of::<ActiveDownloadStatus>());
         Footprint {
-            entries: inner.entries.len(),
-            bytes: inner.entries.allocation_size() + keys + statuses,
+            entries,
+            bytes: inner.entries.allocation_size() + keys + guards + statuses,
         }
     }
 
@@ -1043,10 +1050,10 @@ impl ActiveDownloads {
             Admission::Originator(Origination {
                 slot: UpstreamSlot::mint(upstream_slots, at_cap, self, max_upstream_downloads),
                 registration: Registration {
-                    entry: EntryGuard {
+                    entry: Arc::new(EntryGuard {
                         registry: self.clone(),
                         key,
-                    },
+                    }),
                     status: writer,
                 },
             })

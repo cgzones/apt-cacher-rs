@@ -34,8 +34,8 @@
 //! find the slot taken. The claim on the partial goes before the registry
 //! entry, so the next originator can resume it. The entry goes before the
 //! status that tells the joiners and readers of the end, so that a retry does
-//! not join the ended download. Only where the cache writer, a sync or the
-//! commit job still holds the entry is the status published first.
+//! not join the ended download. A blocking operation on the partial, a
+//! cache write, a sync or the commit job can keep the entry longer.
 //!
 //! No client's departure ends a download: the setup runs where its originator's
 //! hang-up goes unnoticed, on a task of its own in hyper.
@@ -123,7 +123,7 @@ fn conclude(
 pub(crate) struct DownloadWriteLease {
     guard: DownloadPath,
     reservation: QuotaReservation,
-    entry: EntryGuard,
+    entry: Arc<EntryGuard>,
 }
 
 impl DownloadWriteLease {
@@ -230,7 +230,7 @@ impl LeasedFile {
 /// synced. The fields drop in order, as [`DownloadWriteLease`]'s do.
 struct SalvagedPartial {
     guard: DownloadPath,
-    entry: EntryGuard,
+    entry: Arc<EntryGuard>,
 }
 
 impl SalvagedPartial {
@@ -405,7 +405,7 @@ impl InitBarrier {
         speaker: ResumeLog,
     ) -> Result<&mut PartialDownload, CacheError> {
         self.partial =
-            partial_file::prepare_partial_resume(self.registration.key(), flavor, speaker).await?;
+            partial_file::prepare_partial_resume(&self.registration, flavor, speaker).await?;
         Ok(&mut self.partial)
     }
 

@@ -73,7 +73,7 @@ A new concept gets its entry here in the change that introduces it; a plan adds 
 - **originator**: the request that registers an active-downloads entry and drives its fetch. Not: owner.
 - **joiner**: a request that finds an in-flight entry and is answered from it instead of fetching: it joins, and gets the download's outcome. Not: late joiner, attach. Other senses of join: path join, SQL join.
 - **attached client**: in splice, the client socket a download also writes to while it runs. Distinct from joiner (a role) and from detached download (a splice download that continues without a client).
-- **registration**: the entry and its status before a download starts. `Registration` hands the entry to the write lease and the status to the download barrier.
+- A **registration** holds the entry and its status until a download starts or setup ends. `Registration` shares the entry with any partial claim so a retry cannot race an outstanding operation on that path.
 - The **status** tells joiners how far a download has come and how it ended. A `GrowingFile` carries a `StatusReader` with the open file and its validators. In `Draining`, new joiners get the failure immediately. Existing readers get it when the drain ends or is cancelled.
 - **write lease**: keeps the partial claimed, the quota reserved and the entry registered while a cache write can still land. `LeasedFile` moves the descriptor and `WriterLease` into each blocking write together.
 - **barrier**: the typestate chain `InitBarrier`, `DownloadBarrier`, `RenameBarrier` that owns a download's status and controls its partial. A failed transfer ends through `FailedDownload`.

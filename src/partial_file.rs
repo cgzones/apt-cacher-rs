@@ -23,6 +23,7 @@ use std::{fmt, num::NonZero, ops::Deref, path::Path, sync::Arc};
 use tracing::{debug, error, info, warn};
 
 use crate::{
+    active_downloads::Registration,
     cache_layout::{CacheEntryKey, CachedFlavor, ConnectionDetails},
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
     cache_paths::{CachePath, CachePaths},
@@ -275,16 +276,18 @@ impl PartialDownload {
 ///
 /// On `Err` the partial path is left untouched on the filesystem.
 pub(crate) async fn prepare_partial_resume(
-    key: &CacheEntryKey,
+    registration: &Registration,
     flavor: CachedFlavor,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, CacheError> {
     if flavor != CachedFlavor::Permanent {
         return Ok(PartialDownload::Scratch);
     }
+    let key = registration.key();
     let path = partial_path_for_key(CachePaths::global(), key);
+    let claim = PartialClaim::for_entry(path, registration.hold_entry());
     let quota = global_cache_quota().clone();
-    prepare_partial_resume_at(path, quota, &key.cache_name, &key.mirror, speaker).await
+    prepare_partial_resume_at(claim, quota, &key.cache_name, &key.mirror, speaker).await
 }
 
 /// Which backend's voice the log lines of a resume take. The hyper path logs
@@ -345,13 +348,13 @@ pub(crate) fn log_resume(
 
 /// [`prepare_partial_resume`] free of the global lookups, for unit tests.
 async fn prepare_partial_resume_at(
-    path: CachePath,
+    claim: Result<PartialClaim, CachePath>,
     quota: CacheQuota,
     cache_name: &str,
     mirror: &deb_mirror::Mirror,
     speaker: ResumeLog,
 ) -> Result<PartialDownload, CacheError> {
-    let claim = match PartialClaim::acquire(path) {
+    let claim = match claim {
         Ok(claim) => claim,
         Err(path) => {
             metrics::PARTIAL_CLAIM_CONTENDED.increment();
@@ -968,7 +971,7 @@ mod tests {
     ) -> Result<PartialDownload, CacheError> {
         let mirror = structured_mirror("deb.example.org", "debian");
         prepare_partial_resume_at(
-            path.into(),
+            PartialClaim::acquire(path.into()),
             quota,
             "foo_1.0_amd64.deb",
             &mirror,
@@ -1321,6 +1324,53 @@ mod tests {
         });
         assert!(!is_claimed(&path));
         assert_eq!(std::fs::read(&path).unwrap(), b"resumable bytes");
+    }
+
+    #[test]
+    fn cancelled_stale_partial_removal_holds_the_entry_until_the_unlink() {
+        use crate::{active_downloads::ActiveDownloads, test_support::connection_details};
+        use futures_util::FutureExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = partial_path(&dir);
+        seed(&path, b"no validator");
+        let active = ActiveDownloads::new();
+        let details = connection_details("foo_1.0_amd64.deb");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let origin = active.originate_uncapped(details.key());
+            let status = origin.registration.reader();
+            let quota = quota_for(&path);
+            let mut prepare = Box::pin(prepare_partial_resume_at(
+                PartialClaim::for_entry(path.as_path().into(), origin.registration.hold_entry()),
+                quota.clone(),
+                &details.cache_name,
+                &details.mirror,
+                ResumeLog::Unprefixed,
+            ));
+            // Collect the inspection but leave the stale file's unlink queued.
+            let resume = pause_blocking_pool(&runtime);
+            assert!(prepare.as_mut().now_or_never().is_none());
+            drop(resume);
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            let resume = pause_blocking_pool(&runtime);
+            assert!(prepare.as_mut().now_or_never().is_none());
+            drop(prepare);
+            drop(origin);
+            assert!(status.ended().is_some());
+            assert_eq!(active.upstream_slots(), 0);
+            assert!(is_claimed(&path));
+            assert!(active.is_registered(details.key(), &status));
+            drop(resume);
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+            assert!(!path.exists());
+            assert!(!is_claimed(&path));
+            assert_eq!(quota.current_size(), 0);
+            assert_eq!(active.len(), 0);
+        });
     }
 
     #[test]

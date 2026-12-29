@@ -10,7 +10,7 @@
 //! to keep and released the adopted bytes, and the reap released them again.
 //! Both sides therefore meet on one process-wide set of claimed paths:
 //!
-//! - A download claims its partial path ([`PartialClaim::acquire`]) before it
+//! - A download claims its partial path ([`PartialClaim::for_entry`]) before it
 //!   first opens, stats or creates it. The claim rides in both holders that
 //!   may still touch the path -- the kept partial's `DownloadPath` guard and the
 //!   quota reservation's `ReservedPartial`, whose drop measures the file --
@@ -22,10 +22,9 @@
 //!   unlink.
 //!
 //! The active-downloads registry serialises originators per cache entry.
-//! The barriers and the write lease (`guards.rs`) own the guard and the
-//! reservation and drop both before they retire the entry. A new originator
-//! finding the path still claimed by the previous one's tail would download
-//! into a scratch file instead of resuming.
+//! A claim keeps the entry registered through any blocking job on that
+//! path. Otherwise a retry could start while the old job still holds the
+//! partial and fall back to a scratch file instead of resuming.
 
 use std::{
     fs::Metadata,
@@ -34,7 +33,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use crate::cache_paths::CachePath;
+use crate::{active_downloads::EntryGuard, cache_paths::CachePath};
 use hashbrown::HashSet;
 
 /// The partial paths some download currently owns. Held across cleanup's
@@ -50,16 +49,31 @@ pub(crate) struct PartialClaim(Arc<Claimed>);
 
 struct Claimed {
     path: CachePath,
+    // Dropped after Claimed::drop removes the path and releases the lock.
+    // Only tests claim paths without a registered download.
+    _entry: Option<Arc<EntryGuard>>,
 }
 
 impl PartialClaim {
     /// Returns the path on contention. Blocks for at most
     /// one of cleanup's unlinks ([`reap_unclaimed`]).
+    pub(crate) fn for_entry(path: CachePath, entry: Arc<EntryGuard>) -> Result<Self, CachePath> {
+        Self::try_claim(path, Some(entry))
+    }
+
+    #[cfg(test)]
     pub(crate) fn acquire(path: CachePath) -> Result<Self, CachePath> {
+        Self::try_claim(path, None)
+    }
+
+    fn try_claim(path: CachePath, entry: Option<Arc<EntryGuard>>) -> Result<Self, CachePath> {
         if !CLAIMED.lock().insert(path.clone()) {
             return Err(path);
         }
-        Ok(Self(Arc::new(Claimed { path })))
+        Ok(Self(Arc::new(Claimed {
+            path,
+            _entry: entry,
+        })))
     }
 
     #[must_use]
