@@ -74,7 +74,7 @@ use crate::statx::birth_time;
 use crate::tcp_cork_guard::CorkGuard;
 use crate::transfer_error::{
     CacheError, ClientError, DeliveryEnd, DeliveryFailure, DownloadFailure, EndsDelivery,
-    HeaderWriteFailure, ReportedDownloadFailure, ReportedUpstream, UpstreamError,
+    HeaderWriteFailure, ReportedDownloadFailure, ReportedUpstream, TransferOutcome, UpstreamError,
 };
 use crate::upstream_head::{
     ContentLength, DownloadPlan, RejectGates, ResponseRejection, ResumeGates, plan_download,
@@ -375,7 +375,7 @@ async fn prepare_cache_target(
         total,
     );
     let validators = Arc::clone(&metadata.validators);
-    let (_settled, dbarrier, (download_file, lease), validators) = ibarrier
+    let (_settled, dbarrier, download_file, validators) = ibarrier
         .download(reservation, total, validators, async |partial| {
             let UpstreamMetadata {
                 etag,
@@ -407,8 +407,6 @@ async fn prepare_cache_target(
         download_file,
         resume_offset.try_into().expect("download size fits in i64"),
         stream_hash,
-        lease,
-        dbarrier.path(),
     );
     Ok(Some(CacheTarget {
         writer,
@@ -813,7 +811,7 @@ fn lost_prefix_client(
 async fn send_resumed_prefix<'a>(
     client: BodyClient<'a>,
     conn_details: &ConnectionDetails,
-    partial_reader: &CacheFile,
+    writer: &CacheWriter,
     range: SpliceRangeFilter,
     resume_offset: u64,
 ) -> (BodyClient<'a>, u64) {
@@ -824,7 +822,10 @@ async fn send_resumed_prefix<'a>(
     if send == 0 {
         return (client, 0);
     }
-    let outcome = async_sendfile(client_stream, partial_reader, skip, send).await;
+    let outcome = match writer.file() {
+        Ok(file) => async_sendfile(client_stream, file, skip, send).await,
+        Err(error) => TransferOutcome::aborted(0, error),
+    };
     match outcome.end {
         DeliveryEnd::Complete => (client, outcome.transferred),
         DeliveryEnd::Aborted(failure) => (
@@ -1328,7 +1329,7 @@ pub(crate) async fn splice_proxy(
     let (body_client, resumed_bytes) = send_resumed_prefix(
         body_client,
         conn_details,
-        target.writer.file(),
+        &target.writer,
         range,
         resume_offset,
     )

@@ -232,12 +232,13 @@ pub(crate) async fn download_barrier(
         .unwrap();
     let origination = active.originate_uncapped(details.key());
     let meta = std::sync::Arc::new(UpstreamMetadata::default());
-    let (_, barrier, (_, lease), ()) = InitBarrier::new(origination, details, "/debian/download")
+    let (_, barrier, mut file, ()) = InitBarrier::new(origination, details, "/debian/download")
         .download(reservation, length, meta, async |_partial| {
             Ok((download_target(guard), ()))
         })
         .await
         .expect("the file opens");
+    let (_, lease) = file.take().unwrap();
     (active, barrier, lease)
 }
 

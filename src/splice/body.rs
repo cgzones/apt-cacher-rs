@@ -29,7 +29,7 @@ use tracing::{debug, info};
 use crate::cache_conditional::ServeParams;
 use crate::error::{ErrorReport, errno_to_io_error};
 use crate::fs_open::{CacheFile, hint_sequential_read};
-use crate::guards::{DownloadBarrier, WriterLease};
+use crate::guards::{DownloadBarrier, LeasedFile, WriterLease};
 use crate::humanfmt::HumanFmt;
 use crate::index_parser::{HashAlgo, StreamHasher, StreamedDigest};
 use crate::rate_checker::{InsufficientRate, RateChecker};
@@ -37,8 +37,8 @@ use crate::sendfile_conn::{
     async_sendfile_unfinished, raw_socket_io, wait_readable_rated, wait_writable_rated,
 };
 use crate::{
-    Never, cache_paths::CachePath, client_counter, client_info::ClientInfo, global_config, metrics,
-    static_assert, sticky, warn_once_or_info,
+    Never, client_counter, client_info::ClientInfo, global_config, metrics, static_assert, sticky,
+    warn_once_or_info,
 };
 
 use super::upstream::UpstreamConn;
@@ -288,11 +288,7 @@ pub(super) struct CacheWriter {
 }
 
 pub(super) struct CacheWriterCore {
-    path: CachePath,
-    file: Arc<CacheFile>,
-    // Each blocking write takes the lease and hands it back on join. Cancelling
-    // the await permanently disables further writes and commit on this writer.
-    write_lease: Option<WriterLease>,
+    target: LeasedFile,
     file_offset: i64,
     hasher: Option<StreamHasher>,
     /// Some byte of this transfer reached the file (a body prefix or a
@@ -335,10 +331,6 @@ impl DrainedCacheWriter {
     }
 }
 
-fn unfinished_write() -> CacheError {
-    CacheError::invalid("splice cache write", "previous write did not finish")
-}
-
 /// The batch a [`CacheWriter`] lands from, installed by the body loop that
 /// fills it.
 enum CacheSink {
@@ -354,20 +346,12 @@ enum CacheSink {
 impl CacheWriter {
     /// Take ownership before the first prefix/body write; all writes use
     /// this owner's explicit offset.
-    pub(super) fn new(
-        download_file: CacheFile,
-        file_offset: i64,
-        hash: Option<HashAlgo>,
-        lease: WriterLease,
-        path: &CachePath,
-    ) -> Self {
+    pub(super) fn new(target: LeasedFile, file_offset: i64, hash: Option<HashAlgo>) -> Self {
         // A resumed download cannot supply a whole-file digest.
         let hasher = hash.filter(|_| file_offset == 0).map(StreamHasher::new);
         Self {
             core: CacheWriterCore {
-                path: path.clone(),
-                file: Arc::new(download_file),
-                write_lease: Some(lease),
+                target,
                 file_offset,
                 hasher,
                 landed_once: sticky::Bool::new(),
@@ -456,7 +440,7 @@ impl CacheWriter {
             CacheSink::Buffer(batch) => batch.flush(&mut self.core).await?,
         }
         let digest = self.core.hasher.take().map(StreamHasher::finalize);
-        let (file, lease) = self.core.into_file()?;
+        let (file, lease) = self.core.target.take()?;
         Ok(DrainedCacheWriter {
             file,
             digest,
@@ -482,50 +466,21 @@ impl CacheWriter {
             CacheSink::Pipes(pipes) => pipes.salvage_into(&mut self.core).await?,
             CacheSink::Buffer(mut batch) => land_buffer(&mut self.core, &mut batch).await?,
         }
-        let (file, lease) = self.core.into_file()?;
+        let (file, lease) = self.core.target.take()?;
         Ok((file.into_std(), lease))
     }
 }
 
 impl CacheWriterCore {
-    /// Only a writer whose final blocking write returned still owns both.
-    fn into_file(self) -> Result<(CacheFile, WriterLease), CacheError> {
-        let lease = self.write_lease.ok_or_else(unfinished_write)?;
-        let file = Arc::into_inner(self.file).ok_or_else(unfinished_write)?;
-        Ok((file, lease))
-    }
-
     /// Borrow the owned descriptor for explicit-offset reads of the cached prefix.
-    pub(super) fn file(&self) -> &CacheFile {
-        &self.file
+    pub(super) fn file(&self) -> Result<&CacheFile, CacheError> {
+        self.target.file()
     }
 
     pub(super) fn position(&self) -> u64 {
         self.file_offset
             .try_into()
             .expect("cache offsets are non-negative")
-    }
-
-    async fn run_write<T: Send + 'static>(
-        &mut self,
-        operation: impl FnOnce(&CacheFile) -> std::io::Result<T> + Send + 'static,
-    ) -> Result<T, CacheError> {
-        let lease = self.write_lease.take().ok_or_else(unfinished_write)?;
-        let file = Arc::clone(&self.file);
-        // A cancelled caller never sees this job's error, which then goes
-        // unreported: its download has failed already, and rollback measures
-        // whatever the write left in the file.
-        let (lease, result) = tokio::task::spawn_blocking(move || {
-            let result = operation(&file);
-            drop(file);
-            (lease, result)
-        })
-        .await
-        .map_err(|err| CacheError::io("run splice cache write", std::io::Error::other(err)))?;
-        let value =
-            result.map_err(|err| CacheError::counted_io("splice cache write", &self.path, err))?;
-        self.write_lease = Some(lease);
-        Ok(value)
     }
 
     /// Reuse the buffer after a successful write. A failed or cancelled write
@@ -543,7 +498,8 @@ impl CacheWriterCore {
         let owned = std::mem::take(buf);
         let mut hasher = self.hasher.take();
         (*buf, self.hasher) = self
-            .run_write(move |file| {
+            .target
+            .write("splice cache write", move |file| {
                 let bytes = &owned.as_ref()[range];
                 pwrite_all(file, bytes, offset)?;
                 if let Some(hasher) = &mut hasher {
@@ -561,7 +517,10 @@ impl CacheWriterCore {
         let src = Arc::clone(rx);
         let start = self.file_offset;
         self.file_offset = self
-            .run_write(move |file| drain_pipe_to_file(&src, file, start))
+            .target
+            .write("splice cache write", move |file| {
+                drain_pipe_to_file(&src, file, start)
+            })
             .await?;
         if self.file_offset > start {
             self.landed_once.set();
@@ -956,7 +915,7 @@ impl<S: CacheMode> BodyTransfer<'_, S> {
         let client_sent = client_total - self.client_remaining;
         let reported = failure.conclude(Some(&peer), format_args!(
             "splice proxy: delivery of {} stopped after {} of the {} streamed past the body prefix; continuing cache-only",
-            self.cache.path,
+            self.barrier.path(),
             HumanFmt::Size(client_sent),
             HumanFmt::Size(client_total),
         ));
@@ -1005,7 +964,7 @@ impl<S: CacheMode> BodyTransfer<'_, S> {
         let demote_remaining_percent = 100.0 * demote_remaining as f32 / client_total as f32;
         info!(
             "splice proxy: demoting slow client to file-serve of {} at cache offset {} with {} remaining out of {} ({:.1}%): {trigger}",
-            self.cache.path,
+            self.barrier.path(),
             HumanFmt::Size(demote_pos),
             HumanFmt::Size(demote_remaining),
             HumanFmt::Size(client_total),
@@ -1242,7 +1201,7 @@ async fn splice_proxy_body(
 }
 
 /// Write at the cache cursor without moving the open-file cursor shared with readers.
-fn pwrite_all(file: &CacheFile, mut bytes: &[u8], mut offset: i64) -> std::io::Result<()> {
+fn pwrite_all(file: &std::fs::File, mut bytes: &[u8], mut offset: i64) -> std::io::Result<()> {
     while !bytes.is_empty() {
         match nix::sys::uio::pwrite(file, bytes, offset) {
             Ok(0) => {
@@ -1491,8 +1450,9 @@ fn spawn_file_serve(
     let client = TcpStream::from_std(client.as_fd().try_clone_to_owned()?.into())?;
     // A duplicate keeps the inode readable across rename or unlink and leaves
     // the write lease with the producer. Both sides use explicit offsets.
-    let file = CacheFile::from(cache.file().as_fd().try_clone_to_owned()?);
-    let cache_path = cache.path.clone();
+    let file = cache.file().map_err(std::io::Error::other)?;
+    let file = CacheFile::from(file.as_fd().try_clone_to_owned()?);
+    let cache_path = barrier.path().clone();
     let status = barrier.status();
 
     Ok(tokio::spawn(async move {
@@ -1958,12 +1918,16 @@ async fn tee_and_splice(
 /// while the caller holds the write end, and ends it too.
 ///
 /// Blocking: splicing into a file is a disk write. The whole loop runs in one
-/// [`CacheWriterCore::run_write`] job, which keeps both descriptors open if
+/// [`LeasedFile::write`] job, which keeps both descriptors open if
 /// its awaiting future is cancelled.
 ///
 /// A partial write followed by an error ends the writer. Quota rollback
 /// measures the file after the job has released its lease.
-fn drain_pipe_to_file(src: &OwnedFd, file: &CacheFile, mut offset: i64) -> std::io::Result<i64> {
+fn drain_pipe_to_file(
+    src: &OwnedFd,
+    file: &std::fs::File,
+    mut offset: i64,
+) -> std::io::Result<i64> {
     loop {
         static_assert!(PIPE_BUFFER_SIZE > 0);
         match splice(
@@ -1983,6 +1947,7 @@ fn drain_pipe_to_file(src: &OwnedFd, file: &CacheFile, mut offset: i64) -> std::
 
 #[cfg(test)]
 mod tests {
+    use crate::cache_paths::CachePath;
     use crate::test_support::{
         connected_tcp_pair, connection_details, download_barrier, install_runtime_details,
         kept_partial, local_client,
@@ -2030,7 +1995,7 @@ mod tests {
             nix::unistd::lseek(&scratch.file, 3, nix::unistd::Whence::SeekSet).unwrap();
             let (barrier, lease) = cache_barrier(&scratch.path).await;
             let lifetime = lease.downgrade();
-            let writer = CacheWriter::new(scratch.file, 13, None, lease, &scratch.path);
+            let writer = CacheWriter::new(lease.with_file(scratch.file), 13, None);
             std::fs::rename(&scratch.path, scratch.path.with_extension("complete")).unwrap();
             std::fs::write(&scratch.path, b"wrong contents").unwrap();
             let (peer, client) = connected_tcp_pair().await;
@@ -2065,7 +2030,7 @@ mod tests {
             .await
             .unwrap();
         let (mut barrier, lease) = cache_barrier(&path).await;
-        let mut writer = CacheWriter::new(file, 0, None, lease, &path);
+        let mut writer = CacheWriter::new(lease.with_file(file), 0, None);
         writer
             .write_owned(Bytes::from_static(b"prefix-suf"))
             .await
@@ -2103,13 +2068,8 @@ mod tests {
         hash: Option<HashAlgo>,
     ) -> CacheWriter {
         let (_barrier, lease) = cache_barrier(&scratch.path).await;
-        CacheWriter::new(
-            scratch.file.as_fd().try_clone_to_owned().unwrap().into(),
-            offset,
-            hash,
-            lease,
-            &scratch.path,
-        )
+        let file = scratch.file.as_fd().try_clone_to_owned().unwrap().into();
+        CacheWriter::new(lease.with_file(file), offset, hash)
     }
 
     /// Keep queued I/O from finishing until the test releases the sender.
@@ -2132,7 +2092,7 @@ mod tests {
             let scratch = ScratchFile::new();
             let (barrier, lease) = cache_barrier(&scratch.path).await;
             let lifetime = lease.downgrade();
-            let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+            let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
             let mut write = Box::pin(writer.write_owned(Bytes::from_static(b"prefix")));
             assert!(
                 write
@@ -2141,6 +2101,7 @@ mod tests {
                     .is_pending()
             );
             drop(write);
+            assert!(writer.file().is_err(), "the job still owns the file");
             assert!(
                 writer
                     .write_owned(Bytes::from_static(b"retry"))
@@ -2169,6 +2130,8 @@ mod tests {
 
     #[test]
     fn cancelled_drain_keeps_both_fds_until_the_queued_job_finishes() {
+        use std::os::{fd::AsRawFd as _, unix::fs::MetadataExt as _};
+
         let (runtime, resume) = paused_blocking_runtime();
         runtime.block_on(async {
             let scratch = ScratchFile::new();
@@ -2176,7 +2139,9 @@ mod tests {
             nix::unistd::write(&tx, b"body").unwrap();
             let mut writer = scratch_writer(&scratch, 0, None).await;
             let source = owned_fd(&rx);
-            let file_lifetime = Arc::downgrade(&writer.core.file);
+            let fd = format!("/proc/self/fd/{}", writer.file().unwrap().as_raw_fd());
+            let inode = std::fs::metadata(&scratch.path).unwrap().ino();
+            let file_held = || std::fs::metadata(&fd).is_ok_and(|m| m.ino() == inode);
             let pipe_lifetime = Arc::downgrade(&source);
             let mut drain = Box::pin(writer.core.drain_pipe(&source));
             assert!(
@@ -2194,10 +2159,7 @@ mod tests {
             drop(scratch.file);
             drop(rx);
             drop(tx);
-            assert!(
-                file_lifetime.upgrade().is_some(),
-                "the queued job owns its file"
-            );
+            assert!(file_held(), "the queued job owns its file");
             assert!(
                 pipe_lifetime.upgrade().is_some(),
                 "the queued job owns its pipe"
@@ -2208,10 +2170,7 @@ mod tests {
             std::fs::write(&scratch.path, b"replacement").unwrap();
             resume.send(()).unwrap();
             tokio::task::spawn_blocking(|| ()).await.unwrap();
-            assert!(
-                file_lifetime.upgrade().is_none(),
-                "the completed job releases its file"
-            );
+            assert!(!file_held(), "the completed job releases its file");
             assert!(
                 pipe_lifetime.upgrade().is_none(),
                 "the completed job releases its pipe"
@@ -2276,7 +2235,7 @@ mod tests {
             )
             .await;
             let reserved = quota.current_size();
-            let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+            let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
             let (submitted, ready) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move {
                 let mut write = Box::pin(writer.write_owned(Bytes::from(vec![42; 8192])));
@@ -2356,7 +2315,7 @@ mod tests {
                 .open(&scratch.path)
                 .unwrap(),
         );
-        let mut writer = CacheWriter::new(readonly, 0, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(readonly), 0, None);
         let before_write = metrics::CACHE_IO_FAILURE.get();
         let failure = barrier
             .run(Consequence::CloseConnection, async |_barrier| {
@@ -2366,6 +2325,7 @@ mod tests {
             .expect_err("read-only cache descriptor rejects writes");
         assert!(matches!(failure.failure(), DownloadFailure::Cache(_)));
         let primary = ErrorReport(failure.failure()).to_string();
+        assert!(writer.file().is_err(), "the failed writer has no file");
         assert!(writer.finish().await.is_err());
         let _reported = failure.into_reported();
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before_write + 1);
@@ -2410,7 +2370,7 @@ mod tests {
 
         let scratch = ScratchFile::new();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 7, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 7, None);
         let (_peer, client) = connected_tcp_pair().await;
 
         // A one-second window that one noted byte fills, far below the rate
@@ -2489,7 +2449,7 @@ mod tests {
                 let (state, sent) = super::super::send_resumed_prefix(
                     BodyClient::Attached(&client, local_client()),
                     &details,
-                    writer.file(),
+                    &writer,
                     SpliceRangeFilter::from(&range),
                     6,
                 )
@@ -2504,7 +2464,8 @@ mod tests {
                     .unwrap();
                 assert_eq!(received, expected, "replace={replace}, start={start}");
                 assert_eq!(
-                    nix::unistd::lseek(writer.file(), 0, nix::unistd::Whence::SeekCur).unwrap(),
+                    nix::unistd::lseek(writer.file().unwrap(), 0, nix::unistd::Whence::SeekCur)
+                        .unwrap(),
                     3
                 );
             }
@@ -2529,7 +2490,7 @@ mod tests {
             let scratch = ScratchFile::new();
             let (dbarrier, lease) = cache_barrier(&scratch.path).await;
             let target = CacheTarget {
-                writer: CacheWriter::new(scratch.file, 0, None, lease, &scratch.path),
+                writer: CacheWriter::new(lease.with_file(scratch.file), 0, None),
                 dbarrier,
                 dest_path: scratch.path.with_extension("deb").into(),
                 validators: HeadValidators {
@@ -2586,7 +2547,7 @@ mod tests {
             for disconnect in [false, true] {
                 let scratch = ScratchFile::new();
                 let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-                let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+                let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
                 let (mut origin, upstream) = connected_tcp_pair().await;
                 origin.write_all(b"abCDEFgh!").await.unwrap();
                 drop(origin);
@@ -2640,7 +2601,7 @@ mod tests {
         let scratch = ScratchFile::new();
         std::fs::write(&scratch.path, b"resume-").unwrap();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 7, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 7, None);
         let (mut peer, client) = connected_tcp_pair().await;
         client.writable().await.unwrap();
 
@@ -2715,7 +2676,7 @@ mod tests {
         install_runtime_details();
         let scratch = ScratchFile::new();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
         let (_peer, client) = connected_tcp_pair().await;
         shutdown_client_write(&client);
         let mut xfer = BodyTransfer::new(
@@ -2745,7 +2706,7 @@ mod tests {
         install_runtime_details();
         let scratch = ScratchFile::new();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
         let (mut peer, client) = connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
@@ -2809,7 +2770,7 @@ mod tests {
 
         let scratch = ScratchFile::new();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
         let (_peer, client) = connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
@@ -2883,7 +2844,7 @@ mod tests {
         std::fs::write(&scratch.path, b"resume-").unwrap();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
         let status = barrier.status();
-        let mut writer = CacheWriter::new(scratch.file, 7, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 7, None);
         let mut xfer = BodyTransfer::new(
             BodyClient::CacheOnly(ClientEnd::Absent),
             writer.install_pipes().unwrap(),
@@ -2913,7 +2874,7 @@ mod tests {
     async fn cache_only_batches_join_the_pipe_b_batch() {
         let scratch = ScratchFile::new();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
         let filter = SpliceRangeFilter { skip: 0, send: 0 };
         let mut xfer = BodyTransfer::new(
             BodyClient::CacheOnly(ClientEnd::Absent),
@@ -3219,7 +3180,7 @@ mod tests {
     async fn a_batch_straddling_a_client_range_edge_aborts_the_client() {
         let scratch = ScratchFile::new();
         let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(scratch.file, 0, None, lease, &scratch.path);
+        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
         let (mut peer, client) = connected_tcp_pair().await;
         let config = crate::config::Config::default();
         let filter = SpliceRangeFilter { skip: 2, send: 10 };
