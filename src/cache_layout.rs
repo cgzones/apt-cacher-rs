@@ -60,7 +60,7 @@ use hashbrown::Equivalent;
 use tracing::trace;
 
 use crate::{
-    cache_paths::{CachePath, CachePaths, MirrorSite},
+    cache_paths::{CachePath, CachePaths},
     client_info::ClientInfo,
     config::WireHost,
     database_task::{DatabaseCommand, send_db_command_nonblocking},
@@ -346,6 +346,12 @@ impl<'a> CacheEntryKeyRef<'a> {
         }
     }
 
+    /// The same path is used for lookup and for the download's commit.
+    #[must_use]
+    pub(crate) fn cache_file_path(self) -> CachePath {
+        CachePaths::global().entry_file(self.layout, self.mirror.site(), Path::new(self.cache_name))
+    }
+
     #[must_use]
     pub(crate) fn to_owned(self) -> CacheEntryKey {
         let Self {
@@ -507,14 +513,6 @@ impl ConnectionDetails {
         CacheEntryKeyRef::new(&self.mirror, &self.cache_name, self.layout())
     }
 
-    /// The on-disk identity of this request's mirror. The `.partial`'s path
-    /// takes the same site from [`Self::key`], so it lands next to its rename
-    /// target.
-    #[must_use]
-    pub(crate) fn site(&self) -> MirrorSite<'_> {
-        self.mirror.site()
-    }
-
     /// The `host[:port]` authority of the upstream the fetch dials:
     /// [`Self::upstream_host`] on the mirror's port.
     #[must_use]
@@ -551,7 +549,7 @@ impl ConnectionDetails {
 
     #[must_use]
     pub(crate) fn cache_file_path(&self) -> CachePath {
-        CachePaths::global().entry_file(self.layout(), self.site(), Path::new(&self.cache_name))
+        self.key().cache_file_path()
     }
 }
 

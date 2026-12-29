@@ -38,7 +38,7 @@ pub(crate) fn local_client() -> ClientInfo {
 }
 
 pub(crate) fn connection_details(cache_name: &str) -> ConnectionDetails {
-    let mirror = structured_mirror("fixture.test", "/debian");
+    let mirror = structured_mirror("fixture.test", "debian");
     ConnectionDetails {
         client: local_client(),
         request_received_at: PreciseInstant::now(),
@@ -260,9 +260,18 @@ pub(crate) fn install_runtime_details() {
 
 /// Install `config` as the process-wide configuration. Works once per
 /// process; nextest gives each test its own.
-#[cfg(feature = "splice")]
 pub(crate) fn install_config(config: crate::config::Config) {
     crate::RUNTIMEDETAILS.set(runtime_details(config)).unwrap();
+}
+
+/// Run a real commit against an isolated cache. Keep the directory until
+/// the commit job and any checks on its result have finished.
+pub(crate) fn install_test_cache() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("create test cache");
+    let mut config = crate::config::Config::default();
+    config.cache_directory = dir.path().to_owned();
+    install_config(config);
+    dir
 }
 
 /// Occupy the sole blocking worker until the returned sender is sent or dropped.

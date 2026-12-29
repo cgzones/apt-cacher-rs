@@ -2483,7 +2483,6 @@ mod tests {
             let target = CacheTarget {
                 writer: CacheWriter::new(target, 0, None),
                 dbarrier,
-                dest_path: scratch.path.with_extension("deb").into(),
                 validators: HeadValidators {
                     etag: None,
                     last_modified: LastModified::from_date(HttpDate::UNIX_EPOCH),

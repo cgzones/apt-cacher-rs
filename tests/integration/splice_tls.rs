@@ -983,6 +983,50 @@ fn splice_tls_multi_batch_deb_verifies_against_packages() {
     );
 }
 
+/// Both resumes receive the same valid suffix over TLS. Only the bytes
+/// already on disk differ, so commit must check the whole file.
+#[test]
+fn splice_tls_resume_verifies_the_stored_prefix_and_the_suffix() {
+    const OFFSET: usize = 10_000;
+    let body = resume_test_body(128 * 1024);
+    let hex = sha256_hex(&body);
+    let path = format!("/debian/dists/sid/main/binary-amd64/by-hash/SHA256/{hex}");
+    let suffix = ResponseSpec::ranged(&body, Some(OFFSET)).header("ETag: \"resume\"");
+
+    for corrupt in [false, true] {
+        let upstream = MockUpstream::tls_fixed(TlsOpts::default(), suffix.clone());
+        let server = tls_trusting_server(upstream.ca_pem());
+        let mut prefix = body[..OFFSET].to_vec();
+        if corrupt {
+            prefix[0] ^= 1;
+        }
+        let partial = seed_partial(&server, &upstream, &hex, &prefix, Some("\"resume\""));
+        let cached = upstream.cache_rel(&format!("debian/dists/by-hash/{hex}"));
+
+        let response = server.get(upstream.url(&path));
+        assert_eq!(response.status(), 200);
+        let delivered = response.bytes().expect("drain resumed response");
+        let requests = upstream.recorded_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(parse_range_start(&requests[0]), Some(OFFSET));
+        assert_eq!(requests[0].header("if-range"), Some("\"resume\""));
+
+        if corrupt {
+            server.expect_log("Checksum mismatch", Duration::from_secs(5));
+            // The mismatch is published before the partial is unlinked.
+            server.expect_log("Throttling downloads of", Duration::from_secs(5));
+            assert!(!server.cache_dir().join(&cached).exists());
+        } else {
+            assert_eq!(delivered.as_ref(), body.as_slice());
+            server.expect_log("via splice (TLS", Duration::from_secs(5));
+            server.assert_cached(&cached, &body);
+            assert_eq!(metric_cell(&dashboard(&server), "Verified"), "1");
+        }
+        assert!(!partial.exists());
+        assert!(!server.log_has("re-reading the file instead of trusting the digest"));
+    }
+}
+
 /// While a TLS upstream stalls, a cache batch older than the batch age bound
 /// is landed during the park, so a client joining the download reads a
 /// partial that is current to within that bound instead of one that grows

@@ -1237,6 +1237,27 @@ async fn download_file_worker(
     Ok(PreciseInstant::now())
 }
 
+/// Only expected on a concurrent download through an aliased mirror.
+/// Check the hot directory entry inline to avoid a blocking-pool round trip.
+/// A missing directory is fine. Commit creates it on demand.
+fn warn_if_present(dest_file_path: &CachePath, conn_details: &ConnectionDetails) {
+    match dest_file_path.try_exists() {
+        Ok(true) => {
+            warn!(
+                "Target file {dest_file_path} already exists; overwriting{}",
+                conn_details.alias_suffix()
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            warn!(
+                "Failed to check if {dest_file_path} exists; continuing with the rename:  {}",
+                ErrorReport(&err)
+            );
+        }
+    }
+}
+
 async fn download_file(
     conn_details: &ConnectionDetails,
     warn_on_override: bool,
@@ -1279,48 +1300,19 @@ async fn download_file(
         return;
     };
 
-    // Not created here: `integrity::commit::rename_into_cache` creates it at commit
-    // time, and only on `ENOENT`. The `warn_on_override` `try_exists` below
-    // reads a missing directory as "no file to overwrite", which is right.
-    let dest_file_path = conn_details.cache_file_path();
-
-    debug!("Saving downloaded file to {dest_file_path}");
-
-    let total_bytes = resume_offset + bytes;
-
-    {
-        /* Should only happen for concurrent downloads from aliased mirrors */
-        // A `stat` of a hot directory entry, done inline: through
-        // `tokio::fs` it is a blocking-pool round trip on every fresh
-        // permanent download.
+    let commit = rbarrier.commit_with(|dest_file_path| {
+        debug!("Saving downloaded file to {dest_file_path}");
         if warn_on_override {
-            match dest_file_path.try_exists() {
-                Ok(true) => {
-                    warn!(
-                        "Target file {dest_file_path} already exists; overwriting{}",
-                        conn_details.alias_suffix()
-                    );
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    warn!(
-                        "Failed to check if {dest_file_path} exists; continuing with the rename:  {}",
-                        ErrorReport(&err)
-                    );
-                }
-            }
+            warn_if_present(dest_file_path, conn_details);
         }
-
-        // No streamed digest: the commit re-reads and hashes the finished
-        // file.
-        if rbarrier.commit(dest_file_path).await.is_err() {
-            // The commit's job logged the failure and published the abort.
-            // A mismatching or unflushed file is removed; any other failure
-            // keeps a permanent partial for a later resume. The client was already
-            // served from the live stream.
-            return;
-        }
+    });
+    // No streamed digest. The commit re-reads and hashes the finished file.
+    if commit.await.is_err() {
+        // The job logged the failure and published the abort. The client
+        // was already served from the live stream.
+        return;
     }
+    let total_bytes = resume_offset + bytes;
     // The body bytes of this transfer, a resumed prefix excluded; splice's
     // commit tail records the same.
     mirror_perf::record_throughput(conn_details, bytes, t_upstream_done.duration_since(head_at));

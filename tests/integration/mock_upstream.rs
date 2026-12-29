@@ -211,7 +211,7 @@ impl ResponseSpec {
     /// The answer to an open-ended `Range: bytes={start}-` request against
     /// `body`: 206 with `Content-Range` for a satisfiable offset, 416 past the
     /// end, plain 200 when no range was requested.
-    fn ranged(body: &[u8], range_start: Option<usize>) -> Self {
+    pub(crate) fn ranged(body: &[u8], range_start: Option<usize>) -> Self {
         let len = body.len();
         match range_start {
             Some(start) if start >= len => {

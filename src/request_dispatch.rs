@@ -1337,7 +1337,7 @@ mod tests {
         let conn_details = expect_cache(decision);
         // The identity every store keys on is the alias' main host ...
         assert_eq!(conn_details.mirror.host(), &main);
-        assert_eq!(conn_details.site().host, main.as_cache_host());
+        assert_eq!(conn_details.key().mirror.site().host, main.as_cache_host());
         // ... while the dial still goes to the mirror the client named.
         assert_eq!(conn_details.upstream_host, alias);
         assert_eq!(conn_details.remapped_from, None);

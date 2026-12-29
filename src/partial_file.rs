@@ -2,12 +2,11 @@
 //! is written to, the scratch file a volatile one uses, and the
 //! [`DownloadPath`] guard that decides what happens to either on drop.
 //!
-//! One download runs [`prepare_partial_resume`] (open or reserve the
-//! `.partial`) -> [`PartialDownload::into_target`] -> `RenameBarrier::commit`,
-//! which consumes the [`DownloadPath`] on the atomic rename; the barriers of
-//! `guards.rs` hold what each step returned. The `.partial` lives in the
-//! `tmp/` sibling of the rename target ([`CachePaths::partial_file`]) so that
-//! rename never crosses a filesystem.
+//! [`prepare_partial_resume`] opens or reserves a permanent file's partial.
+//! [`PartialDownload::into_target`] opens the writer. [`crate::guards::RenameBarrier`]
+//! consumes the [`DownloadPath`] on the atomic rename. The `.partial` lives in
+//! the `tmp/` sibling of the rename target ([`CachePaths::partial_file`]) so
+//! that rename never crosses a filesystem.
 //!
 //! [`prepare_partial_resume`] claims the `.partial` path before it touches it
 //! (`partial_claim`), and every guard over a kept partial carries that claim,
@@ -794,9 +793,7 @@ pub(crate) async fn create_scratch_file(
 /// (`{anchor}/tmp/{cache_name}.partial`), so the atomic `rename(2)` after the
 /// download finishes stays within the same filesystem.
 ///
-/// The key's mirror is the alias-resolved one `ConnectionDetails::site` reads
-/// for the rename target; using the same host on both sides is what keeps the
-/// sibling guarantee.
+/// Use the same alias-resolved mirror and layout as the committed file.
 fn partial_path_for_key(paths: CachePaths<'_>, key: &CacheEntryKey) -> CachePath {
     let CacheEntryKey {
         mirror,
@@ -1477,13 +1474,13 @@ mod tests {
             deb_mirror::{Mirror, MirrorKind},
             index_parser::HashAlgo,
             test_support::{
-                ThreadEvents, connection_details, download_barrier, install_runtime_details,
+                ThreadEvents, connection_details, download_barrier, install_test_cache,
             },
         };
         use futures_util::FutureExt as _;
         use std::io::Write as _;
         use std::num::NonZero;
-        install_runtime_details();
+        let dir = install_test_cache();
         // The commit job logs on the blocking worker.
         let events = ThreadEvents::new();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1497,7 +1494,6 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
             let path = CachePath::from(partial_path(&dir));
             let other_bytes = QUOTA_BLOCK_SIZE;
             let quota = CacheQuota::new(other_bytes, None);
@@ -1528,9 +1524,9 @@ mod tests {
                 .begin_rename(async { Ok(writer.drain(None)?) })
                 .await
                 .unwrap();
-            let destination = dir.path().join(&details.cache_name);
+            let destination = details.cache_file_path();
             let resume = pause_blocking_pool(&runtime);
-            let mut commit = Box::pin(rename.commit(destination.clone().into()));
+            let mut commit = Box::pin(rename.commit());
             assert!(commit.as_mut().now_or_never().is_none());
             drop(commit);
             assert!(path.exists());

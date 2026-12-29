@@ -135,7 +135,7 @@ pub(crate) enum AbortReason {
     /// The incomplete download's terminal cause.
     Failed(Arc<DownloadFailure>),
     Declined(Declined),
-    /// Every upstream byte was written, but `RenameBarrier::commit`
+    /// Every upstream byte was written, but the commit job
     /// discarded the download (checksum mismatch, verify I/O or rename
     /// failure). Readers holding an open handle drain it like `Verifying`
     /// (apt verifies the bytes itself), while anyone still looking for the

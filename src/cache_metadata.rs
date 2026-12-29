@@ -10,7 +10,7 @@
 //!   on every [`crate::active_downloads::ActiveDownloadStatus`] that has
 //!   one; joiners read those directly.
 //! - **Post-flight (rename complete, active-downloads entry removed)** is
-//!   what this cache covers. `RenameBarrier::commit` calls
+//!   what this cache covers. [`crate::guards::PendingCommit::finish`] calls
 //!   [`CacheMetadataStore::set`] *before* removing the active-downloads
 //!   entry, so a worker that misses the entry always finds the cache
 //!   populated.

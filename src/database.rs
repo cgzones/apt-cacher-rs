@@ -112,8 +112,7 @@ impl MirrorEntry {
     /// The on-disk identity of this mirror. Rows store the
     /// alias-resolved host -- `decide_request` resolves aliases before any
     /// row is minted and `merge_alias_rows` folds legacy alias rows at
-    /// startup -- so this is the same projection as
-    /// `ConnectionDetails::site`.
+    /// startup -- so this matches the cache key's `Mirror::site`.
     #[must_use]
     pub(crate) fn site(&self) -> MirrorSite<'_> {
         MirrorSite {

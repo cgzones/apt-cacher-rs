@@ -176,25 +176,17 @@ fn download_digest(
     index_parser::hash_open_file(algo, &mut reader, size)
 }
 
-/// Rename paths and resource identity for `verify_and_rename`.
-pub(crate) struct RenamePlan {
-    pub(crate) dest_path: CachePath,
-    pub(crate) resource_kind: ResourceKind,
-    /// The download's cache entry, shared with its [`PendingCommit`].
-    ///
-    /// `cache_name` is the on-disk leaf name. For a by-hash resource this is the
-    /// hex digest; for `Pool` it is the basename used directly as the
-    /// registry-lookup key; for other kinds it is kept only for log context.
-    ///
-    /// `mirror` is the alias-resolved mirror. Its authority (host and port) and
-    /// repo-prefix path are the registry key, so two distinct mirrors served
-    /// from the same host (e.g. `host/m1/pool/...` vs `host/m2/pool/...`, or
-    /// one repository per port) cannot poison each other's expected digests
-    /// via same-named packages.
-    pub(crate) key: Arc<CacheEntryKey>,
-    /// The raw request URI path (pre-normalisation). Used for `Release`
-    /// relative-path resolution and as the relative-key component of the
-    /// `Packages` registry lookup (see `verify_and_rename`).
+/// The part of the original request the cache key alone cannot recover.
+/// Keep it from registration to commit so both checksum decisions use
+/// the same resource, even across a redirect.
+///
+/// The registered key supplies the on-disk leaf and the alias-resolved
+/// mirror. Both its authority (including port) and repository path scope
+/// the checksum lookup, so mirrors on one host can disagree on a package.
+pub(crate) struct DownloadResource {
+    pub(crate) kind: ResourceKind,
+    /// The raw request path, before normalisation. Release-relative lookup
+    /// and post-commit index ingest both depend on its original spelling.
     pub(crate) raw_uri_path: String,
 }
 
@@ -213,9 +205,7 @@ enum DigestSource<'a> {
     Absent,
 }
 
-/// Shared by [`verify_and_rename`]'s commit-time decision and the
-/// splice-only `stream_hash_algo_for_download`'s pre-download one, which
-/// must agree about which digest decides a download.
+/// Shared by verification at commit time and streaming in splice.
 fn digest_source<'a>(
     resource_kind: ResourceKind,
     cache_name: &'a str,
@@ -251,37 +241,32 @@ fn digest_source<'a>(
     }
 }
 
-/// Which digest, if any, a download will be verified against, decided from
-/// the request alone so a body loop can hash incrementally and spare
-/// [`verify_download_file`] its re-read of the finished file.
-///
-/// A [`DigestSource::Registry`] kind is not simply `Some(Sha256)`: when the
-/// lookup misses (the ordinary state on a cold cache) `verify_download_file`
-/// hashes nothing, so a several-hundred-megabyte `.deb` would be hashed
-/// inline on the worker for a digest nothing ever compares. A disagreement
-/// with the commit-time decision (the registry gained or lost the digest in
-/// between) is safe: a registry that gains the digest falls back to the
-/// re-read, and one that loses it discards a digest.
-#[cfg(feature = "splice")]
-#[must_use]
-pub(crate) fn stream_hash_algo_for_download(
-    resource_kind: ResourceKind,
-    raw_uri_path: &str,
-    cache_name: &str,
-    authority: &str,
-    mirror_path: &str,
-) -> Option<HashAlgo> {
-    match digest_source(
-        resource_kind,
-        cache_name,
-        raw_uri_path,
-        global_config().verify_checksums,
-    ) {
-        DigestSource::InUrl(algo) => Some(algo),
-        DigestSource::Registry(key) => global_checksum_registry()
-            .lookup(authority, mirror_path, &key)
-            .map(|_digest| HashAlgo::Sha256),
-        DigestSource::Absent => None,
+impl DownloadResource {
+    fn digest_source<'a>(&'a self, entry: &'a CacheEntryKey) -> DigestSource<'a> {
+        digest_source(
+            self.kind,
+            &entry.cache_name,
+            &self.raw_uri_path,
+            global_config().verify_checksums,
+        )
+    }
+
+    /// Hash as bytes arrive if the digest can be checked, saving a re-read
+    /// at commit. A cold registry often has no digest for a large package,
+    /// so check for one before spending a worker's time hashing the body.
+    ///
+    /// Commit checks the registry again. If the digest has appeared it
+    /// reads the file back. If it has disappeared it ignores the stream hash.
+    #[cfg(feature = "splice")]
+    #[must_use]
+    pub(crate) fn stream_hash_algo(&self, entry: &CacheEntryKey) -> Option<HashAlgo> {
+        match self.digest_source(entry) {
+            DigestSource::InUrl(algo) => Some(algo),
+            DigestSource::Registry(key) => global_checksum_registry()
+                .lookup(entry.mirror.format_authority(), entry.mirror.path(), &key)
+                .map(|_digest| HashAlgo::Sha256),
+            DigestSource::Absent => None,
+        }
     }
 }
 
@@ -290,7 +275,7 @@ pub(crate) fn stream_hash_algo_for_download(
 /// derived here disagrees with the key ingest inserted. Each case has its
 /// own once-gate: the cold miss nearly every start produces must not spend
 /// the one WARN of the miss worth looking into.
-fn log_registry_miss(plan: &RenamePlan, key: &str, miss: RegistryMiss) {
+fn log_registry_miss(entry: &CacheEntryKey, key: &str, miss: RegistryMiss) {
     static COLD: AtomicBool = AtomicBool::new(false);
     static UNLISTED: AtomicBool = AtomicBool::new(false);
 
@@ -298,20 +283,20 @@ fn log_registry_miss(plan: &RenamePlan, key: &str, miss: RegistryMiss) {
         if miss.held == 0 { &COLD } else { &UNLISTED },
         "No expected digest in the checksum registry for mirror {} key `{}` ({miss}); caching {} unverified",
         // With the port, as the registry scopes it.
-        plan.key.mirror,
+        entry.mirror,
         key.escape_debug(),
-        plan.key.cache_name
+        entry.cache_name
     );
 }
 
-fn registry_verify_kind(plan: &RenamePlan, key: &str) -> VerifyKind {
+fn registry_verify_kind(entry: &CacheEntryKey, key: &str) -> VerifyKind {
     let registry = global_checksum_registry();
-    let mirror = &plan.key.mirror;
+    let mirror = &entry.mirror;
     let (authority, mirror_path) = (mirror.format_authority(), mirror.path());
     registry.lookup(authority, mirror_path, key).map_or_else(
         || {
             let miss = registry.explain_miss(authority, mirror_path, key);
-            log_registry_miss(plan, key, miss);
+            log_registry_miss(entry, key, miss);
             VerifyKind::Unknown
         },
         |digest| VerifyKind::Expected(Digest::Sha256(Box::new(digest))),
@@ -410,27 +395,23 @@ fn verify_and_sync(
 /// scheduling. A job the runtime never ran drops the download, which releases
 /// the partial, retires the entry and publishes `Cancelled`.
 pub(crate) async fn verify_and_rename(
-    plan: &RenamePlan,
+    resource: DownloadResource,
+    dest_path: CachePath,
     mut download: PendingCommit,
 ) -> Result<(), CommitError> {
-    let verify_enabled = global_config().verify_checksums;
-    let key = plan.key.as_ref().as_ref();
+    // The blocking job owns the download. Keep its exact key for ingest
+    // and diagnostics even after that job retires the entry.
+    let entry = Arc::clone(download.key());
+    let key = entry.as_ref().as_ref();
 
-    // Registry lookups happen here, before `spawn_blocking`, so the decision
-    // stays global-free.
-    let kind = match digest_source(
-        plan.resource_kind,
-        key.cache_name,
-        &plan.raw_uri_path,
-        verify_enabled,
-    ) {
+    let kind = match resource.digest_source(&entry) {
         DigestSource::InUrl(algo) => byhash_verify_kind(algo, key.cache_name),
-        DigestSource::Registry(key) => registry_verify_kind(plan, &key),
+        DigestSource::Registry(key) => registry_verify_kind(&entry, &key),
         DigestSource::Absent => VerifyKind::Unverifiable,
     };
 
     let job = {
-        let dest_path = plan.dest_path.clone();
+        let dest_path = dest_path.clone();
         move || -> Result<(), CommitError> {
             let verified_meta = match verify_and_sync(&mut download, kind) {
                 Ok(verified) => verified,
@@ -469,8 +450,7 @@ pub(crate) async fn verify_and_rename(
             // Post-commit, best-effort: ingest index files into the registry
             // so future downloads are verifiable. Detached so the client
             // connection is never delayed by decompression/parsing.
-            let _queued =
-                schedule_ingest(plan.resource_kind, key, &plan.raw_uri_path, &plan.dest_path);
+            let _queued = schedule_ingest(resource.kind, key, &resource.raw_uri_path, &dest_path);
             Ok(())
         }
         // Published, counted and reported by the job.
@@ -835,15 +815,15 @@ mod tests {
         use crate::{
             cache_quota::CacheQuota,
             test_support::{
-                connection_details, download_barrier, install_runtime_details, kept_partial,
+                connection_details, download_barrier, install_test_cache, kept_partial,
                 shut_down_runtime,
             },
         };
         use futures_util::FutureExt as _;
 
-        install_runtime_details();
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let destination = dir.path().join("test.deb");
+        let dir = install_test_cache();
+        let details = connection_details("test.deb");
+        let destination = details.cache_file_path();
         let path = CachePath::from(dir.path().join("test.partial"));
         let file = std::fs::File::create(&path).expect("create the partial");
         let rename = tokio::runtime::Builder::new_current_thread()
@@ -854,7 +834,7 @@ mod tests {
                 let (guard, _unaccounted) = kept_partial(&path, &quota, 0);
                 let target = crate::partial_file::DownloadTarget::new(file, guard).unwrap();
                 let (_active, barrier, writer) =
-                    download_barrier(&connection_details("test.deb"), target, &quota, None).await;
+                    download_barrier(&details, target, &quota, None).await;
                 barrier
                     .begin_rename(async { Ok(writer.drain(None)?) })
                     .await
@@ -865,7 +845,7 @@ mod tests {
         let before = metrics::CACHE_IO_FAILURE.get();
 
         let events = events_during(|| {
-            let committed = rename.commit(destination.clone().into()).now_or_never();
+            let committed = rename.commit().now_or_never();
             assert!(matches!(
                 committed.expect("cancelled"),
                 Err(CommitError::VerifyIo(_))

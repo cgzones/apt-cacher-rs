@@ -18,7 +18,7 @@
 //! - [Verification](DownloadBarrier::begin_rename) takes back the
 //!   [drained file](DrainedFile). The descriptor, digest and write lease
 //!   travel together from the last write through the commit job.
-//! - [Commit](RenameBarrier::commit) is the only way a transfer finishes.
+//! - [Commit](RenameBarrier) is the only way a transfer finishes.
 //!   The blocking job owns the [outcome](PendingCommit), publishes the
 //!   terminal status and updates the verification throttle. Cancelling
 //!   the wait for that job leaves it in charge.
@@ -47,9 +47,7 @@ use crate::{
         CommitStatusWriter, Declined, DiscardReason, DownloadStatusWriter, EntryGuard, Origination,
         PendingAbort, Registration, Settled, StatusReader, UpstreamSlot,
     },
-    cache_layout::{
-        CacheEntryKey, CacheEntryKeyRef, CachedFlavor, ConnectionDetails, ResourceKind,
-    },
+    cache_layout::{CacheEntryKey, CacheEntryKeyRef, CachedFlavor, ConnectionDetails},
     cache_metadata::{self, UpstreamMetadata},
     cache_paths::CachePath,
     cache_quota::{CacheQuota, QuotaExceeded, QuotaReservation},
@@ -59,7 +57,7 @@ use crate::{
     global_cache_quota, global_verify_throttle,
     humanfmt::HumanFmt,
     index_parser::StreamedDigest,
-    integrity::{self, CommitError, RenamePlan},
+    integrity::{self, CommitError, DownloadResource},
     mirror_health::{self, MirrorFault},
     partial_file::{self, DownloadPath, DownloadTarget, PartialDownload, ResumeLog, TargetSetup},
     transfer_error::{CacheError, DownloadFailure, ReportedDownloadFailure},
@@ -288,7 +286,7 @@ impl PendingCommit {
         &self.lease.guard
     }
 
-    fn key(&self) -> &Arc<CacheEntryKey> {
+    pub(crate) fn key(&self) -> &Arc<CacheEntryKey> {
         self.lease.entry.key()
     }
 
@@ -367,8 +365,7 @@ pub(crate) struct InitBarrier {
     /// Before the registration: its claim ends before the entry is retired.
     partial: PartialDownload,
     registration: Registration,
-    resource_kind: ResourceKind,
-    raw_uri_path: String,
+    resource: DownloadResource,
 }
 
 impl InitBarrier {
@@ -385,8 +382,10 @@ impl InitBarrier {
             slot,
             partial: PartialDownload::Scratch,
             registration,
-            resource_kind,
-            raw_uri_path: raw_uri_path.to_owned(),
+            resource: DownloadResource {
+                kind: resource_kind,
+                raw_uri_path: raw_uri_path.to_owned(),
+            },
         }
     }
 
@@ -468,8 +467,8 @@ impl InitBarrier {
         path: &CachePath,
         update: UpstreamMetadata,
     ) -> (Settled, RegularCacheFile, Arc<UpstreamMetadata>) {
-        integrity::note_cached_index_touch(conn_details, &self.raw_uri_path, path);
-        integrity::note_release_revalidated(conn_details, &self.raw_uri_path);
+        integrity::note_cached_index_touch(conn_details, &self.resource.raw_uri_path, path);
+        integrity::note_release_revalidated(conn_details, &self.resource.raw_uri_path);
         let (meta, renewal) = cache_metadata::revalidate(conn_details.key(), &cached, path, update);
         renewal.record(conn_details);
         let (cached, shared) = cached.into_shared();
@@ -494,14 +493,11 @@ impl InitBarrier {
         self.registration
     }
 
-    /// Read before the download starts, so it can decide up front which
-    /// digest it will be verified against
-    /// (`integrity::stream_hash_algo_for_download`) using the very string the
-    /// verifier later derives its registry key from.
+    /// Select a streaming digest using the same key and request as commit.
     #[cfg(feature = "splice")]
     #[must_use]
-    pub(crate) fn raw_uri_path(&self) -> &str {
-        &self.raw_uri_path
+    pub(crate) fn stream_hash_algo(&self) -> Option<crate::index_parser::HashAlgo> {
+        self.resource.stream_hash_algo(self.registration.key())
     }
 }
 
@@ -628,8 +624,7 @@ impl ReservedDownload {
                 lease,
             },
             status,
-            resource_kind: self.init.resource_kind,
-            raw_uri_path: self.init.raw_uri_path,
+            resource: self.init.resource,
             bytes_until_ping: 0,
         };
         StartedDownload {
@@ -676,8 +671,7 @@ pub(crate) struct DownloadBarrier {
     /// retire the entry before readers learn of the end and retry.
     transfer: Transfer,
     status: DownloadStatusWriter,
-    resource_kind: ResourceKind,
-    raw_uri_path: String,
+    resource: DownloadResource,
     /// Zero initially so even a small download wakes readers on its first
     /// write. Only publishing the ping starts a new batch.
     bytes_until_ping: u64,
@@ -751,8 +745,7 @@ impl DownloadBarrier {
         };
         RenameBarrier {
             download,
-            resource_kind: self.resource_kind,
-            raw_uri_path: self.raw_uri_path,
+            resource: self.resource,
         }
     }
 
@@ -854,13 +847,19 @@ impl fmt::Debug for FailedDownload {
 #[must_use]
 pub(crate) struct RenameBarrier {
     download: PendingCommit,
-    resource_kind: ResourceKind,
-    raw_uri_path: String,
+    resource: DownloadResource,
 }
 
 impl RenameBarrier {
+    /// Run the same [commit](Self::commit_with) without inspecting the path.
+    #[cfg(any(feature = "splice", test))]
+    pub(crate) fn commit(self) -> impl Future<Output = Result<(), CommitError>> {
+        self.commit_with(|_| {})
+    }
+
     /// Verify the finished download file, rename it into the cache, publish
-    /// `Finished` with its validators and retire the entry.
+    /// `Finished` with its validators and retire the entry. The caller can
+    /// inspect the destination for diagnostics before the job starts.
     ///
     /// All of it is one blocking job (`integrity::verify_and_rename`), which
     /// owns the [`PendingCommit`] and publishes whatever it reaches: the
@@ -885,19 +884,14 @@ impl RenameBarrier {
     /// Success defuses the path guard. A checksum mismatch or a failed flush
     /// unlinks the file. A transient verify or rename failure leaves a partial
     /// for resumption. The job logs and counts every failure.
-    pub(crate) async fn commit(self, dest_path: CachePath) -> Result<(), CommitError> {
-        let Self {
-            download,
-            resource_kind,
-            raw_uri_path,
-        } = self;
-        let plan = RenamePlan {
-            dest_path,
-            resource_kind,
-            key: Arc::clone(download.key()),
-            raw_uri_path,
-        };
-        integrity::verify_and_rename(&plan, download).await
+    pub(crate) fn commit_with(
+        self,
+        inspect: impl FnOnce(&CachePath),
+    ) -> impl Future<Output = Result<(), CommitError>> {
+        let key: &CacheEntryKey = self.download.key();
+        let path = key.as_ref().cache_file_path();
+        inspect(&path);
+        integrity::verify_and_rename(self.resource, path, self.download)
     }
 }
 
@@ -909,7 +903,7 @@ mod tests {
             AbortReason, ActiveDownloadStatus, ActiveDownloads, CANCELLED_DOWNLOAD, FilePhase,
             PublishedFile,
         },
-        cache_layout::CacheLayout,
+        cache_layout::{CacheLayout, ResourceKind},
         config::WireHost,
         deb_mirror::{Mirror, MirrorKind},
         metrics,
@@ -928,7 +922,7 @@ mod tests {
             mirror: Mirror::new(
                 WireHost::new(host).expect("valid host"),
                 std::num::NonZero::new(80),
-                "/debian".into(),
+                "debian".into(),
                 MirrorKind::Structured,
             ),
             cache_name: cache_name.into(),
@@ -2014,12 +2008,11 @@ mod tests {
     async fn a_successful_commit_releases_the_registered_partial_before_retirement() {
         use std::io::Write as _;
 
-        crate::test_support::install_runtime_details();
         let active = ActiveDownloads::new();
         let key = key("pkg.deb");
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::install_test_cache();
         let partial = CachePath::from(dir.path().join("pkg.partial"));
-        let destination = CachePath::from(dir.path().join("pkg.deb"));
+        let destination = details_for(&key).cache_file_path();
         let mut started = reserved_partial(&active, &key, &partial)
             .await
             .download(UpstreamMetadata::default(), |_, _| Ok(()))
@@ -2037,7 +2030,10 @@ mod tests {
             .unwrap();
         assert!(is_claimed(&partial));
         assert_eq!((active.len(), active.upstream_slots()), (1, 0));
-        rename.commit(destination.clone()).await.unwrap();
+        rename
+            .commit_with(|path| assert_eq!(*path, destination))
+            .await
+            .unwrap();
 
         assert_eq!(std::fs::read(&destination).unwrap(), [42; 1024]);
         assert_eq!(active.len(), 0);
@@ -2060,11 +2056,11 @@ mod tests {
     async fn commit_fixture() -> CommitFixture {
         use crate::test_support::{connection_details, download_barrier, kept_partial};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::install_test_cache();
         let partial = CachePath::from(dir.path().join("pkg.partial"));
-        let destination = CachePath::from(dir.path().join("pkg.deb"));
         let quota = CacheQuota::new(0, None);
         let details = connection_details("pkg.deb");
+        let destination = details.cache_file_path();
         let (guard, reserved) = kept_partial(&partial, &quota, 0);
         std::fs::write(&partial, b"the package").unwrap();
         let file = std::fs::File::open(&partial).unwrap();
@@ -2087,10 +2083,9 @@ mod tests {
     /// still queued changes nothing about what the job then publishes.
     #[test]
     fn a_cancelled_commit_whose_job_succeeds_ends_finished() {
-        use crate::test_support::{install_runtime_details, pause_blocking_pool};
+        use crate::test_support::pause_blocking_pool;
         use futures_util::FutureExt as _;
 
-        install_runtime_details();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -2115,7 +2110,7 @@ mod tests {
             cache_metadata::store().set(&key.as_ref().as_ref(), Arc::clone(&replaced));
             let aborted = metrics::DOWNLOADS_ABORTED.get();
             let resume = pause_blocking_pool(&runtime);
-            let mut commit = Box::pin(rename.commit(destination.clone()));
+            let mut commit = Box::pin(rename.commit());
             assert!(commit.as_mut().now_or_never().is_none());
             drop(commit);
             assert!(matches!(
@@ -2152,13 +2147,12 @@ mod tests {
     /// the new file is still the one it has.
     #[test]
     fn a_commit_drops_the_old_validators_before_it_waits_for_a_lock() {
-        crate::test_support::install_runtime_details();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let CommitFixture {
             quota,
             dir: _dir,
             partial: _,
-            destination,
+            destination: _,
             active: _,
             status,
             rename,
@@ -2168,7 +2162,7 @@ mod tests {
         cache_metadata::store().set(&key.as_ref().as_ref(), Arc::clone(&replaced));
 
         let locks = (quota.hold(), integrity::hold_ingest_ledger());
-        let commit = runtime.spawn(rename.commit(destination));
+        let commit = runtime.spawn(rename.commit());
         let forgotten = async {
             while Arc::strong_count(&replaced) > 1 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -2195,7 +2189,6 @@ mod tests {
     /// disk: `fsync(2)` refuses it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_download_that_cannot_be_flushed_is_not_committed() {
-        crate::test_support::install_runtime_details();
         let CommitFixture {
             quota: _,
             dir: _dir,
@@ -2210,7 +2203,7 @@ mod tests {
         let unsyncable = std::fs::File::from(std::os::fd::OwnedFd::from(unsyncable));
 
         rename.download.file = unsyncable;
-        let outcome = rename.commit(destination.clone()).await;
+        let outcome = rename.commit().await;
 
         assert!(matches!(outcome, Err(CommitError::Flush(_))), "{outcome:?}");
         assert!(matches!(
@@ -2232,7 +2225,6 @@ mod tests {
     async fn a_download_that_cannot_be_renamed_is_kept_for_a_resume() {
         use crate::xattr_helpers::{self, SyncedSize};
 
-        crate::test_support::install_runtime_details();
         let CommitFixture {
             quota: _,
             dir: _dir,
@@ -2242,11 +2234,11 @@ mod tests {
             status,
             rename,
         } = commit_fixture().await;
-        std::fs::create_dir(&destination).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
         let cache_aborts = metrics::DOWNLOADS_ABORTED_CACHE.get();
         let non_regular = metrics::CACHE_NON_REGULAR.get();
 
-        let outcome = rename.commit(destination.clone()).await;
+        let outcome = rename.commit().await;
 
         assert!(
             matches!(outcome, Err(CommitError::Rename(_))),
@@ -2277,10 +2269,9 @@ mod tests {
     /// before it retires the entry.
     #[test]
     fn a_commit_job_that_never_ran_ends_cancelled() {
-        use crate::test_support::{install_runtime_details, shut_down_runtime};
+        use crate::test_support::shut_down_runtime;
         use futures_util::FutureExt as _;
 
-        install_runtime_details();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -2297,7 +2288,7 @@ mod tests {
 
         let handle = shut_down_runtime();
         let context = handle.enter();
-        let outcome = rename.commit(destination.clone()).now_or_never();
+        let outcome = rename.commit().now_or_never();
         drop(context);
 
         assert!(matches!(outcome, Some(Err(CommitError::VerifyIo(_)))));
@@ -2323,8 +2314,7 @@ mod tests {
             cache_quota::CacheQuota,
             index_parser::HashAlgo,
             test_support::{
-                connection_details, download_barrier, install_runtime_details, kept_partial,
-                pause_blocking_pool,
+                connection_details, download_barrier, kept_partial, pause_blocking_pool,
             },
         };
         use futures_util::FutureExt as _;
@@ -2338,7 +2328,6 @@ mod tests {
             )
         }
 
-        install_runtime_details();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -2346,7 +2335,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::test_support::install_test_cache();
             let path = CachePath::from(dir.path().join("rejected.partial"));
             let quota = CacheQuota::new(0, None);
             // A by-hash name announces the digest its content must have.
@@ -2361,7 +2350,7 @@ mod tests {
             let status = barrier.status();
             let rename = barrier.into_rename(writer.drain(None).unwrap());
             let resume = pause_blocking_pool(&runtime);
-            let mut commit = Box::pin(rename.commit(dir.path().join("destination").into()));
+            let mut commit = Box::pin(rename.commit());
             assert!(commit.as_mut().now_or_never().is_none());
             resume.send(()).unwrap();
             // The sole blocking worker runs this after the commit job.

@@ -59,7 +59,6 @@ use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier, S
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{ParsedRange, cache_file_http_date, http_parse_range};
 use crate::index_parser::HashAlgo;
-use crate::integrity;
 use crate::parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge};
 use crate::partial_file::{PartialDownload, ResumeLog, log_resume};
 use crate::precise_instant::PreciseInstant;
@@ -282,13 +281,11 @@ async fn write_client_bytes(
     delivered
 }
 
-/// Everything a download writes into: the open download file, the final
-/// cache path, and the barrier the download reports progress on, whose write
-/// lease owns the file's path guard.
+/// The cache writer, the barrier it reports progress on and the validators
+/// for the response head.
 struct CacheTarget {
     writer: CacheWriter,
     dbarrier: DownloadBarrier,
-    dest_path: CachePath,
     /// The validators the response head carries and a client `If-Range` is
     /// resolved against.
     validators: HeadValidators,
@@ -341,10 +338,6 @@ async fn prepare_cache_target(
     quota_phase: &'static str,
     stream_hash: Option<HashAlgo>,
 ) -> Result<Option<CacheTarget>, SpliceProxyError> {
-    // Not created here: `integrity::commit::rename_into_cache` creates it at commit
-    // time, and only on `ENOENT`. Everything below tolerates its absence:
-    // `dest_path` is pure path construction.
-    let dest_path = conn_details.cache_file_path();
     let total = ContentLength::Exact(total_content_length);
     let resume_offset = ibarrier.partial().offset();
     let reserved = match ibarrier
@@ -401,7 +394,6 @@ async fn prepare_cache_target(
     Ok(Some(CacheTarget {
         writer,
         dbarrier,
-        dest_path,
         validators,
     }))
 }
@@ -1166,19 +1158,12 @@ pub(crate) async fn splice_proxy(
         }
     };
 
-    // A zero-copy body never reaches userspace, so only the userspace loop
-    // can hash while writing. The writer itself excludes resumed suffixes
-    // from whole-file hashing.
-    let stream_hash = if upstream.zero_copy().is_some() {
+    // Look up a digest only when the entire file crosses userspace.
+    // The writer also rejects a digest over just the resumed suffix.
+    let stream_hash = if upstream.zero_copy().is_some() || resume_offset != 0 {
         None
     } else {
-        integrity::stream_hash_algo_for_download(
-            conn_details.resource_kind,
-            ibarrier.raw_uri_path(),
-            &conn_details.cache_name,
-            conn_details.mirror.format_authority(),
-            conn_details.mirror.path(),
-        )
+        ibarrier.stream_hash_algo()
     };
 
     let Some(target) = prepare_cache_target(

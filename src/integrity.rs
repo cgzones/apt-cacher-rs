@@ -4,8 +4,7 @@
 //! against the repository's own indexes: by-hash files self-verify (digest
 //! in the URL); `.deb` (Pool) and `Packages` files are checked against an
 //! in-memory registry populated from streamed `Release` / `Packages` ingest.
-//! Coupled into `guards::RenameBarrier::commit` so no download backend can
-//! skip it.
+//! [`crate::guards::RenameBarrier`] requires this check for every backend.
 //!
 //! Defence in depth only -- APT's client-side GPG check remains the
 //! cryptographic root of trust.
@@ -35,9 +34,7 @@ mod commit;
 mod registry;
 mod restore;
 
-#[cfg(feature = "splice")]
-pub(crate) use commit::stream_hash_algo_for_download;
-pub(crate) use commit::{CommitError, RenamePlan, verify_and_rename};
+pub(crate) use commit::{CommitError, DownloadResource, verify_and_rename};
 pub(crate) use registry::ChecksumRegistry;
 pub(crate) use restore::ingest_cached_indexes;
 
