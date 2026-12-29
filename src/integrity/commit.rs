@@ -362,61 +362,32 @@ fn check_path_names_file(path: &Path, verified: &Metadata) -> std::io::Result<()
     }
 }
 
-/// A file whose writer has completed and flushed all pending I/O, handed to
-/// the commit job whole. Commit consumes this proof rather than accepting an
-/// arbitrary writable file.
-pub(crate) struct FinishedCacheFile {
-    /// The open descriptor: the job's `fstat`, and the read the verification
-    /// may need.
-    file: std::fs::File,
-    /// The digest the download computed incrementally over the bytes it
-    /// wrote, when it could; spares `verify_download_file` the re-read. `None`
-    /// from every path that cannot produce one -- the zero-copy splice loop
-    /// (the plaintext never reaches userspace), a resumed
-    /// download whose download file already held a prefix, `volatile.rs`, and the
-    /// hyper backend, which verifies the completed file at commit.
-    digest: Option<StreamedDigest>,
-}
-
-impl FinishedCacheFile {
-    /// Hyper has landed its buffered tail and joined every write to this file.
-    #[cfg(any(feature = "hyper", test))]
-    pub(crate) fn from_flushed(file: std::fs::File) -> Self {
-        Self { file, digest: None }
-    }
-
-    #[cfg(feature = "splice")]
-    pub(crate) fn from_writer(
-        writer: crate::splice::DrainedCacheWriter,
-    ) -> (Self, crate::guards::WriterLease) {
-        let (file, digest, lease) = writer.into_parts();
-        let file = file.into_std();
-        (Self { file, digest }, lease)
-    }
-
-    fn verify_and_sync(
-        self,
-        kind: VerifyKind,
-        path: &CachePath,
-    ) -> Result<(std::fs::File, Metadata), CommitError> {
-        let Self { file, digest } = self;
-        let meta = verify_download_file(&file, path, kind, digest)?;
-        file.sync_all().map_err(|err| {
-            metrics::CACHE_IO_FAILURE.increment();
-            error!(
-                "Failed to sync download file {path} before rename; discarding the download, not caching:  {}",
-                ErrorReport(&err)
-            );
-            CommitError::Flush(err)
-        })?;
-        Ok((file, meta))
-    }
+/// Verify and flush the same descriptor the download wrote. The digest
+/// covers the whole file or is absent, in which case verification reads
+/// back the bytes it needs.
+fn verify_and_sync(
+    download: &mut PendingCommit,
+    kind: VerifyKind,
+) -> Result<Metadata, CommitError> {
+    let digest = download.take_digest();
+    let path = download.path();
+    let file = download.file();
+    let meta = verify_download_file(file, path, kind, digest)?;
+    file.sync_all().map_err(|err| {
+        metrics::CACHE_IO_FAILURE.increment();
+        error!(
+            "Failed to sync download file {path} before rename; discarding the download, not caching:  {}",
+            ErrorReport(&err)
+        );
+        CommitError::Flush(err)
+    })?;
+    Ok(meta)
 }
 
 /// Verify the finished download file and rename it into the cache.
 ///
-/// Everything that touches the disk runs as **one** blocking job owning the
-/// descriptor and the [`PendingCommit`], in order: an `fstat`, the
+/// One blocking job owns the [`PendingCommit`] and its descriptor.
+/// It runs an `fstat`, the
 /// verification (on the open descriptor, never a reopen of the path), an
 /// `fsync`, [`check_path_names_file`], then the `rename(2)`.
 ///
@@ -440,8 +411,7 @@ impl FinishedCacheFile {
 /// the partial, retires the entry and publishes `Cancelled`.
 pub(crate) async fn verify_and_rename(
     plan: &RenamePlan,
-    finished: FinishedCacheFile,
-    download: PendingCommit,
+    mut download: PendingCommit,
 ) -> Result<(), CommitError> {
     let verify_enabled = global_config().verify_checksums;
     let key = plan.key.as_ref().as_ref();
@@ -462,7 +432,7 @@ pub(crate) async fn verify_and_rename(
     let job = {
         let dest_path = plan.dest_path.clone();
         move || -> Result<(), CommitError> {
-            let (file, verified_meta) = match finished.verify_and_sync(kind, download.path()) {
+            let verified_meta = match verify_and_sync(&mut download, kind) {
                 Ok(verified) => verified,
                 Err(err) => {
                     match err {
@@ -479,7 +449,11 @@ pub(crate) async fn verify_and_rename(
                 .and_then(|()| rename_into_cache(path, &dest_path))
             {
                 if let Some(path) = path.kept_path() {
-                    xattr_helpers::write(&file, path, &xattr_helpers::SyncedSize(bytes_received));
+                    xattr_helpers::write(
+                        download.file(),
+                        path,
+                        &xattr_helpers::SyncedSize(bytes_received),
+                    );
                 }
                 report_rename_failure(path, &dest_path, &err);
                 download.discard();
@@ -878,19 +852,20 @@ mod tests {
             .block_on(async {
                 let quota = CacheQuota::new(0, None);
                 let (guard, _unaccounted) = kept_partial(&path, &quota, 0);
-                let (_active, barrier, lease) =
-                    download_barrier(&connection_details("test.deb"), guard, &quota, None).await;
-                barrier.begin_rename(lease)
+                let target = crate::partial_file::DownloadTarget::new(file, guard).unwrap();
+                let (_active, barrier, writer) =
+                    download_barrier(&connection_details("test.deb"), target, &quota, None).await;
+                barrier
+                    .begin_rename(async { Ok(writer.drain(None)?) })
+                    .await
+                    .unwrap()
             });
-        let finished = FinishedCacheFile { file, digest: None };
         let handle = shut_down_runtime();
         let _context = handle.enter();
         let before = metrics::CACHE_IO_FAILURE.get();
 
         let events = events_during(|| {
-            let committed = rename
-                .commit(finished, destination.clone().into())
-                .now_or_never();
+            let committed = rename.commit(destination.clone().into()).now_or_never();
             assert!(matches!(
                 committed.expect("cancelled"),
                 Err(CommitError::VerifyIo(_))

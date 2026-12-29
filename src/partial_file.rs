@@ -23,11 +23,11 @@ use std::{fmt, num::NonZero, ops::Deref, path::Path, sync::Arc};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    active_downloads::Registration,
+    active_downloads::{EntryGuard, Registration},
     cache_layout::{CacheEntryKey, CachedFlavor, ConnectionDetails},
     cache_metadata::{TargetFile, UpstreamMetadata, write_upstream_metadata_blocking},
     cache_paths::{CachePath, CachePaths},
-    cache_quota::{CacheQuota, ReservedPartial, partial_len},
+    cache_quota::{CacheQuota, QuotaReservation, ReservedPartial, partial_len},
     deb_mirror,
     error::ErrorReport,
     fs_open::{
@@ -54,6 +54,34 @@ pub(crate) struct TargetMetadata {
     pub(crate) validators: Arc<UpstreamMetadata>,
     expected_size: Option<u64>,
     target: TargetFile,
+}
+
+/// The file open can outlive its caller. Hold the quota and entry until
+/// the last operation on the path finishes or its result is dropped.
+pub(crate) struct TargetSetup {
+    pub(crate) metadata: TargetMetadata,
+    pub(crate) reservation: Arc<QuotaReservation>,
+    pub(crate) entry: Arc<EntryGuard>,
+}
+
+/// Drop the open file and its path guard before giving up the lease, even
+/// if cancellation leaves the job queued or its result uncollected.
+async fn open_job(
+    operation: &'static str,
+    setup: Option<TargetSetup>,
+    open: impl FnOnce(Option<TargetMetadata>) -> Result<DownloadTarget, CacheError> + Send + 'static,
+) -> Result<DownloadTarget, CacheError> {
+    let (metadata, lease) = setup
+        .map(|setup| (setup.metadata, (setup.reservation, setup.entry)))
+        .unzip();
+    let job = (open, lease);
+    let (result, _lease) = tokio::task::spawn_blocking(move || {
+        let (open, lease) = job;
+        (open(metadata), lease)
+    })
+    .await
+    .map_err(|err| job_failed(operation, err))?;
+    result
 }
 
 /// Hand over a target file acquired in a blocking job, persisting `initial`
@@ -207,7 +235,7 @@ impl PartialDownload {
     pub(crate) async fn into_target(
         self,
         filename: &Path,
-        initial: Option<TargetMetadata>,
+        setup: Option<TargetSetup>,
     ) -> Result<DownloadTarget, CacheError> {
         use std::{io::Seek as _, os::unix::fs::MetadataExt as _};
 
@@ -217,39 +245,40 @@ impl PartialDownload {
                 guard,
                 offset,
                 ..
-            }) => tokio::task::spawn_blocking(move || {
-                let size = file.seek(std::io::SeekFrom::End(0)).map_err(|err| {
-                    CacheError::counted_io("seek partial cache file", &guard, err)
-                })?;
-                let resume_offset = offset.get();
-                if size != resume_offset {
-                    return Err(CacheError::invalid(
-                        "validate resumed partial size",
-                        format!("file has {size} bytes; expected {resume_offset}"),
-                    ));
-                }
-                // Inspection checked the links before the upstream exchange;
-                // a link made since (a `cp -al` backup) would see the append.
-                // The upstream already answered for this offset, so fail and
-                // leave the partial to the next download's inspection.
-                // No `PARTIAL_HARDLINKED` bump: that inspection counts the
-                // link, and one link would otherwise count twice.
-                let nlink =
-                    regular_metadata_blocking(&file, &guard, "stat resumed partial")?.nlink();
-                if nlink != 1 {
-                    return Err(CacheError::invalid(
-                        "validate resumed partial links",
-                        format!("file has {nlink} hard links instead of one"),
-                    ));
-                }
-                finish_target(file, guard, initial)
-            })
-            .await
-            .unwrap_or_else(|err| Err(job_failed("prepare partial resume", err))),
-            Self::Fresh(guard) => create_partial_file(guard, initial).await,
+            }) => {
+                open_job("prepare partial resume", setup, move |initial| {
+                    let size = file.seek(std::io::SeekFrom::End(0)).map_err(|err| {
+                        CacheError::counted_io("seek partial cache file", &guard, err)
+                    })?;
+                    let resume_offset = offset.get();
+                    if size != resume_offset {
+                        return Err(CacheError::invalid(
+                            "validate resumed partial size",
+                            format!("file has {size} bytes; expected {resume_offset}"),
+                        ));
+                    }
+                    // Inspection checked the links before the upstream exchange;
+                    // a link made since (a `cp -al` backup) would see the append.
+                    // The upstream already answered for this offset, so fail and
+                    // leave the partial to the next download's inspection.
+                    // No `PARTIAL_HARDLINKED` bump: that inspection counts the
+                    // link, and one link would otherwise count twice.
+                    let nlink =
+                        regular_metadata_blocking(&file, &guard, "stat resumed partial")?.nlink();
+                    if nlink != 1 {
+                        return Err(CacheError::invalid(
+                            "validate resumed partial links",
+                            format!("file has {nlink} hard links instead of one"),
+                        ));
+                    }
+                    finish_target(file, guard, initial)
+                })
+                .await
+            }
+            Self::Fresh(guard) => create_partial_file(guard, setup).await,
             Self::Scratch => {
                 let path = CachePaths::global().scratch_file(filename);
-                create_scratch_file(path, initial).await
+                create_scratch_file(path, setup).await
             }
         }
     }
@@ -704,7 +733,7 @@ pub(crate) struct DownloadTarget {
 impl DownloadTarget {
     /// Blocking: opens the read handle beside the writer, in the job that
     /// created or validated it.
-    fn new(writer: std::fs::File, guard: DownloadPath) -> Result<Self, CacheError> {
+    pub(crate) fn new(writer: std::fs::File, guard: DownloadPath) -> Result<Self, CacheError> {
         let reader = SharedCacheFile::open_beside(&writer, &guard)?;
         Ok(Self {
             writer: writer.into(),
@@ -719,9 +748,9 @@ impl DownloadTarget {
 /// reopening its pathname.
 pub(crate) async fn create_scratch_file(
     mut path: CachePath,
-    initial: Option<TargetMetadata>,
+    setup: Option<TargetSetup>,
 ) -> Result<DownloadTarget, CacheError> {
-    tokio::task::spawn_blocking(move || {
+    open_job("create temporary cache file", setup, move |initial| {
         let mut rng = fastrand::Rng::new();
 
         let mut tries = 0;
@@ -759,7 +788,6 @@ pub(crate) async fn create_scratch_file(
         }
     })
     .await
-    .unwrap_or_else(|err| Err(job_failed("create temporary cache file", err)))
 }
 
 /// The `tmp/` sibling of the eventual rename target
@@ -866,7 +894,7 @@ fn inspect_partial_file(path: &CachePath) -> Result<PartialInspection, CacheErro
 /// reports -- and any xattrs it wrote.
 async fn create_partial_file(
     guard: DownloadPath,
-    initial: Option<TargetMetadata>,
+    setup: Option<TargetSetup>,
 ) -> Result<DownloadTarget, CacheError> {
     fn file_ops(guard: &mut DownloadPath) -> Result<std::fs::File, CacheError> {
         // Open first: a missing parent or an existing leftover each allow one
@@ -911,13 +939,12 @@ async fn create_partial_file(
 
     // The guard, and so the download's claim on the path, stays with the job
     // across the leftover's unlink and the create.
-    tokio::task::spawn_blocking(move || {
+    open_job("create partial cache file", setup, move |initial| {
         let mut guard = guard;
         let file = file_ops(&mut guard)?;
         finish_target(file, guard, initial)
     })
     .await
-    .unwrap_or_else(|err| Err(job_failed("create partial cache file", err)))
 }
 
 #[cfg(test)]
@@ -1449,7 +1476,6 @@ mod tests {
             config::WireHost,
             deb_mirror::{Mirror, MirrorKind},
             index_parser::HashAlgo,
-            integrity::FinishedCacheFile,
             test_support::{
                 ThreadEvents, connection_details, download_barrier, install_runtime_details,
             },
@@ -1486,25 +1512,25 @@ mod tests {
             );
             details.resource_kind = ResourceKind::ByHash(HashAlgo::Sha256, ByHashContent::Other);
             let reserved = partial.reserved_partial();
-            let DownloadTarget {
-                writer: file,
-                guard,
-                ..
-            } = partial
+            let target = partial
                 .into_target(Path::new(&details.cache_name), None)
                 .await
                 .unwrap();
-            let (active, barrier, lease) =
-                download_barrier(&details, guard, &quota, reserved).await;
-            let mut file = file.into_std();
-            file.write_all(&vec![42; 1024 * 1024]).unwrap();
-            let rename = barrier.begin_rename(lease);
+            let (active, barrier, mut writer) =
+                download_barrier(&details, target, &quota, reserved).await;
+            writer
+                .write("write test partial", |mut file| {
+                    file.write_all(&vec![42; 1024 * 1024])
+                })
+                .await
+                .unwrap();
+            let rename = barrier
+                .begin_rename(async { Ok(writer.drain(None)?) })
+                .await
+                .unwrap();
             let destination = dir.path().join(&details.cache_name);
             let resume = pause_blocking_pool(&runtime);
-            let mut commit = Box::pin(rename.commit(
-                FinishedCacheFile::from_flushed(file),
-                destination.clone().into(),
-            ));
+            let mut commit = Box::pin(rename.commit(destination.clone().into()));
             assert!(commit.as_mut().now_or_never().is_none());
             drop(commit);
             assert!(path.exists());

@@ -11,9 +11,9 @@ use crate::{
     config::WireHost,
     deb_mirror::{Mirror, MirrorKind},
     fs_open::SharedCacheFile,
-    guards::{DownloadBarrier, WriterLease},
+    guards::{DownloadBarrier, LeasedFile},
     partial_claim::PartialClaim,
-    partial_file::DownloadPath,
+    partial_file::{DownloadPath, DownloadTarget},
     precise_instant::PreciseInstant,
 };
 
@@ -206,10 +206,11 @@ pub(crate) fn shared_cache_file(content: &[u8]) -> std::sync::Arc<SharedCacheFil
 }
 
 /// An empty download file over an anonymous file, under `guard`.
-pub(crate) fn download_target(guard: DownloadPath) -> crate::partial_file::DownloadTarget {
-    crate::partial_file::DownloadTarget {
-        writer: tempfile::tempfile().expect("anonymous temp file").into(),
-        reader: shared_cache_file(b""),
+pub(crate) fn download_target(guard: DownloadPath) -> DownloadTarget {
+    let file = tempfile::tempfile().expect("anonymous temp file");
+    DownloadTarget {
+        reader: SharedCacheFile::new(file.try_clone().unwrap().into()),
+        writer: file.into(),
         guard,
     }
 }
@@ -217,12 +218,13 @@ pub(crate) fn download_target(guard: DownloadPath) -> crate::partial_file::Downl
 /// Register a cache writer with a 1 MiB reservation for cancellation tests.
 pub(crate) async fn download_barrier(
     details: &ConnectionDetails,
-    guard: DownloadPath,
+    target: DownloadTarget,
     quota: &CacheQuota,
     partial: Option<ReservedPartial>,
-) -> (ActiveDownloads, DownloadBarrier, WriterLease) {
+) -> (ActiveDownloads, DownloadBarrier, LeasedFile) {
     use crate::{
-        cache_metadata::UpstreamMetadata, guards::InitBarrier, upstream_head::ContentLength,
+        guards::{InitBarrier, ReservedDownload},
+        upstream_head::ContentLength,
     };
     let active = ActiveDownloads::new();
     let length = ContentLength::Exact(crate::nonzero!(1024 * 1024));
@@ -231,15 +233,9 @@ pub(crate) async fn download_barrier(
         .await
         .unwrap();
     let origination = active.originate_uncapped(details.key());
-    let meta = std::sync::Arc::new(UpstreamMetadata::default());
-    let (_, barrier, mut file, ()) = InitBarrier::new(origination, details, "/debian/download")
-        .download(reservation, length, meta, async |_partial| {
-            Ok((download_target(guard), ()))
-        })
-        .await
-        .expect("the file opens");
-    let (_, lease) = file.take().unwrap();
-    (active, barrier, lease)
+    let init = InitBarrier::new(origination, details, "/debian/download");
+    let (barrier, file) = ReservedDownload::for_test(init, reservation, length, target);
+    (active, barrier, file)
 }
 
 fn runtime_details(config: crate::config::Config) -> crate::RuntimeDetails {

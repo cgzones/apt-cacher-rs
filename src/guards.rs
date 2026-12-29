@@ -1,41 +1,32 @@
 //! The barrier chain every download is registered, driven and finished
 //! through, shared by all backends.
 //!
-//! One barrier at a time owns a download, and each step consumes its
-//! predecessor, so a download is ended exactly once:
+//! Each transition consumes the previous guard. The two backends use the
+//! same sequence and cannot advance a download after it fails.
 //!
-//! - [`InitBarrier`] (registered, nothing fetched) holds the partial the
-//!   download may resume. It ends at a sink, [`InitBarrier::revalidated`] (the
-//!   file on disk stays valid) or [`InitBarrier::decline`] (joiners answer
-//!   what the originator answered), or [`InitBarrier::download`] opens the
-//!   file, whose write lease takes over the partial and the
-//!   `QuotaReservation`. Every sink returns the [`Settled`] proof. A barrier
-//!   merely dropped publishes `Cancelled`, which joiners report as a failure
-//!   of unknown cause, so a failing setup step's concluded cause is published
-//!   by the barrier that ran it.
-//! - [`DownloadBarrier`] (bytes flowing, readers ping-woken): a failure
-//!   turns it into a [`FailedDownload`]. New joiners get the cause at once.
-//!   Readers get it on drop, after draining any received bytes.
-//!   A background sync can keep the partial claimed for longer.
-//!   A cache write failure skips salvage.
-//! - [`DownloadBarrier::begin_rename`] takes back the [`WriterLease`], which
-//!   only a drained cache writer gives up. The barrier then owns the write
-//!   lease alone and hands it to the commit job.
-//! - [`RenameBarrier::commit`] is the only way a download finishes and the
-//!   only constructor of an `integrity::RenamePlan`, so a new plan field is a
-//!   compile error there and nowhere else. Its blocking job owns the
-//!   [`PendingCommit`] and with it the outcome: it publishes the terminal
-//!   status and arms or clears `verify_throttle`, so cancelling the commit
-//!   future changes nothing.
+//! - [Setup](InitBarrier) can revalidate a cached file, decline the fetch
+//!   or [reserve](InitBarrier::reserve) space for the whole download.
+//!   The originator gets a [proof](Settled) when it answers or starts a
+//!   transfer. Failed steps publish their cause. An unexplained drop
+//!   publishes `Cancelled`.
+//! - [Opening the file](ReservedDownload::download) ties the partial, quota
+//!   and validators to the registered key. An open job that outlives its
+//!   caller still holds the entry and quota.
+//! - [Transfer](DownloadBarrier) wakes readers after writes. On failure,
+//!   [`FailedDownload`] turns away new joiners, drains received bytes and
+//!   then ends existing deliveries. A cache write failure skips salvage.
+//! - [Verification](DownloadBarrier::begin_rename) takes back the
+//!   [drained file](DrainedFile). The descriptor, digest and write lease
+//!   travel together from the last write through the commit job.
+//! - [Commit](RenameBarrier::commit) is the only way a transfer finishes.
+//!   The blocking job owns the [outcome](PendingCommit), publishes the
+//!   terminal status and updates the verification throttle. Cancelling
+//!   the wait for that job leaves it in charge.
 //!
-//! What a download holds is released by drop, in a fixed order. The
-//! `max_upstream_downloads` slot goes before any status that ends the
-//! transfer: publishing one wakes the readers, whose next request must not
-//! find the slot taken. The claim on the partial goes before the registry
-//! entry, so the next originator can resume it. The entry goes before the
-//! status that tells the joiners and readers of the end, so that a retry does
-//! not join the ended download. A blocking operation on the partial, a
-//! cache write, a sync or the commit job can keep the entry longer.
+//! Release the upstream slot before publishing the end of the transfer.
+//! Release the partial claim before retiring the entry so a retry can
+//! resume it. Retire the entry before waking readers to retry unless an
+//! open, write, sync or commit still needs the file.
 //!
 //! No client's departure ends a download: the setup runs where its originator's
 //! hang-up goes unnoticed, on a task of its own in hyper.
@@ -62,15 +53,16 @@ use crate::{
     },
     cache_metadata::{self, UpstreamMetadata},
     cache_paths::CachePath,
-    cache_quota::{QuotaExceeded, QuotaReservation},
+    cache_quota::{CacheQuota, QuotaExceeded, QuotaReservation},
     client_info::ClientInfo,
     error::ErrorReport,
     fs_open::{CacheFile, RegularCacheFile},
     global_cache_quota, global_verify_throttle,
     humanfmt::HumanFmt,
+    index_parser::StreamedDigest,
     integrity::{self, CommitError, RenamePlan},
     mirror_health::{self, MirrorFault},
-    partial_file::{self, DownloadPath, DownloadTarget, PartialDownload, ResumeLog},
+    partial_file::{self, DownloadPath, DownloadTarget, PartialDownload, ResumeLog, TargetSetup},
     transfer_error::{CacheError, DownloadFailure, ReportedDownloadFailure},
     upstream_head::ContentLength,
     verify_throttle::VerifyThrottle,
@@ -112,11 +104,26 @@ fn conclude(
     )
 }
 
+/// Keep the step and its barrier in one future, in drop order. A step
+/// can own the upstream body or the cache writer. Drop it before the
+/// barrier releases its slot and wakes readers, even if nobody ever polls
+/// the future. Return the result before the barrier for the same reason
+/// if the caller drops the whole completed step.
+async fn run_step<B, T, E>(
+    (step, mut barrier): (impl AsyncFnOnce(&mut B) -> Result<T, DownloadFailure>, B),
+    fail: impl FnOnce(B, DownloadFailure) -> E,
+) -> Result<(T, B), E> {
+    match step(&mut barrier).await {
+        Ok(result) => Ok((result, barrier)),
+        Err(failure) => Err(fail(barrier, failure)),
+    }
+}
+
 /// What a download holds until nothing touches its file any more: the claim on
 /// the partial, the quota reservation and the registry entry. The cache writer
-/// shares the lease with the barrier ([`WriterLease`]), so a failed download
-/// stays registered until that writer has stopped touching the partial, and
-/// its readers learn of the failure at once: the status is the barrier's.
+/// shares the lease with the barrier ([`LeasedFile`]). A failed download
+/// stays registered until the writer stops touching the partial, even if
+/// the barrier has already ended the delivery.
 ///
 /// The fields drop in order: the claim ends before the entry is retired, so
 /// the next request can inspect the partial.
@@ -146,38 +153,20 @@ impl DownloadWriteLease {
     }
 }
 
-/// The cache writer's share of a [`DownloadWriteLease`], which every blocking
-/// write holds. There is one per download, minted with its barrier, and its
-/// return proves that no write is running.
+/// The only way a backend can hand the file back for commit or salvage.
+/// A failed or cancelled write cannot yield one. The lease identifies the
+/// download that wrote these bytes and travels with the descriptor.
 #[must_use]
-pub(crate) struct WriterLease(Arc<DownloadWriteLease>);
-
-impl WriterLease {
-    pub(crate) fn with_file(self, file: CacheFile) -> LeasedFile {
-        LeasedFile {
-            target: Some((file, self)),
-        }
-    }
-
-    /// Give the share back to the barrier holding `lease`, which owns the
-    /// lease alone from then on. The types cannot tell two downloads' writers
-    /// apart, and mixing them up would commit a partial that is still being
-    /// written.
-    fn give_back(self, lease: Arc<DownloadWriteLease>) -> DownloadWriteLease {
-        assert!(
-            Arc::ptr_eq(&self.0, &lease),
-            "a writer lease goes back to its own download"
-        );
-        drop(self);
-        Arc::into_inner(lease).expect("a download has one writer lease")
-    }
+pub(crate) struct DrainedFile {
+    file: std::fs::File,
+    digest: Option<StreamedDigest>,
+    lease: Arc<DownloadWriteLease>,
 }
 
 #[cfg(all(test, feature = "splice"))]
-impl WriterLease {
-    /// Tells whether any lease of the download is left.
-    pub(crate) fn downgrade(&self) -> std::sync::Weak<DownloadWriteLease> {
-        Arc::downgrade(&self.0)
+impl DrainedFile {
+    pub(crate) fn into_digest(self) -> Option<StreamedDigest> {
+        self.digest
     }
 }
 
@@ -185,7 +174,7 @@ impl WriterLease {
 /// Only a successful write returns them. Cancelling the await leaves the
 /// writer unable to append or commit, while rollback waits for the job.
 pub(crate) struct LeasedFile {
-    target: Option<(CacheFile, WriterLease)>,
+    target: Option<(CacheFile, Arc<DownloadWriteLease>)>,
 }
 
 impl LeasedFile {
@@ -201,8 +190,20 @@ impl LeasedFile {
         CacheError::invalid("write download cache file", "previous write did not finish")
     }
 
-    pub(crate) fn take(&mut self) -> Result<(CacheFile, WriterLease), CacheError> {
-        self.target.take().ok_or_else(Self::unfinished_write)
+    /// Hand back the descriptor once the backend has flushed its last
+    /// batch. No more writes or drains can follow.
+    pub(crate) fn drain(self, digest: Option<StreamedDigest>) -> Result<DrainedFile, CacheError> {
+        let (file, lease) = self.target.ok_or_else(Self::unfinished_write)?;
+        Ok(DrainedFile {
+            file: file.into_std(),
+            digest,
+            lease,
+        })
+    }
+
+    #[cfg(all(test, feature = "splice"))]
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<DownloadWriteLease> {
+        Arc::downgrade(&self.target.as_ref().expect("writer holds its lease").1)
     }
 
     pub(crate) async fn write<T: Send + 'static>(
@@ -210,7 +211,7 @@ impl LeasedFile {
         operation: &'static str,
         write: impl FnOnce(&std::fs::File) -> std::io::Result<T> + Send + 'static,
     ) -> Result<T, CacheError> {
-        let (file, lease) = self.take()?;
+        let (file, lease) = self.target.take().ok_or_else(Self::unfinished_write)?;
         let (file, lease, result) = tokio::task::spawn_blocking(move || {
             let file = file.into_std();
             let result = write(&file);
@@ -220,7 +221,7 @@ impl LeasedFile {
         .map_err(|err| CacheError::io("run download cache write", std::io::Error::other(err)))?;
         // A cancelled caller never sees this error. The download has
         // already failed, and rollback measures the bytes that landed.
-        let value = result.map_err(|err| CacheError::counted_io(operation, &lease.0.guard, err))?;
+        let value = result.map_err(|err| CacheError::counted_io(operation, &lease.guard, err))?;
         self.target = Some((file, lease));
         Ok(value)
     }
@@ -267,11 +268,23 @@ impl SalvagedPartial {
 /// Dropped without one (no commit, or a job the runtime never ran), it ends
 /// as `Cancelled`. Drop the lease before waking readers on cancellation.
 pub(crate) struct PendingCommit {
+    file: std::fs::File,
+    digest: Option<StreamedDigest>,
     lease: DownloadWriteLease,
     status: CommitStatusWriter,
 }
 
 impl PendingCommit {
+    /// The original writer, now exclusively held by the commit job.
+    pub(crate) const fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    /// Only a writer that hashed the entire file can supply a digest.
+    pub(crate) fn take_digest(&mut self) -> Option<StreamedDigest> {
+        self.digest.take()
+    }
+
     pub(crate) const fn path(&self) -> &DownloadPath {
         &self.lease.guard
     }
@@ -387,14 +400,11 @@ impl InitBarrier {
     /// Drive one fallible step of registered-download setup, handing the
     /// barrier back for the next step. A failure is concluded and published
     /// before this returns, and consumes the barrier.
-    pub(crate) async fn run<T>(
-        mut self,
+    pub(crate) fn run<T>(
+        self,
         step: impl AsyncFnOnce(&mut Self) -> Result<T, DownloadFailure>,
-    ) -> Result<(Self, T), ReportedDownloadFailure> {
-        match step(&mut self).await {
-            Ok(result) => Ok((self, result)),
-            Err(failure) => Err(self.fail(failure)),
-        }
+    ) -> impl Future<Output = Result<(T, Self), ReportedDownloadFailure>> {
+        run_step((step, self), Self::fail)
     }
 
     /// Claim and inspect what an earlier attempt left of this file, for the
@@ -415,71 +425,34 @@ impl InitBarrier {
         &self.partial
     }
 
-    /// Reserve the quota for a file of `total` bytes, a resumed prefix
-    /// included, that replaces a cached copy of `prev_file_size`.
+    /// Reserve the total size, including a resumed prefix. On refusal,
+    /// settle the entry and return the same answer the joiners receive.
     pub(crate) async fn reserve(
-        &self,
+        self,
         client: &ClientInfo,
         total: ContentLength,
         prev_file_size: u64,
-    ) -> Result<QuotaReservation, QuotaExceeded> {
-        let cache_name = &self.registration.key().cache_name;
-        let partial = self.partial.reserved_partial();
-        global_cache_quota()
-            .acquire(client, total, prev_file_size, partial, cache_name)
+    ) -> Result<ReservedDownload, (Settled, Declined)> {
+        self.reserve_from(global_cache_quota(), client, total, prev_file_size)
             .await
     }
 
-    /// Start the download: joiners share the file's read handle, and the
-    /// caller receives the matching [`LeasedFile`] for its cache writes.
-    ///
-    /// `open` turns the partial into that file
-    /// ([`PartialDownload::into_target`]), along with whatever else may fail
-    /// before the download starts. On a failure all that `open` owns is dropped
-    /// before the slot is freed, so hyper hands it the upstream's body.
-    pub(crate) async fn download<T>(
-        mut self,
-        reservation: QuotaReservation,
-        content_length: ContentLength,
-        meta: Arc<UpstreamMetadata>,
-        open: impl AsyncFnOnce(PartialDownload) -> Result<(DownloadTarget, T), DownloadFailure>,
-    ) -> Result<(Settled, DownloadBarrier, LeasedFile, T), ReportedDownloadFailure> {
-        let partial = std::mem::replace(&mut self.partial, PartialDownload::Scratch);
-        let (target, opened) = match open(partial).await {
-            Ok(opened) => opened,
-            Err(failure) => {
-                drop(reservation);
-                return Err(self.fail(failure));
-            }
-        };
-        let DownloadTarget {
-            writer: file,
-            reader,
-            guard,
-        } = target;
-        let Self {
-            slot,
-            partial: _,
-            registration,
-            resource_kind,
-            raw_uri_path,
-        } = self;
-        let (settled, entry, status) =
-            registration.start_download(reader, CachePath::clone(&guard), content_length, meta);
-        let lease = Arc::new(DownloadWriteLease {
-            guard,
-            reservation,
-            entry,
-        });
-        let writer = WriterLease(Arc::clone(&lease)).with_file(file);
-        let download = DownloadBarrier {
-            transfer: Transfer { slot, lease },
-            status,
-            resource_kind,
-            raw_uri_path,
-            bytes_until_ping: 0,
-        };
-        Ok((settled, download, writer, opened))
+    async fn reserve_from(
+        self,
+        quota: &CacheQuota,
+        client: &ClientInfo,
+        total: ContentLength,
+        prev_file_size: u64,
+    ) -> Result<ReservedDownload, (Settled, Declined)> {
+        let cache_name = &self.registration.key().cache_name;
+        let partial = self.partial.reserved_partial();
+        match quota
+            .acquire(client, total, prev_file_size, partial, cache_name)
+            .await
+        {
+            Ok(reservation) => Ok(ReservedDownload::new(self, reservation, total)),
+            Err(QuotaExceeded) => Err(self.decline(Declined::QuotaExceeded)),
+        }
     }
 
     fn fail(self, failure: DownloadFailure) -> ReportedDownloadFailure {
@@ -516,8 +489,8 @@ impl InitBarrier {
     /// End the entry without a download: the upstream answered with nothing
     /// to cache, or this proxy refused to fetch it. Joiners answer from
     /// `why` what the originator answered.
-    pub(crate) fn decline(self, why: Declined) -> Settled {
-        self.end_setup().decline(why)
+    pub(crate) fn decline(self, why: Declined) -> (Settled, Declined) {
+        (self.end_setup().decline(why), why)
     }
 
     /// Release the slot and the partial before the registration retires
@@ -547,6 +520,134 @@ impl fmt::Debug for InitBarrier {
     }
 }
 
+/// Keep the total and its reservation with the partial they account for.
+/// The reservation can also hold a partial claim, so drop it before the
+/// init barrier retires the entry.
+#[must_use]
+pub(crate) struct ReservedDownload {
+    reservation: Arc<QuotaReservation>,
+    init: InitBarrier,
+    total: ContentLength,
+}
+
+/// The backend's inspection result can include the upstream body.
+/// Drop it and the writer before the barrier releases its slot and wakes
+/// readers if the caller abandons this whole result.
+#[must_use]
+pub(crate) struct StartedDownload<T> {
+    pub(crate) settled: Settled,
+    pub(crate) inspected: T,
+    pub(crate) writer: LeasedFile,
+    pub(crate) barrier: DownloadBarrier,
+}
+
+impl ReservedDownload {
+    fn new(init: InitBarrier, reservation: QuotaReservation, total: ContentLength) -> Self {
+        Self {
+            reservation: Arc::new(reservation),
+            init,
+            total,
+        }
+    }
+
+    /// Tests with an already open file supply its existing reservation.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        init: InitBarrier,
+        reservation: QuotaReservation,
+        total: ContentLength,
+        target: DownloadTarget,
+    ) -> (DownloadBarrier, LeasedFile) {
+        let reserved = Self::new(init, reservation, total);
+        let started = reserved.start(target, Arc::default(), ());
+        (started.barrier, started.writer)
+    }
+
+    /// Open the registered file and settle its validators once for both
+    /// the file and its joiners. Let the backend inspect it before publishing
+    /// it. Hyper hands the upstream body to `inspect` so even an open that
+    /// fails or is cancelled drops the body before releasing the slot.
+    pub(crate) fn download<T>(
+        self,
+        upstream: UpstreamMetadata,
+        inspect: impl FnOnce(&DownloadTarget, &UpstreamMetadata) -> Result<T, DownloadFailure>,
+    ) -> impl Future<Output = Result<StartedDownload<T>, ReportedDownloadFailure>> {
+        let open = async move |reserved: &mut Self| {
+            let partial = std::mem::replace(&mut reserved.init.partial, PartialDownload::Scratch);
+            let metadata = partial.target_metadata(upstream, reserved.total);
+            let validators = Arc::clone(&metadata.validators);
+            let setup = TargetSetup {
+                metadata,
+                reservation: Arc::clone(&reserved.reservation),
+                entry: reserved.init.registration.hold_entry(),
+            };
+            let filename = std::path::Path::new(&reserved.init.registration.key().cache_name);
+            assert!(
+                filename.is_relative(),
+                "path construction must not contain absolute components"
+            );
+            let target = partial.into_target(filename, Some(setup)).await?;
+            let inspected = inspect(&target, &validators)?;
+            Ok((target, validators, inspected))
+        };
+        let opening = run_step((open, self), Self::fail);
+        async move {
+            let ((target, validators, inspected), reserved) = opening.await?;
+            Ok(reserved.start(target, validators, inspected))
+        }
+    }
+
+    fn fail(self, failure: DownloadFailure) -> ReportedDownloadFailure {
+        drop(self.reservation);
+        self.init.fail(failure)
+    }
+
+    fn start<T>(
+        self,
+        target: DownloadTarget,
+        validators: Arc<UpstreamMetadata>,
+        inspected: T,
+    ) -> StartedDownload<T> {
+        let DownloadTarget {
+            writer: file,
+            reader,
+            guard,
+        } = target;
+        let reservation =
+            Arc::into_inner(self.reservation).expect("the file open returned its reservation");
+        let (settled, entry, status) = self.init.registration.start_download(
+            reader,
+            CachePath::clone(&guard),
+            self.total,
+            validators,
+        );
+        let lease = Arc::new(DownloadWriteLease {
+            guard,
+            reservation,
+            entry,
+        });
+        let writer = LeasedFile {
+            target: Some((file, Arc::clone(&lease))),
+        };
+        let download = DownloadBarrier {
+            transfer: Transfer {
+                slot: self.init.slot,
+                lease,
+            },
+            status,
+            resource_kind: self.init.resource_kind,
+            raw_uri_path: self.init.raw_uri_path,
+            bytes_until_ping: 0,
+        };
+        StartedDownload {
+            settled,
+            inspected,
+            writer,
+            barrier: download,
+        }
+    }
+}
+
 /// Held while receiving bytes and while draining a failed download. Both
 /// commit and salvage need the drained writer, with its upstream slot freed.
 struct Transfer {
@@ -560,9 +661,17 @@ impl Transfer {
         self.lease.entry.key()
     }
 
-    fn drained(self, writer: WriterLease) -> DownloadWriteLease {
+    /// Only the writer and the barrier hold this lease. The types cannot
+    /// distinguish writers of different downloads, so check their identity
+    /// before giving the barrier exclusive access to the partial.
+    fn drained(self, writer: Arc<DownloadWriteLease>) -> DownloadWriteLease {
         drop(self.slot);
-        writer.give_back(self.lease)
+        assert!(
+            Arc::ptr_eq(&writer, &self.lease),
+            "a writer lease goes back to its own download"
+        );
+        drop(writer);
+        Arc::into_inner(self.lease).expect("a download has one writer lease")
     }
 }
 
@@ -611,29 +720,40 @@ impl DownloadBarrier {
     /// A worker failure is concluded before this returns, and the barrier
     /// becomes the [`FailedDownload`] that publishes it. `consequence` is
     /// what the caller does once this returns; it ends the reported line.
-    pub(crate) async fn run<T>(
-        mut self,
+    pub(crate) fn run<T>(
+        self,
         consequence: Consequence,
         worker: impl AsyncFnOnce(&mut Self) -> Result<T, DownloadFailure>,
-    ) -> Result<(Self, T), FailedDownload> {
-        match worker(&mut self).await {
-            Ok(result) => Ok((self, result)),
-            Err(failure) => {
-                let reported = conclude(failure, self.transfer.key().as_ref(), consequence);
-                Err(FailedDownload {
-                    transfer: self.transfer,
-                    abort: self.status.failed(&reported),
-                    reported,
-                })
+    ) -> impl Future<Output = Result<(T, Self), FailedDownload>> {
+        run_step((worker, self), move |barrier, failure| {
+            let reported = conclude(failure, barrier.transfer.key().as_ref(), consequence);
+            FailedDownload {
+                transfer: barrier.transfer,
+                abort: barrier.status.failed(&reported),
+                reported,
             }
+        })
+    }
+
+    /// The last batch can still fail. Keep the upstream slot and the file
+    /// in `Download` until the writer has returned its descriptor and lease.
+    /// A failed final write has nothing left to salvage.
+    pub(crate) fn begin_rename(
+        self,
+        drain: impl Future<Output = Result<DrainedFile, DownloadFailure>>,
+    ) -> impl Future<Output = Result<RenameBarrier, ReportedDownloadFailure>> {
+        let finishing = self.run(Consequence::Abandon, async |_barrier| drain.await);
+        async move {
+            let (drained, barrier) = finishing.await.map_err(FailedDownload::into_reported)?;
+            Ok(barrier.into_rename(drained))
         }
     }
 
-    /// `writer` is this download's own, back from the drained cache writer.
-    pub(crate) fn begin_rename(self, writer: WriterLease) -> RenameBarrier {
-        let lease = self.transfer.drained(writer);
+    fn into_rename(self, drained: DrainedFile) -> RenameBarrier {
         let download = PendingCommit {
-            lease,
+            file: drained.file,
+            digest: drained.digest,
+            lease: self.transfer.drained(drained.lease),
             status: self.status.begin_verify(),
         };
         RenameBarrier {
@@ -684,36 +804,41 @@ impl FailedDownload {
     /// the slot, the unused quota and the readers, and only then sync a kept
     /// partial. A cache write failure skips salvage and leaves the prior sync
     /// marker in place.
-    pub(crate) async fn salvage(
+    pub(crate) fn salvage(
         self,
-        drain: impl Future<Output = Result<(std::fs::File, WriterLease), DownloadFailure>>,
-    ) -> ReportedDownloadFailure {
-        if matches!(self.failure(), DownloadFailure::Cache(_)) {
-            // Current writes lose their lease on error. Keep this order
-            // even for a writer that passes its lease into the drain.
-            drop(drain);
-            return self.into_reported();
-        }
-        let (file, writer) = match drain.await {
-            Ok(drained) => drained,
-            Err(err) => {
-                error!(
-                    "Failed to salvage download {} from mirror {}; the next request will check the partial's last synced length:  {}",
-                    self.transfer.key().cache_name,
-                    self.transfer.key().mirror,
-                    ErrorReport(&err)
-                );
-                return self.into_reported();
+        drain: impl Future<Output = Result<DrainedFile, DownloadFailure>>,
+    ) -> impl Future<Output = ReportedDownloadFailure> {
+        // As in run_step, an unpolled drain must give up its writer first.
+        let pending = (drain, self);
+        async move {
+            let (drain, failed) = pending;
+            if matches!(failed.failure(), DownloadFailure::Cache(_)) {
+                // Current writes lose their lease on error. Keep this order
+                // even for a writer that passes its lease into the drain.
+                drop(drain);
+                return failed.into_reported();
             }
-        };
-        let salvaged = self.transfer.drained(writer).salvage();
-        // Until the sync ends, the entry keeps a retry off the partial.
-        // Readers do not wait for that.
-        drop(self.abort);
-        if let Some(partial) = salvaged {
-            partial.sync_for_resume(file);
+            let drained = match drain.await {
+                Ok(drained) => drained,
+                Err(err) => {
+                    error!(
+                        "Failed to salvage download {} from mirror {}; the next request will check the partial's last synced length:  {}",
+                        failed.transfer.key().cache_name,
+                        failed.transfer.key().mirror,
+                        ErrorReport(&err)
+                    );
+                    return failed.into_reported();
+                }
+            };
+            let salvaged = failed.transfer.drained(drained.lease).salvage();
+            // Until the sync ends, the entry keeps a retry off the partial.
+            // Readers do not wait for that.
+            drop(failed.abort);
+            if let Some(partial) = salvaged {
+                partial.sync_for_resume(drained.file);
+            }
+            failed.reported
         }
-        self.reported
     }
 
     /// Publish the failure now and hand its proof on.
@@ -764,16 +889,10 @@ impl RenameBarrier {
     /// and on a filesystem without xattrs the store is the validators' only
     /// carrier.
     ///
-    /// `finished` must be idle (every write flushed). On success the
-    /// partial's guard is defused, on a checksum mismatch or a failed flush
-    /// the file is unlinked, and on a transient verify/rename failure the
-    /// guard's `OnDrop::Keep` keeps it for resumption. Every failure is logged and
-    /// counted by the job.
-    pub(crate) async fn commit(
-        self,
-        finished: integrity::FinishedCacheFile,
-        dest_path: CachePath,
-    ) -> Result<(), CommitError> {
+    /// Success defuses the path guard. A checksum mismatch or a failed flush
+    /// unlinks the file. A transient verify or rename failure leaves a partial
+    /// for resumption. The job logs and counts every failure.
+    pub(crate) async fn commit(self, dest_path: CachePath) -> Result<(), CommitError> {
         let Self {
             download,
             resource_kind,
@@ -785,7 +904,7 @@ impl RenameBarrier {
             key: Arc::clone(download.key()),
             raw_uri_path,
         };
-        integrity::verify_and_rename(&plan, finished, download).await
+        integrity::verify_and_rename(&plan, download).await
     }
 }
 
@@ -798,7 +917,6 @@ mod tests {
             PublishedFile,
         },
         cache_layout::CacheLayout,
-        cache_quota::CacheQuota,
         config::WireHost,
         deb_mirror::{Mirror, MirrorKind},
         metrics,
@@ -942,7 +1060,7 @@ mod tests {
             let reported = failed
                 .salvage(async {
                     ran = true;
-                    Ok((tempfile::tempfile().unwrap(), writer))
+                    Ok(writer)
                 })
                 .await;
             // Publishing the primary failure counts it once.
@@ -996,10 +1114,16 @@ mod tests {
             let (guard, reserved) = kept_partial(&path, &quota, adopted);
             let key = key("syncing.deb");
             let details = details_for(&key);
-            let (active, barrier, lease) =
-                download_barrier(&details, guard, &quota, Some(reserved)).await;
+            let target = DownloadTarget::new(file, guard).unwrap();
+            let (active, barrier, mut writer) =
+                download_barrier(&details, target, &quota, Some(reserved)).await;
             assert_eq!(quota.current_size(), 1024 * 1024);
-            file.write_all(appended).unwrap();
+            writer
+                .write("write test partial", move |mut file| {
+                    file.write_all(appended)
+                })
+                .await
+                .unwrap();
             let status = barrier.status();
             let failed = barrier
                 .run(Consequence::Abandon, async |_barrier| {
@@ -1010,7 +1134,7 @@ mod tests {
 
             let resume = pause_blocking_pool(&runtime);
             let reported = failed
-                .salvage(async { Ok((file, lease)) })
+                .salvage(async { Ok(writer.drain(None)?) })
                 .now_or_never()
                 .expect("the download ends while the sync is queued");
             assert_eq!(active.upstream_slots(), 0);
@@ -1177,14 +1301,14 @@ mod tests {
         let origination = active.originate_uncapped(key.as_ref());
         let status = origination.registration.reader();
         let barrier = InitBarrier::new(origination, &details_for(key), "/debian/pool/test.deb");
-        let _settled = barrier.decline(why);
+        let (_settled, _) = barrier.decline(why);
         status
     }
 
     async fn downloading(
         active: &ActiveDownloads,
         key: &CacheEntryKey,
-    ) -> (DownloadBarrier, WriterLease) {
+    ) -> (DownloadBarrier, DrainedFile) {
         downloading_into(active, key, partial_guard()).await
     }
 
@@ -1192,27 +1316,21 @@ mod tests {
         active: &ActiveDownloads,
         key: &CacheEntryKey,
         guard: DownloadPath,
-    ) -> (DownloadBarrier, WriterLease) {
+    ) -> (DownloadBarrier, DrainedFile) {
         let details = details_for(key);
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
-        let quota = CacheQuota::new(0, None)
-            .acquire(&details.client, length, 0, None, &key.cache_name)
-            .await
-            .expect("unlimited quota");
         let init = InitBarrier::new(
             active.originate_uncapped(key.as_ref()),
             &details,
             "/debian/pool/test.deb",
         );
-        let meta = Arc::new(UpstreamMetadata::default());
-        let (_settled, barrier, mut file, ()) = init
-            .download(quota, length, meta, async |_partial| {
-                Ok((download_target(guard), ()))
-            })
+        let started = init
+            .reserve_from(&CacheQuota::new(0, None), &details.client, length, 0)
             .await
-            .expect("the file opens");
-        let (_, writer) = file.take().unwrap();
-        (barrier, writer)
+            .expect("unlimited quota")
+            .start(download_target(guard), Arc::default(), ());
+        let writer = started.writer.drain(None).unwrap();
+        (started.barrier, writer)
     }
 
     #[tokio::test]
@@ -1221,19 +1339,86 @@ mod tests {
 
         let partial = tempfile::NamedTempFile::new().unwrap();
         let path = CachePath::from(partial.path());
-        let (guard, _) = crate::test_support::kept_partial(&path, &CacheQuota::new(0, None), 0);
-        let active = ActiveDownloads::new();
-        let (_barrier, lease) = downloading_into(&active, &key("readonly.deb"), guard).await;
-        let mut target = lease.with_file(CacheFile::open_read_inline(&path).unwrap());
+        let quota = CacheQuota::new(0, None);
+        let (guard, reserved) = crate::test_support::kept_partial(&path, &quota, 0);
+        let readonly = DownloadTarget::new(std::fs::File::open(&path).unwrap(), guard).unwrap();
+        let (active, barrier, mut target) = crate::test_support::download_barrier(
+            &details_for(&key("readonly.deb")),
+            readonly,
+            &quota,
+            Some(reserved),
+        )
+        .await;
         let before = metrics::CACHE_IO_FAILURE.get();
-        let error = target
-            .write("write test partial", |mut file| file.write_all(b"body"))
+        let status = barrier.status();
+        let failure = barrier
+            .begin_rename(async move {
+                let error = target
+                    .write("write test partial", |mut file| file.write_all(b"body"))
+                    .await
+                    .expect_err("the descriptor is read-only");
+                assert!(target.drain(None).is_err(), "a failed write cannot commit");
+                Err(error.into())
+            })
             .await
-            .expect_err("the descriptor is read-only");
-        let report = ErrorReport(&error).to_string();
+            .err()
+            .expect("the last write failed");
+        let report = ErrorReport(failure.failure()).to_string();
         assert!(report.contains(&path.to_string()), "{report}");
-        assert!(target.take().is_err(), "a failed write cannot commit");
+        assert!(matches!(status.snapshot(),
+            ActiveDownloadStatus::Aborted(AbortReason::Failed(actual))
+                if Arc::ptr_eq(&actual, &failure.shared())));
         assert_eq!(metrics::CACHE_IO_FAILURE.get(), before + 1);
+        assert_eq!((active.len(), active.upstream_slots()), (0, 0));
+    }
+
+    #[test]
+    fn verification_waits_for_the_last_write_and_keeps_its_descriptor() {
+        use crate::test_support::{download_barrier, kept_partial, pause_blocking_pool};
+        use std::{io::Write as _, os::unix::fs::MetadataExt as _};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let partial = tempfile::NamedTempFile::new().unwrap();
+            let path = CachePath::from(partial.path());
+            let quota = CacheQuota::new(0, None);
+            let (guard, reserved) = kept_partial(&path, &quota, 0);
+            let file = partial.reopen().unwrap();
+            let inode = file.metadata().unwrap().ino();
+            let target = DownloadTarget::new(file, guard).unwrap();
+            let details = details_for(&key("last-write.deb"));
+            let (active, barrier, mut writer) =
+                download_barrier(&details, target, &quota, Some(reserved)).await;
+            let mut reader = barrier.status();
+            let resume = pause_blocking_pool(&runtime);
+            let mut rename = Box::pin(barrier.begin_rename(async move {
+                writer
+                    .write("write test partial", |mut file| file.write_all(b"tail"))
+                    .await?;
+                Ok(writer.drain(None)?)
+            }));
+            assert!(rename.as_mut().now_or_never().is_none());
+            assert!(reader.progress().now_or_never().is_none());
+            assert_eq!(active.upstream_slots(), 1);
+            assert!(is_claimed(&path));
+            resume.send(()).unwrap();
+
+            let rename = rename.await.unwrap();
+            let meta = rename.download.file().metadata().unwrap();
+            assert_eq!((meta.ino(), meta.len()), (inode, 4));
+            assert!(matches!(
+                reader.progress().now_or_never(),
+                Some(Some(Ok(())))
+            ));
+            assert_eq!((active.len(), active.upstream_slots()), (1, 0));
+            assert!(is_claimed(&path));
+            drop(rename);
+            assert!(!is_claimed(&path));
+            assert_eq!(active.len(), 0);
+        });
     }
 
     #[tokio::test]
@@ -1265,40 +1450,37 @@ mod tests {
         crate::transfer_error::InternalError::invalid("pipe", "broken").into()
     }
 
-    /// Originate `key` with a kept partial at the returned path, and reserve
-    /// the quota for it.
-    async fn holding_partial(
+    fn holding_partial(
         active: &ActiveDownloads,
         key: &CacheEntryKey,
-    ) -> (InitBarrier, QuotaReservation, CachePath) {
-        let details = details_for(key);
+        path: &CachePath,
+    ) -> InitBarrier {
         let mut barrier = InitBarrier::new(
             active.originate_uncapped(key.as_ref()),
-            &details,
+            &details_for(key),
             "/test.deb",
         );
-        let guard = partial_guard();
-        let path = CachePath::clone(&guard);
-        barrier.partial = PartialDownload::Fresh(guard);
-        let reservation = CacheQuota::new(0, None)
-            .acquire(
-                &details.client,
-                ContentLength::Exact(crate::nonzero!(1024)),
-                0,
-                barrier.partial().reserved_partial(),
-                &key.cache_name,
-            )
-            .await
-            .expect("unlimited quota");
-        (barrier, reservation, path)
+        barrier.partial = PartialDownload::Fresh(DownloadPath::keeping(
+            PartialClaim::for_entry(path.clone(), barrier.registration.hold_entry()).unwrap(),
+            CacheQuota::new(0, None),
+        ));
+        barrier
     }
 
-    /// [`PartialDownload::into_target`] without the file system.
-    fn open_fresh(partial: PartialDownload) -> Result<DownloadTarget, DownloadFailure> {
-        match partial {
-            PartialDownload::Fresh(guard) => Ok(download_target(guard)),
-            PartialDownload::Scratch | PartialDownload::Resumable(_) => Err(broken_pipe()),
-        }
+    async fn reserved_partial(
+        active: &ActiveDownloads,
+        key: &CacheEntryKey,
+        path: &CachePath,
+    ) -> ReservedDownload {
+        holding_partial(active, key, path)
+            .reserve_from(
+                &CacheQuota::new(0, None),
+                &details_for(key).client,
+                ContentLength::Exact(crate::nonzero!(1024)),
+                0,
+            )
+            .await
+            .expect("unlimited quota")
     }
 
     /// The next originator must neither be refused for the slot of the download
@@ -1309,69 +1491,134 @@ mod tests {
 
         let active = ActiveDownloads::new();
         let key = key("retried.deb");
-        let assert_freed = |path: &CachePath, end: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CachePath::from(dir.path().join("retried.partial"));
+        let assert_freed = |end: &str| {
             let retired = active.take_retirement().expect(end);
             assert_eq!(retired.upstream_slots, 0, "{end}");
-            assert!(!retired.claimed_partials.contains(path), "{end}");
+            assert!(!retired.claimed_partials.contains(&path), "{end}");
         };
 
         let init_ends: [End<InitBarrier>; 3] = [
             ("init dropped", drop),
             ("init declined", |barrier| {
-                let _settled = barrier.decline(THROTTLED);
+                let (_settled, _) = barrier.decline(THROTTLED);
             }),
             ("init failed", |barrier| drop(barrier.fail(broken_pipe()))),
         ];
         for (name, end) in init_ends {
-            let (barrier, reservation, path) = holding_partial(&active, &key).await;
-            drop(reservation);
+            let barrier = holding_partial(&active, &key, &path);
             assert!(is_claimed(&path), "{name}");
             end(barrier);
-            assert_freed(&path, name);
+            assert_freed(name);
         }
 
-        let download_ends: [End<(DownloadBarrier, WriterLease)>; 2] = [
+        let barrier = holding_partial(&active, &key, &path);
+        let status = barrier.registration.reader();
+        let refused = barrier
+            .reserve_from(
+                &CacheQuota::new(0, Some(crate::nonzero!(1))),
+                &details_for(&key).client,
+                ContentLength::Exact(crate::nonzero!(1024)),
+                0,
+            )
+            .await;
+        assert!(matches!(refused, Err((_, Declined::QuotaExceeded))));
+        assert!(matches!(
+            status.snapshot(),
+            ActiveDownloadStatus::Aborted(AbortReason::Declined(Declined::QuotaExceeded))
+        ));
+        assert_freed("quota refused");
+
+        let reserved = reserved_partial(&active, &key, &path).await;
+        drop(reserved);
+        assert_freed("reservation dropped");
+
+        let download_ends: [End<(DownloadBarrier, DrainedFile)>; 2] = [
             ("download dropped", drop),
             ("commit dropped", |(barrier, writer)| {
-                drop(barrier.begin_rename(writer));
+                drop(barrier.into_rename(writer));
             }),
         ];
-        let length = ContentLength::Exact(crate::nonzero!(1024));
-        let meta = Arc::new(UpstreamMetadata::default());
         for (name, end) in download_ends {
-            let (barrier, reservation, path) = holding_partial(&active, &key).await;
-            let (_settled, barrier, mut file, ()) = barrier
-                .download(reservation, length, Arc::clone(&meta), async |partial| {
-                    Ok((open_fresh(partial)?, ()))
-                })
+            let barrier = reserved_partial(&active, &key, &path).await;
+            let started = barrier
+                .download(UpstreamMetadata::default(), |_, _| Ok(()))
                 .await
                 .expect(name);
             assert!(is_claimed(&path), "{name}");
-            let (_file, writer) = file.take().unwrap();
-            end((barrier, writer));
-            assert_freed(&path, name);
+            let writer = started.writer.drain(None).unwrap();
+            end((started.barrier, writer));
+            assert_freed(name);
         }
 
-        let (barrier, reservation, path) = holding_partial(&active, &key).await;
+        let barrier = reserved_partial(&active, &key, &path).await;
         let failed = barrier
-            .download(reservation, length, Arc::clone(&meta), async |_partial| {
-                Err::<(DownloadTarget, ()), _>(broken_pipe())
+            .download(UpstreamMetadata::default(), |_, _| {
+                Err::<(), _>(broken_pipe())
             })
             .await;
         assert!(failed.is_err());
-        assert_freed(&path, "open failed");
+        assert_freed("open failed");
 
-        let (barrier, reservation, path) = holding_partial(&active, &key).await;
-        let opening = barrier.download(reservation, length, meta, async |_partial| {
-            std::future::pending::<Result<(DownloadTarget, ()), _>>().await
+        let barrier = reserved_partial(&active, &key, &path).await;
+        drop(barrier.download(UpstreamMetadata::default(), |_, _| Ok(())));
+        assert_freed("open never polled");
+    }
+
+    #[test]
+    fn a_cancelled_open_holds_the_entry_and_quota_until_its_job_finishes() {
+        use crate::test_support::pause_blocking_pool;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let active = ActiveDownloads::new();
+            let key = key("queued.deb");
+            let quota = CacheQuota::new(0, None);
+            let dir = tempfile::tempdir().unwrap();
+            let path = CachePath::from(dir.path().join("queued.partial"));
+            for queued in [true, false] {
+                let init = holding_partial(&active, &key, &path);
+                let status = init.registration.reader();
+                let length = ContentLength::Exact(crate::nonzero!(8192));
+                let reserved = init
+                    .reserve_from(&quota, &details_for(&key).client, length, 0)
+                    .await
+                    .unwrap();
+                let mut resume = Some(pause_blocking_pool(&runtime));
+                let mut opening =
+                    Box::pin(reserved.download(UpstreamMetadata::default(), |_, _| Ok(())));
+                assert!(opening.as_mut().now_or_never().is_none());
+                if !queued {
+                    // The file is ready, but the caller has yet to collect it.
+                    drop(resume.take());
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                }
+                let seen = at_wake(&active, status.clone(), || drop(opening));
+                assert!(is_cancelled(&status));
+                assert_eq!(seen, [(true, 0, usize::from(queued))]);
+                if queued {
+                    assert!(is_claimed(&path));
+                    assert!(active.is_registered(key.as_ref(), &status));
+                    assert_eq!(quota.current_size(), 8192);
+                    drop(resume);
+                    tokio::task::spawn_blocking(|| ()).await.unwrap();
+                }
+                assert!(path.exists());
+                let retired = active.take_retirement().expect("job released the entry");
+                assert_eq!(retired.upstream_slots, 0);
+                assert!(!retired.claimed_partials.contains(&path));
+                assert_eq!(quota.current_size(), 0);
+                assert_eq!(active.len(), 0);
+            }
         });
-        assert!(opening.now_or_never().is_none());
-        assert_freed(&path, "open cancelled");
     }
 
     /// A step may own the upstream's body, whose connection the slot counts.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_failed_step_drops_what_it_owns_before_the_slot_is_freed() {
+    async fn a_step_drops_the_upstream_body_before_freeing_its_slot() {
         struct Body<'a>(&'a ActiveDownloads, &'a parking_lot::Mutex<Vec<usize>>);
         impl Drop for Body<'_> {
             fn drop(&mut self) {
@@ -1383,28 +1630,60 @@ mod tests {
         let key = key("unopened.deb");
         let at_drop = parking_lot::Mutex::new(Vec::new());
 
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("file");
+        std::fs::write(&blocker, []).unwrap();
+        let path = CachePath::from(blocker.join("unopened.partial"));
         let body = Body(&active, &at_drop);
-        let (barrier, reservation, _) = holding_partial(&active, &key).await;
-        let length = ContentLength::Exact(crate::nonzero!(1024));
-        let meta = Arc::new(UpstreamMetadata::default());
+        let barrier = reserved_partial(&active, &key, &path).await;
         let failed = barrier
-            .download(reservation, length, meta, async |_partial| {
-                Ok((open_fresh(PartialDownload::Scratch)?, body))
-            })
+            .download(UpstreamMetadata::default(), |_, _| Ok(body))
             .await;
         assert!(failed.is_err());
 
         let body = Body(&active, &at_drop);
-        let (barrier, ..) = holding_partial(&active, &key).await;
+        let barrier = reserved_partial(&active, &key, &path).await;
+        drop(barrier.download(UpstreamMetadata::default(), |_, _| Ok(body)));
+
+        let body = Body(&active, &at_drop);
+        let barrier = holding_partial(&active, &key, &path);
         let failed = barrier
-            .run(async |_barrier| {
-                open_fresh(PartialDownload::Scratch)?;
-                Ok(body)
-            })
+            .run(async |_barrier| Err::<(), _>(broken_pipe()).map(|()| body))
             .await;
         assert!(failed.is_err());
 
-        assert_eq!(*at_drop.lock(), [1, 1]);
+        let body = Body(&active, &at_drop);
+        let barrier = holding_partial(&active, &key, &path);
+        drop(barrier.run(async |_barrier| Ok(body)));
+        let body = Body(&active, &at_drop);
+        let (barrier, writer) = downloading(&active, &key).await;
+        drop(barrier.run(Consequence::Abandon, async |_barrier| Ok(body)));
+        drop(writer);
+
+        // The caller can also discard a completed step without taking it apart.
+        let body = Body(&active, &at_drop);
+        let barrier = holding_partial(&active, &key, &path);
+        drop(barrier.run(async |_barrier| Ok(body)).await.unwrap());
+        let body = Body(&active, &at_drop);
+        let (barrier, writer) = downloading(&active, &key).await;
+        drop(
+            barrier
+                .run(Consequence::Abandon, async |_barrier| Ok(body))
+                .await
+                .unwrap(),
+        );
+        drop(writer);
+
+        let body = Body(&active, &at_drop);
+        let path = CachePath::from(dir.path().join("opened.partial"));
+        let barrier = reserved_partial(&active, &key, &path).await;
+        let started = barrier
+            .download(UpstreamMetadata::default(), |_, _| Ok(body))
+            .await
+            .unwrap();
+        let seen = at_wake(&active, started.barrier.status(), || drop(started));
+        assert_eq!(*at_drop.lock(), [1; 8]);
+        assert_eq!(seen, [(true, 0, 0)]);
         assert_eq!(active.upstream_slots(), 0);
     }
 
@@ -1441,6 +1720,23 @@ mod tests {
         seen.lock().clone()
     }
 
+    #[tokio::test]
+    async fn cancelling_an_unpolled_salvage_releases_the_writer_before_waking_readers() {
+        let active = ActiveDownloads::new();
+        let (barrier, writer) = downloading(&active, &key("unpolled.deb")).await;
+        let status = barrier.status();
+        let failed = barrier
+            .run(Consequence::Abandon, async |_barrier| {
+                Err::<(), _>(broken_pipe())
+            })
+            .await
+            .unwrap_err();
+        let seen = at_wake(&active, status, || {
+            drop(failed.salvage(async move { Ok(writer) }));
+        });
+        assert_eq!(seen, [(true, 0, 0)]);
+    }
+
     /// A skipped drain can still own the writer. Once a cache failure wakes
     /// the reader, a retry should be able to take the partial immediately.
     #[tokio::test]
@@ -1455,8 +1751,7 @@ mod tests {
             .await
             .unwrap_err();
         let seen = at_wake(&active, status, || {
-            let salvage =
-                failed.salvage(async move { Ok((tempfile::tempfile().unwrap(), writer)) });
+            let salvage = failed.salvage(async move { Ok(writer) });
             assert!(salvage.now_or_never().is_some());
         });
         assert_eq!(seen, [(true, 0, 0)]);
@@ -1491,11 +1786,14 @@ mod tests {
     /// or the commit still needs it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_end_of_a_download_wakes_its_readers_once_it_can_be_retried() {
-        type End = (&'static str, usize, fn(DownloadBarrier, WriterLease));
+        type End = (&'static str, usize, fn(DownloadBarrier, DrainedFile));
 
-        let ends: [End; 3] = [
+        let ends: [End; 4] = [
+            ("commit never polled", 0, |barrier, writer| {
+                drop(barrier.begin_rename(async move { Ok(writer) }));
+            }),
             ("commit begun", 1, |barrier, writer| {
-                drop(barrier.begin_rename(writer));
+                drop(barrier.into_rename(writer));
             }),
             ("dropped during a write", 1, |barrier, _writer| {
                 drop(barrier);
@@ -1527,9 +1825,8 @@ mod tests {
                 })
                 .await
                 .unwrap_err();
-            let file = tempfile::tempfile().unwrap();
             let seen = at_wake(&active, status, || {
-                let salvage = failed.salvage(async { Ok((file, writer)) });
+                let salvage = failed.salvage(async { Ok(writer) });
                 assert!(salvage.now_or_never().is_some());
             });
             assert_eq!(seen, [(true, 0, entries)], "salvaged {name}");
@@ -1550,7 +1847,7 @@ mod tests {
         let (origination, status) = originate();
         let barrier = InitBarrier::new(origination, &details_for(&key), "/test.deb");
         let seen = at_wake(&active, status, || {
-            let _settled = barrier.decline(THROTTLED);
+            let (_settled, _) = barrier.decline(THROTTLED);
         });
         assert_eq!(seen, [(true, 0, 0)], "declined");
     }
@@ -1624,7 +1921,7 @@ mod tests {
         let (barrier, writer) = downloading(&active, &key).await;
         let status = barrier.status();
 
-        let rename = barrier.begin_rename(writer);
+        let rename = barrier.into_rename(writer);
         assert!(matches!(
             status.snapshot(),
             ActiveDownloadStatus::File(PublishedFile {
@@ -1643,7 +1940,7 @@ mod tests {
         let active = ActiveDownloads::new();
         let (barrier, writer) = downloading(&active, &key("uncommitted.deb")).await;
         let mut status = barrier.status();
-        let rename = barrier.begin_rename(writer);
+        let rename = barrier.into_rename(writer);
         // Consume the wake for Verifying so the next one is cancellation.
         assert!(matches!(
             status.progress().now_or_never(),
@@ -1665,7 +1962,7 @@ mod tests {
         let active = ActiveDownloads::new();
         let (barrier, _writer) = downloading(&active, &key("own.deb")).await;
         let (_other, writer) = downloading(&active, &key("other.deb")).await;
-        drop(barrier.begin_rename(writer));
+        drop(barrier.into_rename(writer));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1680,8 +1977,7 @@ mod tests {
             })
             .await
             .expect_err("the worker failed");
-        let file = tempfile::tempfile().unwrap();
-        drop(failed.salvage(async { Ok((file, writer)) }).await);
+        drop(failed.salvage(async { Ok(writer) }).await);
     }
 
     fn is_cancelled(status: &StatusReader) -> bool {
@@ -1695,7 +1991,7 @@ mod tests {
         let key = key("rejected.deb");
         let (barrier, writer) = downloading(&active, &key).await;
         let status = barrier.status();
-        let RenameBarrier { download, .. } = barrier.begin_rename(writer);
+        let RenameBarrier { download, .. } = barrier.into_rename(writer);
         let minute = std::time::Duration::from_secs(60);
         let throttle = VerifyThrottle::new(minute, minute);
 
@@ -1729,6 +2025,41 @@ mod tests {
         assert!(throttle.check(key.as_ref()).is_some(), "throttle armed");
     }
 
+    #[tokio::test]
+    async fn a_successful_commit_releases_the_registered_partial_before_retirement() {
+        use std::io::Write as _;
+
+        crate::test_support::install_runtime_details();
+        let active = ActiveDownloads::new();
+        let key = key("pkg.deb");
+        let dir = tempfile::tempdir().unwrap();
+        let partial = CachePath::from(dir.path().join("pkg.partial"));
+        let destination = CachePath::from(dir.path().join("pkg.deb"));
+        let mut started = reserved_partial(&active, &key, &partial)
+            .await
+            .download(UpstreamMetadata::default(), |_, _| Ok(()))
+            .await
+            .unwrap();
+        started
+            .writer
+            .write("write test partial", |mut file| file.write_all(&[42; 1024]))
+            .await
+            .unwrap();
+        let rename = started
+            .barrier
+            .begin_rename(async move { Ok(started.writer.drain(None)?) })
+            .await
+            .unwrap();
+        assert!(is_claimed(&partial));
+        assert_eq!((active.len(), active.upstream_slots()), (1, 0));
+        rename.commit(destination.clone()).await.unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), [42; 1024]);
+        assert_eq!(active.len(), 0);
+        let retired = active.take_retirement().expect("commit retired the entry");
+        assert!(!retired.claimed_partials.contains(&partial));
+    }
+
     /// A commit that could verify nothing against a digest, up to its
     /// spawned-but-unpolled future, for the two cancellation tests below.
     struct CommitFixture {
@@ -1739,7 +2070,6 @@ mod tests {
         active: ActiveDownloads,
         status: StatusReader,
         rename: RenameBarrier,
-        finished: integrity::FinishedCacheFile,
     }
 
     async fn commit_fixture() -> CommitFixture {
@@ -1753,8 +2083,9 @@ mod tests {
         let (guard, reserved) = kept_partial(&partial, &quota, 0);
         std::fs::write(&partial, b"the package").unwrap();
         let file = std::fs::File::open(&partial).unwrap();
-        let (active, barrier, lease) =
-            download_barrier(&details, guard, &quota, Some(reserved)).await;
+        let target = DownloadTarget::new(file, guard).unwrap();
+        let (active, barrier, writer) =
+            download_barrier(&details, target, &quota, Some(reserved)).await;
         let status = barrier.status();
         CommitFixture {
             quota,
@@ -1763,8 +2094,7 @@ mod tests {
             destination,
             active,
             status,
-            rename: barrier.begin_rename(lease),
-            finished: integrity::FinishedCacheFile::from_flushed(file),
+            rename: barrier.into_rename(writer.drain(None).unwrap()),
         }
     }
 
@@ -1791,7 +2121,6 @@ mod tests {
                 active,
                 status,
                 rename,
-                finished,
             } = commit_fixture().await;
             let key = Arc::clone(rename.download.key());
             let replaced = Arc::new(UpstreamMetadata::from_upstream(
@@ -1801,7 +2130,7 @@ mod tests {
             cache_metadata::store().set(&key.as_ref().as_ref(), Arc::clone(&replaced));
             let aborted = metrics::DOWNLOADS_ABORTED.get();
             let resume = pause_blocking_pool(&runtime);
-            let mut commit = Box::pin(rename.commit(finished, destination.clone()));
+            let mut commit = Box::pin(rename.commit(destination.clone()));
             assert!(commit.as_mut().now_or_never().is_none());
             drop(commit);
             assert!(matches!(
@@ -1848,14 +2177,13 @@ mod tests {
             active: _,
             status,
             rename,
-            finished,
         } = runtime.block_on(commit_fixture());
         let key = Arc::clone(rename.download.key());
         let replaced = Arc::new(UpstreamMetadata::default());
         cache_metadata::store().set(&key.as_ref().as_ref(), Arc::clone(&replaced));
 
         let locks = (quota.hold(), integrity::hold_ingest_ledger());
-        let commit = runtime.spawn(rename.commit(finished, destination));
+        let commit = runtime.spawn(rename.commit(destination));
         let forgotten = async {
             while Arc::strong_count(&replaced) > 1 {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -1890,19 +2218,14 @@ mod tests {
             destination,
             active,
             status,
-            rename,
-            finished: _,
+            mut rename,
         } = commit_fixture().await;
         let io_failures = metrics::CACHE_IO_FAILURE.get();
         let (unsyncable, _writer) = std::io::pipe().unwrap();
         let unsyncable = std::fs::File::from(std::os::fd::OwnedFd::from(unsyncable));
 
-        let outcome = rename
-            .commit(
-                integrity::FinishedCacheFile::from_flushed(unsyncable),
-                destination.clone(),
-            )
-            .await;
+        rename.download.file = unsyncable;
+        let outcome = rename.commit(destination.clone()).await;
 
         assert!(matches!(outcome, Err(CommitError::Flush(_))), "{outcome:?}");
         assert!(matches!(
@@ -1933,13 +2256,12 @@ mod tests {
             active,
             status,
             rename,
-            finished,
         } = commit_fixture().await;
         std::fs::create_dir(&destination).unwrap();
         let cache_aborts = metrics::DOWNLOADS_ABORTED_CACHE.get();
         let non_regular = metrics::CACHE_NON_REGULAR.get();
 
-        let outcome = rename.commit(finished, destination.clone()).await;
+        let outcome = rename.commit(destination.clone()).await;
 
         assert!(
             matches!(outcome, Err(CommitError::Rename(_))),
@@ -1985,13 +2307,12 @@ mod tests {
             active,
             status,
             rename,
-            finished,
         } = runtime.block_on(commit_fixture());
         let cancelled = metrics::DOWNLOADS_ABORTED_CANCELLED.get();
 
         let handle = shut_down_runtime();
         let context = handle.enter();
-        let outcome = rename.commit(finished, destination.clone()).now_or_never();
+        let outcome = rename.commit(destination.clone()).now_or_never();
         drop(context);
 
         assert!(matches!(outcome, Some(Err(CommitError::VerifyIo(_)))));
@@ -2016,7 +2337,6 @@ mod tests {
             cache_layout::ByHashContent,
             cache_quota::CacheQuota,
             index_parser::HashAlgo,
-            integrity::FinishedCacheFile,
             test_support::{
                 connection_details, download_barrier, install_runtime_details, kept_partial,
                 pause_blocking_pool,
@@ -2050,15 +2370,13 @@ mod tests {
             let (guard, reserved) = kept_partial(&path, &quota, 0);
             std::fs::write(&path, b"not what the name announces").unwrap();
             let file = std::fs::File::open(&path).unwrap();
-            let (active, barrier, lease) =
-                download_barrier(&details, guard, &quota, Some(reserved)).await;
+            let target = DownloadTarget::new(file, guard).unwrap();
+            let (active, barrier, writer) =
+                download_barrier(&details, target, &quota, Some(reserved)).await;
             let status = barrier.status();
-            let rename = barrier.begin_rename(lease);
+            let rename = barrier.into_rename(writer.drain(None).unwrap());
             let resume = pause_blocking_pool(&runtime);
-            let mut commit = Box::pin(rename.commit(
-                FinishedCacheFile::from_flushed(file),
-                dir.path().join("destination").into(),
-            ));
+            let mut commit = Box::pin(rename.commit(dir.path().join("destination").into()));
             assert!(commit.as_mut().now_or_never().is_none());
             resume.send(()).unwrap();
             // The sole blocking worker runs this after the commit job.
@@ -2092,19 +2410,13 @@ mod tests {
         );
         let identity = Arc::clone(init.registration.key());
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
-        let quota = CacheQuota::new(0, None)
-            .acquire(&details.client, length, 0, None, &key.cache_name)
+        let started = init
+            .reserve_from(&CacheQuota::new(0, None), &details.client, length, 0)
             .await
-            .expect("unlimited quota");
-        let meta = Arc::new(UpstreamMetadata::default());
-        let (_settled, download, mut file, ()) = init
-            .download(quota, length, meta, async |_partial| {
-                Ok((download_target(partial_guard()), ()))
-            })
-            .await
-            .expect("the file opens");
-        let (_, writer) = file.take().unwrap();
-        let rename = download.begin_rename(writer);
+            .expect("unlimited quota")
+            .start(download_target(partial_guard()), Arc::default(), ());
+        let writer = started.writer.drain(None).unwrap();
+        let rename = started.barrier.into_rename(writer);
         assert!(Arc::ptr_eq(&identity, rename.download.key()));
         drop(rename);
         assert_eq!(active.len(), 0);
@@ -2165,7 +2477,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&metadata), 2, "the store owns the entry");
 
         let (barrier, writer) = downloading(&ActiveDownloads::new(), &key).await;
-        drop(barrier.begin_rename(writer));
+        drop(barrier.into_rename(writer));
 
         assert_eq!(
             Arc::strong_count(&metadata),

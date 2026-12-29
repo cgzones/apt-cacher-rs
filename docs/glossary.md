@@ -75,8 +75,9 @@ A new concept gets its entry here in the change that introduces it; a plan adds 
 - **attached client**: in splice, the client socket a download also writes to while it runs. Distinct from joiner (a role) and from detached download (a splice download that continues without a client).
 - A **registration** holds the entry and its status until a download starts or setup ends. `Registration` shares the entry with any partial claim so a retry cannot race an outstanding operation on that path.
 - The **status** tells joiners how far a download has come and how it ended. A `GrowingFile` carries a `StatusReader` with the open file and its validators. In `Draining`, new joiners get the failure immediately. Existing readers get it when the drain ends or is cancelled.
-- **write lease**: keeps the partial claimed, the quota reserved and the entry registered while a cache write can still land. `LeasedFile` moves the descriptor and `WriterLease` into each blocking write together.
-- **barrier**: the typestate chain `InitBarrier`, `DownloadBarrier`, `RenameBarrier` that owns a download's status and controls its partial. A failed transfer ends through `FailedDownload`.
+- The **write lease** keeps the partial claimed, the quota reserved and the entry registered while a write can still land. `LeasedFile` moves the descriptor and its `DownloadWriteLease` into each blocking write.
+- To **drain** a writer is to finish its pending writes and return the descriptor and lease together as a `DrainedFile` for commit or salvage.
+- Each **barrier** owns the download until it hands off to the next, from `InitBarrier` through `ReservedDownload` and `DownloadBarrier` to `RenameBarrier`. A failed transfer ends through `FailedDownload`.
 - **decline**: end an `InitBarrier` for a request answered without downloading.
 - **commit**: verify a finished download and rename it into the cache. Its blocking job owns the download as a `PendingCommit`. Other senses: SQL commit, git commit.
 - **salvage**: keep a failed download's bytes as a resumable partial. `FailedDownload`.

@@ -68,7 +68,7 @@ pub(super) async fn handle_volatile_buffered_download(
     // Boxed for size, not for the runner: `read_to_vec` carries the whole
     // buffered body state, and inlining it into the connection future pushes
     // `sendfile_conn::try_sendfile_request` past `clippy::large_futures`.
-    let (ibarrier, body) = ibarrier
+    let (body, ibarrier) = ibarrier
         .run(async |_barrier| {
             Box::pin(
                 upstream_resp
@@ -89,9 +89,8 @@ pub(super) async fn handle_volatile_buffered_download(
             conn_details.cache_name, conn_details.mirror
         );
         client
-            .decline(
-                ibarrier,
-                Declined::EmptyVolatileBody,
+            .write_declined(
+                ibarrier.decline(Declined::EmptyVolatileBody),
                 "volatile zero-body 502",
             )
             .await?;

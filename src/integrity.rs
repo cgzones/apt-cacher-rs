@@ -37,7 +37,7 @@ mod restore;
 
 #[cfg(feature = "splice")]
 pub(crate) use commit::stream_hash_algo_for_download;
-pub(crate) use commit::{CommitError, FinishedCacheFile, RenamePlan, verify_and_rename};
+pub(crate) use commit::{CommitError, RenamePlan, verify_and_rename};
 pub(crate) use registry::ChecksumRegistry;
 pub(crate) use restore::ingest_cached_indexes;
 

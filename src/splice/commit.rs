@@ -40,9 +40,8 @@ use tracing::info;
 use crate::cache_layout::ConnectionDetails;
 use crate::database_task::{DatabaseCommand, DbCmdTransfer, TransferKind, send_db_command};
 use crate::error::ErrorReport;
-use crate::guards::{Consequence, FailedDownload, RenameBarrier};
+use crate::guards::RenameBarrier;
 use crate::humanfmt::HumanFmt;
-use crate::integrity::FinishedCacheFile;
 use crate::precise_instant::PreciseInstant;
 use crate::transfer_error::ReportedDownloadFailure;
 use crate::{cache_paths::CachePath, mirror_perf, rate_log};
@@ -114,14 +113,8 @@ impl CacheTarget {
             dest_path,
             validators: _,
         } = self;
-        let (dbarrier, drained) = dbarrier
-            .run(Consequence::Abandon, async |_barrier| writer.finish().await)
-            .await
-            .map_err(FailedDownload::into_reported)?;
-        let (download_file, lease) = FinishedCacheFile::from_writer(drained);
-        let rbarrier = dbarrier.begin_rename(lease);
+        let rbarrier = dbarrier.begin_rename(writer.finish()).await?;
         Ok(CommitTail {
-            download_file,
             dest_path,
             rbarrier,
             conn_details,
@@ -136,7 +129,6 @@ impl CacheTarget {
 /// task: what [`CacheTarget::begin_rename`] leaves to do.
 #[must_use = "the download is only committed once the tail is spawned, finished or committed"]
 pub(super) struct CommitTail {
-    download_file: FinishedCacheFile,
     dest_path: CachePath,
     rbarrier: RenameBarrier,
     conn_details: ConnectionDetails,
@@ -277,7 +269,6 @@ impl CommitTail {
     /// a permanent partial for a later resume.
     async fn commit(self) -> Option<Committed> {
         let Self {
-            download_file,
             dest_path,
             rbarrier,
             conn_details,
@@ -285,7 +276,7 @@ impl CommitTail {
             bytes,
             start,
         } = self;
-        let committed = rbarrier.commit(download_file, dest_path).await;
+        let committed = rbarrier.commit(dest_path).await;
         let elapsed = start.elapsed();
         if committed.is_err() {
             return None;

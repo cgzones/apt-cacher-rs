@@ -821,6 +821,7 @@ impl Drop for EntryGuard {
 /// one with every successful setup so no answer can leave the entry to a
 /// drop's `Cancelled`.
 #[must_use = "the barrier's sink is only proven by handing this on"]
+#[derive(Debug)]
 pub(crate) struct Settled(());
 
 /// The entry and sender while the download is in `Init`. Retire the entry

@@ -44,7 +44,7 @@ pub(crate) use upstream::NATIVE_TLS_CONNECTOR;
 pub(crate) use upstream::TLS_CLIENT_CONFIG;
 pub(crate) use upstream::pool_evictor;
 
-use std::{io::ErrorKind, num::NonZero, path::Path, sync::Arc, time::Duration};
+use std::{io::ErrorKind, num::NonZero, sync::Arc, time::Duration};
 
 use ::http::StatusCode;
 use bytes::{Buf as _, Bytes};
@@ -53,10 +53,9 @@ use tracing::debug;
 
 use crate::cache_conditional::{RangeNotSatisfiable, RangeRequestHeaders, ServeParams};
 use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
-use crate::cache_quota::QuotaExceeded;
 use crate::error::ErrorReport;
 use crate::fs_open::{CacheFile, RegularCacheFile, regular_file_metadata_typed};
-use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier};
+use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier, StartedDownload};
 use crate::http_helpers::{ClientConn, ConnectionAction, WritePhase, write_all_to_stream};
 use crate::http_range::{ParsedRange, cache_file_http_date, http_parse_range};
 use crate::index_parser::HashAlgo;
@@ -82,7 +81,7 @@ use crate::upstream_head::{
 };
 use crate::{
     AppState,
-    active_downloads::{Admission, Declined, StatusReader},
+    active_downloads::{Admission, Declined, Settled, StatusReader},
     cache_metadata::{self, UpstreamMetadata},
     cache_paths::CachePath,
     client_counter,
@@ -97,7 +96,6 @@ use crate::{http_etag::ETag, http_last_modified::LastModified};
 use acquire::{
     UpstreamExchange, discard_partial_and_retry, follow_redirect, standard_upstream_connect,
 };
-pub(crate) use body::DrainedCacheWriter;
 use body::{BodyClient, CacheWriter, ClientEnd, SpliceRangeFilter, shutdown_client_write};
 use commit::{CompletionBytes, Served};
 use detached::DetachedDownload;
@@ -114,16 +112,13 @@ static_assert!(nix::errno::Errno::EAGAIN as i32 == nix::errno::Errno::EWOULDBLOC
 
 /// The splice-only answers of the client side ([`ClientConn`]).
 impl ClientConn<'_> {
-    /// Decline `ibarrier`'s download as `why` and answer the client what
-    /// its joiners answer ([`Declined::response_parts`]); `phase` tags a
-    /// failed write.
-    async fn decline(
+    /// Answer the client what the declined download's joiners answer.
+    /// `phase` tags a failed write.
+    async fn write_declined(
         self,
-        ibarrier: InitBarrier,
-        why: Declined,
+        (_settled, why): (Settled, Declined),
         phase: &'static str,
     ) -> Result<(), SpliceProxyError> {
-        let _settled = ibarrier.decline(why);
         let (status, msg) = why.response_parts();
         self.write_invalid(status, msg, why.retry_after())
             .await
@@ -350,38 +345,34 @@ async fn prepare_cache_target(
     // time, and only on `ENOENT`. Everything below tolerates its absence:
     // `dest_path` is pure path construction.
     let dest_path = conn_details.cache_file_path();
-    let filename = Path::new(&conn_details.cache_name);
     let total = ContentLength::Exact(total_content_length);
-    let reservation = match ibarrier
+    let resume_offset = ibarrier.partial().offset();
+    let reserved = match ibarrier
         .reserve(&conn_details.client, total, prev_file_size)
         .await
     {
-        Ok(reservation) => reservation,
-        Err(_err @ QuotaExceeded) => {
-            client
-                .decline(ibarrier, Declined::QuotaExceeded, quota_phase)
-                .await?;
+        Ok(reserved) => reserved,
+        Err(declined) => {
+            client.write_declined(declined, quota_phase).await?;
             return Ok(None);
         }
     };
 
-    let partial = ibarrier.partial();
-    let resume_offset = partial.offset();
-    let metadata = partial.target_metadata(
-        UpstreamMetadata::from_upstream(
-            upstream_resp.etag.as_deref(),
-            upstream_resp.last_modified.as_deref(),
-        ),
-        total,
+    let upstream = UpstreamMetadata::from_upstream(
+        upstream_resp.etag.as_deref(),
+        upstream_resp.last_modified.as_deref(),
     );
-    let validators = Arc::clone(&metadata.validators);
-    let (_settled, dbarrier, download_file, validators) = ibarrier
-        .download(reservation, total, validators, async |partial| {
+    let StartedDownload {
+        settled: _settled,
+        barrier: dbarrier,
+        writer: download_file,
+        inspected: validators,
+    } = reserved
+        .download(upstream, |target, validators| {
             let UpstreamMetadata {
                 etag,
                 last_modified,
-            } = metadata.validators.as_ref().clone();
-            let target = partial.into_target(filename, Some(metadata)).await?;
+            } = validators.clone();
             let last_modified = if let Some(value) = last_modified {
                 value
             } else {
@@ -394,11 +385,10 @@ async fn prepare_cache_target(
                 let mdata = regular_file_metadata_typed(file, &target.guard, "stat download file")?;
                 LastModified::from_date(cache_file_http_date(&mdata, birth_time(file, &mdata).ok()))
             };
-            let validators = HeadValidators {
+            Ok(HeadValidators {
                 etag,
                 last_modified,
-            };
-            Ok((target, validators))
+            })
         })
         .await
         .map_err(SpliceProxyError::ReportedBeforeHeader)?;
@@ -843,7 +833,7 @@ async fn cache_body_bytes(
 ) -> Result<CacheTarget, ReportedDownloadFailure> {
     let len = body.len();
     if len != 0 {
-        let (barrier, ()) = target
+        let ((), barrier) = target
             .dbarrier
             .run(consequence, async |barrier| {
                 target.writer.write_owned(body).await?;
@@ -937,7 +927,7 @@ async fn transfer_body(
                 .await
         })
         .await;
-    let (barrier, outcome) = match result {
+    let (outcome, barrier) = match result {
         Ok(done) => done,
         Err(failed) => {
             // Close the unfinished response before draining received bytes
@@ -1003,11 +993,13 @@ pub(crate) async fn splice_proxy(
     // Before anything goes upstream: a file whose recent checksum failures
     // keep it throttled is declined.
     if let Some(why) = verify_throttle::refusal(conn_details, "splice proxy: rejecting") {
-        client.decline(ibarrier, why, "verify-throttle 503").await?;
+        client
+            .write_declined(ibarrier.decline(why), "verify-throttle 503")
+            .await?;
         return Ok(SpliceProxyOutcome::Served);
     }
 
-    let (ibarrier, (exchange, plan, prev_file_size)) = ibarrier
+    let ((exchange, plan, prev_file_size), ibarrier) = ibarrier
         .run(async |barrier| {
             let resume = barrier
                 .prepare_partial(conn_details.cached_flavor(), ResumeLog::SpliceProxy)
@@ -1115,11 +1107,11 @@ pub(crate) async fn splice_proxy(
                 &conn_details.client,
             ) else {
                 client
-                    .decline(ibarrier, Declined::RelayRefused, "relay 503")
+                    .write_declined(ibarrier.decline(Declined::RelayRefused), "relay 503")
                     .await?;
                 return Ok(SpliceProxyOutcome::Served);
             };
-            let _settled = ibarrier.decline(Declined::Relay(upstream_resp.status_code));
+            let (_settled, _) = ibarrier.decline(Declined::Relay(upstream_resp.status_code));
             let conn_action = relay_answer(
                 upstream,
                 client,
@@ -1136,7 +1128,7 @@ pub(crate) async fn splice_proxy(
             });
         }
         DownloadPlan::Reject(reason) => {
-            let _settled = ibarrier.decline(Declined::Rejected(reason));
+            let (_settled, _) = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
         }
@@ -1177,7 +1169,7 @@ pub(crate) async fn splice_proxy(
         Ok(splice_count) => splice_count,
         // Declined before any cache file exists.
         Err(reason) => {
-            let _settled = ibarrier.decline(Declined::Rejected(reason));
+            let (_settled, _) = ibarrier.decline(Declined::Rejected(reason));
             reject_upstream_response(client, conn_details, reason).await?;
             return Ok(SpliceProxyOutcome::Served);
         }

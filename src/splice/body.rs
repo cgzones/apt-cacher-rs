@@ -29,9 +29,9 @@ use tracing::{debug, info};
 use crate::cache_conditional::ServeParams;
 use crate::error::{ErrorReport, errno_to_io_error};
 use crate::fs_open::{CacheFile, hint_sequential_read};
-use crate::guards::{DownloadBarrier, LeasedFile, WriterLease};
+use crate::guards::{DownloadBarrier, DrainedFile, LeasedFile};
 use crate::humanfmt::HumanFmt;
-use crate::index_parser::{HashAlgo, StreamHasher, StreamedDigest};
+use crate::index_parser::{HashAlgo, StreamHasher};
 use crate::rate_checker::{InsufficientRate, RateChecker};
 use crate::sendfile_conn::{
     async_sendfile_unfinished, raw_socket_io, wait_readable_rated, wait_writable_rated,
@@ -318,19 +318,6 @@ impl<S> std::ops::Deref for CacheWriterRef<'_, S> {
     }
 }
 
-/// What is left of a writer that joined its last write and drained its batch.
-pub(crate) struct DrainedCacheWriter {
-    file: CacheFile,
-    digest: Option<StreamedDigest>,
-    lease: WriterLease,
-}
-
-impl DrainedCacheWriter {
-    pub(crate) fn into_parts(self) -> (CacheFile, Option<StreamedDigest>, WriterLease) {
-        (self.file, self.digest, self.lease)
-    }
-}
-
 /// The batch a [`CacheWriter`] lands from, installed by the body loop that
 /// fills it.
 enum CacheSink {
@@ -433,19 +420,14 @@ impl CacheWriter {
     }
 
     /// Join the final write and consume the writer before handing its file to commit.
-    pub(super) async fn finish(mut self) -> Result<DrainedCacheWriter, DownloadFailure> {
+    pub(super) async fn finish(mut self) -> Result<DrainedFile, DownloadFailure> {
         match &mut self.sink {
             CacheSink::Direct => {}
             CacheSink::Pipes(pipes) => pipes.flush(&mut self.core).await?,
             CacheSink::Buffer(batch) => batch.flush(&mut self.core).await?,
         }
         let digest = self.core.hasher.take().map(StreamHasher::finalize);
-        let (file, lease) = self.core.target.take()?;
-        Ok(DrainedCacheWriter {
-            file,
-            digest,
-            lease,
-        })
+        Ok(self.core.target.drain(digest)?)
     }
 
     /// Preserve received bytes on failure. They were consumed from the
@@ -457,17 +439,15 @@ impl CacheWriter {
     /// appending the unique tail, and the read buffer lands only its
     /// unwritten tail. The writer needs its own write lease for this; one
     /// that lost it to a failed or cancelled write lands nothing more. The
-    /// barrier is not pinged (the guarded runner publishes the retained
-    /// failure after draining, or on cancellation) and nothing is counted (the
-    /// bytes were counted as downloaded when they arrived).
-    pub(super) async fn salvage(mut self) -> Result<(std::fs::File, WriterLease), DownloadFailure> {
+    /// joiners already see the failure. Ending the drain wakes readers for
+    /// the last bytes, which were counted when they arrived.
+    pub(super) async fn salvage(mut self) -> Result<DrainedFile, DownloadFailure> {
         match self.sink {
             CacheSink::Direct => {}
             CacheSink::Pipes(pipes) => pipes.salvage_into(&mut self.core).await?,
             CacheSink::Buffer(mut batch) => land_buffer(&mut self.core, &mut batch).await?,
         }
-        let (file, lease) = self.core.target.take()?;
-        Ok((file.into_std(), lease))
+        Ok(self.core.target.drain(None)?)
     }
 }
 
@@ -1993,16 +1973,17 @@ mod tests {
             let scratch = ScratchFile::new();
             std::fs::write(&scratch.path, b"prefix-suffix").unwrap();
             nix::unistd::lseek(&scratch.file, 3, nix::unistd::Whence::SeekSet).unwrap();
-            let (barrier, lease) = cache_barrier(&scratch.path).await;
-            let lifetime = lease.downgrade();
-            let writer = CacheWriter::new(lease.with_file(scratch.file), 13, None);
+            let (barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+            let lifetime = target.downgrade();
+            let writer = CacheWriter::new(target, 13, None);
             std::fs::rename(&scratch.path, scratch.path.with_extension("complete")).unwrap();
             std::fs::write(&scratch.path, b"wrong contents").unwrap();
             let (peer, client) = connected_tcp_pair().await;
             let delivery =
                 spawn_file_serve(&client, &writer, 7, 6, &barrier, local_client()).unwrap();
             drop(client);
-            let file = writer.finish().await.unwrap().file;
+            let file = writer.file().unwrap().as_fd().try_clone_to_owned().unwrap();
+            drop(writer.finish().await.unwrap());
             drop(barrier);
             assert!(
                 lifetime.upgrade().is_none(),
@@ -2029,8 +2010,8 @@ mod tests {
         } = create_scratch_file(dir.path().join("volatile").into(), None)
             .await
             .unwrap();
-        let (mut barrier, lease) = cache_barrier(&path).await;
-        let mut writer = CacheWriter::new(lease.with_file(file), 0, None);
+        let (mut barrier, target) = cache_barrier(&path, file).await;
+        let mut writer = CacheWriter::new(target, 0, None);
         writer
             .write_owned(Bytes::from_static(b"prefix-suf"))
             .await
@@ -2053,8 +2034,7 @@ mod tests {
             .await
             .unwrap();
         barrier.ping();
-        let lease = writer.finish().await.unwrap().lease;
-        let _rename = barrier.begin_rename(lease);
+        let _rename = barrier.begin_rename(writer.finish()).await.unwrap();
         assert_demotion_suffix(delivery, peer).await;
     }
 
@@ -2067,9 +2047,9 @@ mod tests {
         offset: i64,
         hash: Option<HashAlgo>,
     ) -> CacheWriter {
-        let (_barrier, lease) = cache_barrier(&scratch.path).await;
         let file = scratch.file.as_fd().try_clone_to_owned().unwrap().into();
-        CacheWriter::new(lease.with_file(file), offset, hash)
+        let (_barrier, target) = cache_barrier(&scratch.path, file).await;
+        CacheWriter::new(target, offset, hash)
     }
 
     /// Keep queued I/O from finishing until the test releases the sender.
@@ -2090,9 +2070,9 @@ mod tests {
         let (runtime, resume) = paused_blocking_runtime();
         runtime.block_on(async {
             let scratch = ScratchFile::new();
-            let (barrier, lease) = cache_barrier(&scratch.path).await;
-            let lifetime = lease.downgrade();
-            let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+            let (barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+            let lifetime = target.downgrade();
+            let mut writer = CacheWriter::new(target, 0, None);
             let mut write = Box::pin(writer.write_owned(Bytes::from_static(b"prefix")));
             assert!(
                 write
@@ -2227,15 +2207,16 @@ mod tests {
             let scratch = ScratchFile::new();
             let quota = CacheQuota::new(0, None);
             let (guard, reserved) = kept_partial(&scratch.path, &quota, 0);
-            let (_, barrier, lease) = download_barrier(
+            let file = DownloadTarget::new(scratch.file.into_std(), guard).unwrap();
+            let (_, barrier, target) = download_barrier(
                 &connection_details("writer.deb"),
-                guard,
+                file,
                 &quota,
                 Some(reserved),
             )
             .await;
             let reserved = quota.current_size();
-            let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+            let mut writer = CacheWriter::new(target, 0, None);
             let (submitted, ready) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move {
                 let mut write = Box::pin(writer.write_owned(Bytes::from(vec![42; 8192])));
@@ -2293,29 +2274,30 @@ mod tests {
 
     const HASHED: Option<HashAlgo> = Some(HashAlgo::Sha256);
 
-    async fn cache_barrier(path: &CachePath) -> (DownloadBarrier, WriterLease) {
+    async fn cache_barrier(path: &CachePath, file: CacheFile) -> (DownloadBarrier, LeasedFile) {
         use crate::cache_quota::CacheQuota;
 
         let quota = CacheQuota::new(0, None);
         let (guard, _unaccounted) = kept_partial(path, &quota, 0);
-        let (_active, barrier, lease) =
-            download_barrier(&connection_details("writer.deb"), guard, &quota, None).await;
-        (barrier, lease)
+        let target = DownloadTarget::new(file.into_std(), guard).unwrap();
+        let (_active, barrier, writer) =
+            download_barrier(&connection_details("writer.deb"), target, &quota, None).await;
+        (barrier, writer)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn cache_prefix_error_reaches_shared_status_without_worker_registration() {
         let scratch = ScratchFile::new();
-        let (barrier, lease) = cache_barrier(&scratch.path).await;
-        let status = barrier.status();
-        let lifetime = lease.downgrade();
         let readonly = CacheFile::from(
             crate::fs_open::nofollow_options()
                 .read(true)
                 .open(&scratch.path)
                 .unwrap(),
         );
-        let mut writer = CacheWriter::new(lease.with_file(readonly), 0, None);
+        let (barrier, target) = cache_barrier(&scratch.path, readonly).await;
+        let status = barrier.status();
+        let lifetime = target.downgrade();
+        let mut writer = CacheWriter::new(target, 0, None);
         let before_write = metrics::CACHE_IO_FAILURE.get();
         let failure = barrier
             .run(Consequence::CloseConnection, async |_barrier| {
@@ -2368,8 +2350,8 @@ mod tests {
         use crate::nonzero;
 
         let scratch = ScratchFile::new();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 7, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 7, None);
         let (_peer, client) = connected_tcp_pair().await;
 
         // A one-second window that one noted byte fills, far below the rate
@@ -2478,18 +2460,28 @@ mod tests {
             upstream::{PoolCheckout, ResponseBody, pool_checkout},
         };
         use crate::{
-            config::WireHost, http_last_modified::LastModified, http_range::HttpDate,
+            active_downloads::{JoinFailure, Serveable, await_serveable},
+            config::WireHost,
+            http_last_modified::LastModified,
+            http_range::HttpDate,
             precise_instant::PreciseInstant,
         };
+        use futures_util::FutureExt as _;
         use tokio::io::AsyncWriteExt as _;
 
         install_runtime_details();
         let (runtime, resume) = paused_blocking_runtime();
         runtime.block_on(async {
             let scratch = ScratchFile::new();
-            let (dbarrier, lease) = cache_barrier(&scratch.path).await;
+            let (dbarrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+            let details = connection_details("writer.deb");
+            let joining = dbarrier.status();
+            let served = await_serveable(dbarrier.status(), &details).await.unwrap();
+            let Serveable::InProgress(mut growing) = served else {
+                unreachable!("no body bytes have arrived");
+            };
             let target = CacheTarget {
-                writer: CacheWriter::new(lease.with_file(scratch.file), 0, None),
+                writer: CacheWriter::new(target, 0, None),
                 dbarrier,
                 dest_path: scratch.path.with_extension("deb").into(),
                 validators: HeadValidators {
@@ -2505,7 +2497,7 @@ mod tests {
 
             let now = PreciseInstant::now();
             let mut rates = RateTimestamps::new(now, now);
-            let (result, ()) = tokio::join!(
+            let (result, cause) = tokio::join!(
                 transfer_body(
                     upstream,
                     BodyClient::CacheOnly(ClientEnd::Absent),
@@ -2526,11 +2518,23 @@ mod tests {
                         PoolCheckout::Empty
                     ));
                     assert_eq!(std::fs::read(&scratch.path).unwrap(), b"");
+                    // The peer is gone. Nothing can save a new delivery,
+                    // but the existing one still has five bytes coming.
+                    let joined = await_serveable(joining, &details).now_or_never();
+                    let Some(Err(JoinFailure::Aborted(cause))) = joined else {
+                        unreachable!("a draining download refuses a new delivery");
+                    };
+                    assert!(matches!(growing.status.progress().now_or_never(), Some(None)));
+                    assert!(growing.status.progress().now_or_never().is_none());
                     resume.send(()).unwrap();
+                    cause
                 }
             );
             let failure = result.err().expect("the response ended five bytes early");
             assert!(matches!(failure.failure(), DownloadFailure::Upstream(_)));
+            assert!(Arc::ptr_eq(&cause, &failure.shared()));
+            assert!(matches!(growing.status.progress().now_or_never(),
+                Some(Some(Err(DeliveryFailure::Download(actual)))) if Arc::ptr_eq(&cause, &actual)));
             assert_eq!(std::fs::read(&scratch.path).unwrap(), b"short");
         });
     }
@@ -2545,8 +2549,8 @@ mod tests {
         for buffered in [false, true] {
             for disconnect in [false, true] {
                 let scratch = ScratchFile::new();
-                let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-                let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+                let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+                let mut writer = CacheWriter::new(target, 0, None);
                 let (mut origin, upstream) = connected_tcp_pair().await;
                 origin.write_all(b"abCDEFgh!").await.unwrap();
                 drop(origin);
@@ -2599,8 +2603,8 @@ mod tests {
         install_runtime_details();
         let scratch = ScratchFile::new();
         std::fs::write(&scratch.path, b"resume-").unwrap();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 7, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 7, None);
         let (mut peer, client) = connected_tcp_pair().await;
         client.writable().await.unwrap();
 
@@ -2649,8 +2653,7 @@ mod tests {
         };
         drop(client);
 
-        let lease = writer.finish().await.unwrap().lease;
-        let _rename = barrier.begin_rename(lease);
+        let _rename = barrier.begin_rename(writer.finish()).await.unwrap();
         let mut delivered = [0; 4];
         peer.read_exact(&mut delivered).await.unwrap();
         assert_eq!(&delivered, b"sent");
@@ -2674,8 +2677,8 @@ mod tests {
     async fn client_abort_after_a_short_tee_keeps_the_unique_tail() {
         install_runtime_details();
         let scratch = ScratchFile::new();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 0, None);
         let (_peer, client) = connected_tcp_pair().await;
         shutdown_client_write(&client);
         let mut xfer = BodyTransfer::new(
@@ -2704,8 +2707,8 @@ mod tests {
 
         install_runtime_details();
         let scratch = ScratchFile::new();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 0, None);
         let (mut peer, client) = connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
@@ -2734,8 +2737,7 @@ mod tests {
         };
         drop(client);
 
-        let lease = writer.finish().await.unwrap().lease;
-        let _rename = barrier.begin_rename(lease);
+        let _rename = barrier.begin_rename(writer.finish()).await.unwrap();
         let mut delivered = [0; 4];
         peer.read_exact(&mut delivered).await.unwrap();
         assert_eq!(&delivered, b"sent");
@@ -2768,8 +2770,8 @@ mod tests {
         use crate::nonzero;
 
         let scratch = ScratchFile::new();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 0, None);
         let (_peer, client) = connected_tcp_pair().await;
 
         let mut config = crate::config::Config::default();
@@ -2841,9 +2843,9 @@ mod tests {
     async fn write_through_lands_the_pending_tee_first_at_the_resume_offset() {
         let scratch = ScratchFile::new();
         std::fs::write(&scratch.path, b"resume-").unwrap();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
         let status = barrier.status();
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 7, None);
+        let mut writer = CacheWriter::new(target, 7, None);
         let mut xfer = BodyTransfer::new(
             BodyClient::CacheOnly(ClientEnd::Absent),
             writer.install_pipes().unwrap(),
@@ -2872,8 +2874,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn cache_only_batches_join_the_pipe_b_batch() {
         let scratch = ScratchFile::new();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 0, None);
         let filter = SpliceRangeFilter { skip: 0, send: 0 };
         let mut xfer = BodyTransfer::new(
             BodyClient::CacheOnly(ClientEnd::Absent),
@@ -2964,7 +2966,7 @@ mod tests {
             .write_owned(Bytes::from_static(b"body"))
             .await
             .unwrap();
-        let digest = writer.finish().await.expect("drained writer").digest;
+        let digest = writer.finish().await.expect("drained writer").into_digest();
         let digest = digest.unwrap();
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"prefix-body");
         assert_eq!(digest.bytes, 11);
@@ -2987,7 +2989,7 @@ mod tests {
             .finish()
             .await
             .expect("drained pending buffer")
-            .digest;
+            .into_digest();
         let digest = digest.expect("userspace digest");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"pending");
         assert_eq!(digest.bytes, 7);
@@ -3071,7 +3073,7 @@ mod tests {
             "batches landed from a non-zero cursor: {landed_mid_buffer}"
         );
 
-        let digest = writer.finish().await.expect("drained writer").digest;
+        let digest = writer.finish().await.expect("drained writer").into_digest();
         let digest = digest.expect("a fresh userspace transfer streams a digest");
         let mut expected = prefix.to_vec();
         expected.extend_from_slice(&body);
@@ -3101,7 +3103,7 @@ mod tests {
             .write_owned(Bytes::from_static(b"body"))
             .await
             .unwrap();
-        let digest = writer.finish().await.expect("drained writer").digest;
+        let digest = writer.finish().await.expect("drained writer").into_digest();
         assert!(digest.is_none(), "a suffix is not a whole-file digest");
         assert_eq!(std::fs::read(&scratch.path).unwrap(), b"resume-prefix-body");
     }
@@ -3117,7 +3119,7 @@ mod tests {
             .await
             .unwrap();
         writer.write_owned(Bytes::from_static(b"")).await.unwrap();
-        let digest = writer.finish().await.expect("drained writer").digest;
+        let digest = writer.finish().await.expect("drained writer").into_digest();
         let digest = digest.unwrap();
         assert_eq!(digest.bytes, 10);
         assert_eq!(
@@ -3178,8 +3180,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn a_batch_straddling_a_client_range_edge_aborts_the_client() {
         let scratch = ScratchFile::new();
-        let (mut barrier, lease) = cache_barrier(&scratch.path).await;
-        let mut writer = CacheWriter::new(lease.with_file(scratch.file), 0, None);
+        let (mut barrier, target) = cache_barrier(&scratch.path, scratch.file).await;
+        let mut writer = CacheWriter::new(target, 0, None);
         let (mut peer, client) = connected_tcp_pair().await;
         let config = crate::config::Config::default();
         let filter = SpliceRangeFilter { skip: 2, send: 10 };

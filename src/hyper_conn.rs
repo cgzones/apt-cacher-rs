@@ -58,7 +58,6 @@ use crate::{
     cache_layout::{CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason},
     cache_metadata::{self, UpstreamMetadata, ValidatorGates, check_upstream_validators},
     cache_paths::CachePath,
-    cache_quota::QuotaExceeded,
     channel_body::{ChannelBody, ChannelEvent},
     client_info::ClientInfo,
     client_trouble::{self, Trouble},
@@ -80,10 +79,10 @@ use crate::{
         hint_sequential_read,
     },
     global_config, global_webif_hosts,
-    guards::{Consequence, DownloadBarrier, InitBarrier, LeasedFile, WriterLease},
+    guards::{Consequence, DownloadBarrier, DrainedFile, InitBarrier, LeasedFile, StartedDownload},
     humanfmt::HumanFmt,
     hyper_transport::{TransportConnector, is_transport_error},
-    integrity::{FinishedCacheFile, note_cached_index_touch},
+    integrity::note_cached_index_touch,
     log_once, metrics,
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
@@ -1183,10 +1182,9 @@ impl DownloadWriter {
         Ok(())
     }
 
-    async fn drain(&mut self) -> Result<(std::fs::File, WriterLease), DownloadFailure> {
+    async fn drain(mut self) -> Result<DrainedFile, DownloadFailure> {
         self.flush().await?;
-        let (file, lease) = self.target.take()?;
-        Ok((file.into_std(), lease))
+        Ok(self.target.drain(None)?)
     }
 }
 
@@ -1196,7 +1194,7 @@ async fn download_file_worker(
     content_length: ContentLength,
     bytes: &mut u64,
     barrier: &mut DownloadBarrier,
-) -> Result<(PreciseInstant, FinishedCacheFile, WriterLease), DownloadFailure> {
+) -> Result<PreciseInstant, DownloadFailure> {
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(rated_body_error)?;
         if let Ok(chunk) = frame.into_data() {
@@ -1239,9 +1237,7 @@ async fn download_file_worker(
         }
         ContentLength::Exact(_) | ContentLength::Unknown(_) => {}
     }
-    let upstream_done = PreciseInstant::now();
-    let (file, lease) = writer.drain().await?;
-    Ok((upstream_done, FinishedCacheFile::from_flushed(file), lease))
+    Ok(PreciseInstant::now())
 }
 
 async fn download_file(
@@ -1274,15 +1270,17 @@ async fn download_file(
             download_file_worker(&mut body, &mut writer, content_length, &mut bytes, barrier).await
         })
         .await;
-    let (dbarrier, (t_upstream_done, outfile, lease)) = match result {
+    drop(body);
+    let (t_upstream_done, dbarrier) = match result {
         Ok(done) => done,
         Err(failed) => {
-            drop(body);
             let _reported = failed.salvage(writer.drain()).await;
             return;
         }
     };
-    drop(writer);
+    let Ok(rbarrier) = dbarrier.begin_rename(writer.drain()).await else {
+        return;
+    };
 
     // Not created here: `integrity::commit::rename_into_cache` creates it at commit
     // time, and only on `ENOENT`. The `warn_on_override` `try_exists` below
@@ -1294,10 +1292,6 @@ async fn download_file(
     let total_bytes = resume_offset + bytes;
 
     {
-        // Leave `Download` first: the file at that status' path is about to
-        // be moved.
-        let rbarrier = dbarrier.begin_rename(lease);
-
         /* Should only happen for concurrent downloads from aliased mirrors */
         // A `stat` of a hot directory entry, done inline: through
         // `tokio::fs` it is a blocking-pool round trip on every fresh
@@ -1322,7 +1316,7 @@ async fn download_file(
 
         // No streamed digest: the commit re-reads and hashes the finished
         // file.
-        if rbarrier.commit(outfile, dest_file_path).await.is_err() {
+        if rbarrier.commit(dest_file_path).await.is_err() {
             // The commit's job logged the failure and published the abort.
             // A mismatching or unflushed file is removed; any other failure
             // keeps a permanent partial for a later resume. The client was already
@@ -1488,10 +1482,8 @@ impl OriginatorAnswer {
     }
 }
 
-/// Decline `ibarrier`'s download as `why` and build the response its joiners
-/// answer too ([`Declined::response_parts`], with its `Retry-After`).
-fn decline_with_response(ibarrier: InitBarrier, why: Declined) -> (Settled, OriginatorAnswer) {
-    let settled = ibarrier.decline(why);
+/// Build the same response the declined download's joiners answer with.
+fn declined_response((settled, why): (Settled, Declined)) -> (Settled, OriginatorAnswer) {
     let (status, msg) = why.response_parts();
     let head = ResponseHead::error_with_retry(status, why.retry_after());
     let response = head.into_hyper(full_body(msg));
@@ -1826,10 +1818,10 @@ async fn serve_new_file_worker(
         }
     }
     if let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
-        return Ok(decline_with_response(ibarrier, why));
+        return Ok(declined_response(ibarrier.decline(why)));
     }
 
-    let (ibarrier, fetch) = ibarrier
+    let (fetch, ibarrier) = ibarrier
         .run(async |barrier| {
             fetch_new_file(conn_details, barrier, req, miss, &cache_path, appstate).await
         })
@@ -1917,11 +1909,11 @@ async fn serve_new_file_worker(
                     &*req_uri,
                     &conn_details.client,
                 ) else {
-                    return Ok(decline_with_response(ibarrier, Declined::RelayRefused));
+                    return Ok(declined_response(ibarrier.decline(Declined::RelayRefused)));
                 };
                 Some(slot)
             };
-            let settled = ibarrier.decline(Declined::Relay(fwd_response.status()));
+            let (settled, _) = ibarrier.decline(Declined::Relay(fwd_response.status()));
 
             // Routine 4xx for cleanup-synthetic clients go to DEBUG:
             // `cleanup::fetch` deliberately walks `.xz -> .gz -> raw`, and
@@ -1967,7 +1959,9 @@ async fn serve_new_file_worker(
             static GATES: RejectGates = RejectGates::new();
 
             GATES.report(reason, conn_details, "Upstream response");
-            return Ok(decline_with_response(ibarrier, Declined::Rejected(reason)));
+            return Ok(declined_response(
+                ibarrier.decline(Declined::Rejected(reason)),
+            ));
         }
         DownloadPlan::Download { total, body } => {
             let resume_offset = ibarrier.partial().offset();
@@ -1993,14 +1987,12 @@ async fn serve_new_file_worker(
         "resume_offset ({resume_offset}) + body ({body_content_length}) must equal total ({total_content_length})"
     );
 
-    let reservation = match ibarrier
+    let reserved = match ibarrier
         .reserve(&conn_details.client, total_content_length, prev_file_size)
         .await
     {
-        Ok(reservation) => reservation,
-        Err(_err @ QuotaExceeded) => {
-            return Ok(decline_with_response(ibarrier, Declined::QuotaExceeded));
-        }
+        Ok(reserved) => reserved,
+        Err(declined) => return Ok(declined_response(declined)),
     };
 
     let upstream_content_type: Option<&str> = fwd_response
@@ -2013,29 +2005,14 @@ async fn serve_new_file_worker(
         &conn_details.cache_name,
     );
 
-    let filename = Path::new(&conn_details.cache_name);
-    assert!(
-        filename.is_relative(),
-        "path construction must not contain absolute components"
-    );
-
-    let metadata = ibarrier.partial().target_metadata(
-        UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
-        total_content_length,
-    );
+    let upstream = UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified);
     let (_parts, body) = fwd_response.into_parts();
-    let validators = Arc::clone(&metadata.validators);
-    let (settled, dbarrier, target, body) = ibarrier
-        .download(
-            reservation,
-            total_content_length,
-            validators,
-            async |partial| {
-                let target = partial.into_target(filename, Some(metadata)).await?;
-                Ok((target, body))
-            },
-        )
-        .await?;
+    let StartedDownload {
+        settled,
+        barrier: dbarrier,
+        writer: target,
+        inspected: body,
+    } = reserved.download(upstream, |_, _| Ok(body)).await?;
 
     if resume_offset > 0 {
         info!(
@@ -3124,7 +3101,7 @@ mod tests {
 
     #[test]
     fn cancelled_write_keeps_quota_and_registry_until_it_lands() {
-        use super::{CacheFile, CachePath, DownloadWriter};
+        use super::{CachePath, DownloadWriter};
         use crate::{
             cache_quota::CacheQuota,
             test_support::{
@@ -3142,18 +3119,19 @@ mod tests {
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let path = CachePath::from(dir.path().join("download.partial"));
-            let file = CacheFile::from(std::fs::File::create(&path).unwrap());
+            let file = std::fs::File::create(&path).unwrap();
             let quota = CacheQuota::new(0, None);
             let (guard, reserved) = kept_partial(&path, &quota, 0);
-            let (active, barrier, lease) = download_barrier(
+            let target = crate::partial_file::DownloadTarget::new(file, guard).unwrap();
+            let (active, barrier, writer) = download_barrier(
                 &connection_details("writer.deb"),
-                guard,
+                target,
                 &quota,
                 Some(reserved),
             )
             .await;
             let reserved = quota.current_size();
-            let mut writer = DownloadWriter::new(lease.with_file(file), 8192);
+            let mut writer = DownloadWriter::new(writer, 8192);
             writer
                 .write(bytes::Bytes::from(vec![42; 4096]))
                 .await
