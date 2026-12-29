@@ -50,8 +50,8 @@ use crate::{
     AppState, Scheme,
     accounted_body::{AccountedBody, Subject},
     active_downloads::{
-        Admission, Declined, JoinFailure, Origination, Serveable, Settled, StatusReader,
-        at_capacity_refusal, await_serveable,
+        Admission, Declined, GrowingFile, JoinFailure, Origination, Serveable, Settled,
+        StatusReader, at_capacity_refusal, await_serveable,
     },
     build_info::{APP_USER_AGENT, APP_VIA},
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
@@ -799,16 +799,18 @@ fn relay_response(response: Response<Incoming>, subject: Subject) -> Response<Pr
 #[must_use]
 fn serve_unfinished_file(
     conn_details: ConnectionDetails,
-    file: RegularCacheFile,
-    file_path: CachePath,
-    mut status: StatusReader,
-    content_length: ContentLength,
-    upstream_metadata: &UpstreamMetadata,
+    growing: GrowingFile,
     role: Role,
 ) -> Response<ProxyCacheBody> {
     let config = global_config();
-
-    let cache_info = CacheInfo::with_meta(&file, upstream_metadata);
+    let GrowingFile {
+        file,
+        path: file_path,
+        mut status,
+        content_length,
+        meta,
+    } = growing;
+    let cache_info = CacheInfo::with_meta(&file, &meta);
 
     let content_type = content_type_for_cached_file(&conn_details.cache_name);
     let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -1000,7 +1002,7 @@ fn serve_cached_file(
 /// file is taken first: a tiny download can be over, and its file rejected,
 /// before the originator runs again.
 async fn spawn_download<F>(
-    status: &mut StatusReader,
+    status: StatusReader,
     conn_details: &ConnectionDetails,
     download: impl FnOnce() -> F,
 ) -> Result<Serveable, JoinFailure>
@@ -1012,37 +1014,20 @@ where
     serveable
 }
 
-/// Answer a joiner from what [`await_serveable`] made of the download: its
-/// file under the validators of the same status, never ones looked up by key.
+/// Serve the file under its own validators, including an upstream 304.
 #[must_use]
-fn serve_joined(
+fn serve_download(
     joined: Result<Serveable, JoinFailure>,
     conn_details: ConnectionDetails,
     req: &Request<Empty<()>>,
-    status: StatusReader,
     role: Role,
 ) -> Response<ProxyCacheBody> {
     match joined {
-        Ok(Serveable::InProgress {
-            file,
-            path,
-            content_length,
-            meta,
-        }) => serve_unfinished_file(
-            conn_details,
-            file,
-            path,
-            status,
-            content_length,
-            &meta,
-            role,
-        ),
+        Ok(Serveable::InProgress(growing)) => serve_unfinished_file(conn_details, growing, role),
         Ok(Serveable::Complete { file, path, meta }) => {
-            drop(status);
             serve_cached_file(conn_details, req, file, path, Some(&meta))
         }
         Err(failure) => {
-            drop(status);
             let (status_code, msg) = failure.response_parts();
             let head = ResponseHead::error_with_retry(status_code, failure.retry_after());
             head.into_hyper(full_body(msg))
@@ -1116,7 +1101,7 @@ async fn serve_cache_miss(
                 }
                 serve_new_file(conn_details, origination, req, miss, cache_path, appstate).await
             }
-            Admission::Joiner { mut status } => {
+            Admission::Joiner { status } => {
                 conn_details.count_fetch_role(FetchRole::Joiner);
                 if miss == MissReason::Absent {
                     trace!(
@@ -1133,13 +1118,13 @@ async fn serve_cache_miss(
                         conn_details.cache_name, conn_details.mirror, conn_details.client
                     );
                 }
-                let joined = await_serveable(&mut status, &conn_details).await;
+                let joined = await_serveable(status, &conn_details).await;
                 if let Err(failure) = &joined
                     && failure.exempts(&conn_details.client)
                 {
                     continue;
                 }
-                serve_joined(joined, conn_details, &req, status, Role::Joiner)
+                serve_download(joined, conn_details, &req, Role::Joiner)
             }
             Admission::AtCapacity { max } => {
                 conn_details.count_fetch_role(FetchRole::Refused);
@@ -1501,15 +1486,7 @@ fn reopen_stale(miss: MissReason, path: &Path) -> Result<Option<RegularCacheFile
 enum OriginatorAnswer {
     Ready(Response<ProxyCacheBody>),
     Relay(Response<Incoming>, Subject),
-    Revalidated {
-        cached: RegularCacheFile,
-        path: CachePath,
-        meta: Arc<UpstreamMetadata>,
-    },
-    Download {
-        serveable: Result<Serveable, JoinFailure>,
-        status: StatusReader,
-    },
+    File(Result<Serveable, JoinFailure>),
 }
 
 impl OriginatorAnswer {
@@ -1521,12 +1498,7 @@ impl OriginatorAnswer {
         match self {
             Self::Ready(response) => response,
             Self::Relay(response, subject) => relay_response(response, subject),
-            Self::Revalidated { cached, path, meta } => {
-                serve_cached_file(conn_details, req, cached, path, Some(&meta))
-            }
-            Self::Download { serveable, status } => {
-                serve_joined(serveable, conn_details, req, status, Role::Originator)
-            }
+            Self::File(serveable) => serve_download(serveable, conn_details, req, Role::Originator),
         }
     }
 }
@@ -1936,11 +1908,11 @@ async fn serve_new_file_worker(
                 &cache_path,
                 UpstreamMetadata::from_upstream(upstream_etag, upstream_last_modified),
             );
-            let answer = OriginatorAnswer::Revalidated {
-                cached,
+            let answer = OriginatorAnswer::File(Ok(Serveable::Complete {
+                file: cached,
                 path: cache_path,
                 meta,
-            };
+            }));
             return Ok((settled, answer));
         }
         DownloadPlan::Relay => {
@@ -2096,8 +2068,7 @@ async fn serve_new_file_worker(
     }
 
     let outpath = dbarrier.path().clone();
-    let mut status = dbarrier.status();
-    let serveable = spawn_download(&mut status, conn_details, || {
+    let serveable = spawn_download(dbarrier.status(), conn_details, || {
         let cd = conn_details.clone();
         async move {
             download_file(
@@ -2129,7 +2100,7 @@ async fn serve_new_file_worker(
         return Ok((settled, OriginatorAnswer::Ready(response)));
     }
 
-    Ok((settled, OriginatorAnswer::Download { serveable, status }))
+    Ok((settled, OriginatorAnswer::File(serveable)))
 }
 
 /// Cache lookup plus hit/miss accounting for a request hyper classified
@@ -2549,15 +2520,15 @@ async fn dispatch_client_request(
         #[cfg(feature = "sendfile")]
         Some(HandoffPlan::JoinDownload {
             conn_details,
-            mut status,
+            status,
         }) => {
             let req = strip_request_body(client, req);
             debug!(
                 "Serving file {} already in download from mirror {} for client {}...",
                 conn_details.cache_name, conn_details.mirror, conn_details.client
             );
-            let joined = await_serveable(&mut status, &conn_details).await;
-            return serve_joined(joined, conn_details, &req, status, Role::Joiner);
+            let joined = await_serveable(status, &conn_details).await;
+            return serve_download(joined, conn_details, &req, Role::Joiner);
         }
         #[cfg(all(feature = "sendfile", not(feature = "splice")))]
         Some(HandoffPlan::Passthrough(passthrough)) => {
@@ -3845,37 +3816,31 @@ mod tests {
 
     /// A joiner's body over a download into `file`, and the download's
     /// status.
-    fn growing_body(
+    async fn growing_body(
         file: std::sync::Arc<crate::fs_open::SharedCacheFile>,
         content_length: super::ContentLength,
     ) -> (
         super::ProxyCacheBody,
         crate::active_downloads::DownloadStatusWriter,
     ) {
-        use super::{Arc, CachePath, RegularCacheFile, Role, UpstreamMetadata};
+        use super::{CachePath, Role, Serveable, await_serveable};
         use crate::{active_downloads::DownloadStatusWriter, test_support};
 
         test_support::install_runtime_details();
-        let path = CachePath::from("growing.deb");
-        let meta = Arc::new(UpstreamMetadata::default());
         let (writer, status) = DownloadStatusWriter::unregistered(
-            Arc::clone(&file),
-            path.clone(),
+            file,
+            CachePath::from("growing.deb"),
             content_length,
-            Arc::clone(&meta),
+            std::sync::Arc::default(),
         );
-        let mut conn_details = test_support::connection_details("growing.deb");
+        let mut details = test_support::connection_details("growing.deb");
         // Accounted nowhere, so the test needs no database queue.
-        conn_details.client = super::ClientInfo::new_cleanup();
-        let response = super::serve_unfinished_file(
-            conn_details,
-            RegularCacheFile::shared(file, &path).unwrap(),
-            path,
-            status,
-            content_length,
-            &meta,
-            Role::Joiner,
-        );
+        details.client = super::ClientInfo::new_cleanup();
+        let Serveable::InProgress(growing) = await_serveable(status, &details).await.unwrap()
+        else {
+            unreachable!("the writer is still downloading");
+        };
+        let response = super::serve_unfinished_file(details, growing, Role::Joiner);
         (response.into_body(), writer)
     }
 
@@ -3892,7 +3857,7 @@ mod tests {
         use std::task::Poll;
         use tokio::task::coop::poll_proceed;
 
-        let (writer, mut status) = DownloadStatusWriter::unregistered(
+        let (writer, status) = DownloadStatusWriter::unregistered(
             shared_cache_file(b"rejected"),
             CachePath::from("tiny.deb"),
             ContentLength::Exact(nonzero!(8)),
@@ -3912,9 +3877,9 @@ mod tests {
             Poll::Ready(())
         })
         .await;
-        let serveable = spawn_download(&mut status, &details, download).await;
+        let serveable = spawn_download(status, &details, download).await;
 
-        assert!(matches!(serveable, Ok(Serveable::InProgress { .. })));
+        assert!(matches!(serveable, Ok(Serveable::InProgress(_))));
         has_run.await.expect("the download runs");
     }
 
@@ -3931,7 +3896,7 @@ mod tests {
             .collect();
         let length = std::num::NonZero::new(content.len() as u64).unwrap();
         let (mut body, status) =
-            growing_body(shared_cache_file(&content), ContentLength::Exact(length));
+            growing_body(shared_cache_file(&content), ContentLength::Exact(length)).await;
         let _commit = status.begin_verify();
         let mut frames = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -3955,7 +3920,7 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let length = super::ContentLength::Unknown(crate::nonzero!(u64::MAX));
-        let (mut body, _status) = growing_body(shared_cache_file(b"begun"), length);
+        let (mut body, _status) = growing_body(shared_cache_file(b"begun"), length).await;
         let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
         let frame = frame.try_into_mut().expect("nothing shares the frame");
         assert_eq!(frame[..], b"begun"[..]);
@@ -3967,7 +3932,7 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let length = super::ContentLength::Exact(crate::nonzero!(1000));
-        let (mut body, status) = growing_body(shared_cache_file(b"begun"), length);
+        let (mut body, status) = growing_body(shared_cache_file(b"begun"), length).await;
         // The reader now waits for progress instead of sending.
         body.frame().await.unwrap().unwrap();
         drop(body);
@@ -3981,7 +3946,7 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let length = super::ContentLength::Exact(crate::nonzero!(5));
-        let (mut body, status) = growing_body(shared_cache_file(b"begun"), length);
+        let (mut body, status) = growing_body(shared_cache_file(b"begun"), length).await;
         body.frame().await.unwrap().unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), status.abandoned())
             .await
@@ -3995,7 +3960,7 @@ mod tests {
         use http_body_util::BodyExt as _;
 
         let limit = super::ContentLength::Unknown(crate::nonzero!(5));
-        let (mut body, status) = growing_body(shared_cache_file(b"begun"), limit);
+        let (mut body, status) = growing_body(shared_cache_file(b"begun"), limit).await;
         body.frame().await.unwrap().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(body.frame().now_or_never().is_none(), "ended at the limit");
@@ -4015,7 +3980,7 @@ mod tests {
         writer.write_all(b"begun").unwrap();
         let file = SharedCacheFile::open_beside(writer.as_file(), writer.path()).unwrap();
         let length = super::ContentLength::Exact(crate::nonzero!(1000));
-        let (mut body, status) = growing_body(file, length);
+        let (mut body, status) = growing_body(file, length).await;
         let announced = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(announced[..], b"begun"[..]);
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;

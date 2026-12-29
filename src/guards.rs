@@ -962,7 +962,7 @@ mod tests {
         let key = key("declined.deb");
         let details = details_for(&key);
         let declined = metrics::DOWNLOADS_DECLINED.get();
-        let mut status = decline(&active, &key, Declined::Relay(http::StatusCode::NOT_FOUND));
+        let status = decline(&active, &key, Declined::Relay(http::StatusCode::NOT_FOUND));
         // An abort is counted by its reason, so the status says none was;
         // `DOWNLOADS_ABORTED` itself is process-wide.
         assert!(matches!(
@@ -971,7 +971,7 @@ mod tests {
         ));
         assert!(metrics::DOWNLOADS_DECLINED.get() > declined);
         assert_eq!(active.len(), 0, "the declined entry is retired");
-        let failure = await_serveable(&mut status, &details).await.err();
+        let failure = await_serveable(status, &details).await.err();
         assert!(
             matches!(failure, Some(JoinFailure::Declined(_))),
             "{failure:?}"
@@ -988,9 +988,9 @@ mod tests {
         let active = ActiveDownloads::new();
         let key = key("throttled.deb");
         let details = details_for(&key);
-        let mut status = decline(&active, &key, THROTTLED);
+        let status = decline(&active, &key, THROTTLED);
         let rejected = metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.get();
-        let failure = await_serveable(&mut status, &details).await.err();
+        let failure = await_serveable(status, &details).await.err();
         assert!(
             matches!(
                 failure,
@@ -1031,10 +1031,10 @@ mod tests {
                 false,
             ),
         ] {
-            let mut status = decline(&active, &key, why);
+            let status = decline(&active, &key, why);
             let mut joined = None;
             let events = events_during(|| {
-                joined = await_serveable(&mut status, &cleanup).now_or_never();
+                joined = await_serveable(status, &cleanup).now_or_never();
             });
             let failure = joined
                 .expect("a retired entry answers at once")

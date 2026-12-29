@@ -434,14 +434,8 @@ impl DownloadStatusWriter {
 /// the download's own file and its validators. Produced by
 /// [`await_serveable`].
 pub(crate) enum Serveable {
-    /// The writer is still streaming: serve from the growing partial file,
-    /// following it with [`StatusReader::progress`].
-    InProgress {
-        file: RegularCacheFile,
-        path: CachePath,
-        content_length: ContentLength,
-        meta: Arc<UpstreamMetadata>,
-    },
+    /// The writer is still streaming.
+    InProgress(GrowingFile),
     /// Every byte is on disk (`Verifying` or `Finished`): serve `file` as a
     /// complete cached copy.
     Complete {
@@ -449,6 +443,16 @@ pub(crate) enum Serveable {
         path: CachePath,
         meta: Arc<UpstreamMetadata>,
     },
+}
+
+/// The partial and the subscription that saw it growing. Follow it with
+/// [`StatusReader::progress`] so a ping during the joiner's stat still counts.
+pub(crate) struct GrowingFile {
+    pub(crate) file: RegularCacheFile,
+    pub(crate) path: CachePath,
+    pub(crate) content_length: ContentLength,
+    pub(crate) meta: Arc<UpstreamMetadata>,
+    pub(crate) status: StatusReader,
 }
 
 /// Why a joiner could not be served. The site that detected the failure
@@ -514,7 +518,8 @@ impl JoinFailure {
 }
 
 /// Wait for an in-flight download to leave `Init`, then take the file a joiner
-/// serves from out of its status.
+/// serves from out of its status. Only a growing file needs the reader
+/// again, so it travels with the file.
 ///
 /// Nothing is opened: the status holds the download's own file beside the
 /// validators that describe it, so a joiner cannot get another download's
@@ -522,14 +527,14 @@ impl JoinFailure {
 /// before the joiner had its stat: an aborted status holds none, and a file
 /// is returned only if the status is not aborted once the stat is done.
 pub(crate) async fn await_serveable(
-    status: &mut StatusReader,
+    status: StatusReader,
     conn_details: &ConnectionDetails,
 ) -> Result<Serveable, JoinFailure> {
     join_with(status, conn_details, RegularCacheFile::shared).await
 }
 
 async fn join_with(
-    status: &mut StatusReader,
+    mut status: StatusReader,
     conn_details: &ConnectionDetails,
     stat: impl FnOnce(
         Arc<SharedCacheFile>,
@@ -565,12 +570,13 @@ async fn join_with(
     }
 
     Ok(match content_length {
-        Some(content_length) => Serveable::InProgress {
+        Some(content_length) => Serveable::InProgress(GrowingFile {
             file,
             path,
             content_length,
             meta,
-        },
+            status,
+        }),
         None => Serveable::Complete { file, path, meta },
     })
 }
@@ -1134,18 +1140,18 @@ mod tests {
 
         let meta = Arc::new(UpstreamMetadata::default());
         let conn = crate::test_support::connection_details("a.deb");
-        let (download, mut status) = DownloadStatusWriter::unregistered(
+        let (download, status) = DownloadStatusWriter::unregistered(
             file,
             path.into(),
             ContentLength::Unknown(crate::nonzero!(16)),
             Arc::clone(&meta),
         );
         let check = |served: Serveable| {
-            let (Serveable::InProgress {
+            let (Serveable::InProgress(GrowingFile {
                 file,
                 meta: validators,
                 ..
-            }
+            })
             | Serveable::Complete {
                 file,
                 meta: validators,
@@ -1155,18 +1161,18 @@ mod tests {
             assert_eq!(file.metadata().len(), 8);
             assert!(Arc::ptr_eq(&validators, &meta));
         };
-        let growing = await_serveable(&mut status, &conn).await.unwrap();
-        assert!(matches!(growing, Serveable::InProgress { .. }));
+        let growing = await_serveable(status.clone(), &conn).await.unwrap();
+        assert!(matches!(growing, Serveable::InProgress(_)));
         check(growing);
 
         let commit = download.begin_verify();
-        let verifying = await_serveable(&mut status, &conn).await.unwrap();
+        let verifying = await_serveable(status.clone(), &conn).await.unwrap();
         assert!(matches!(verifying, Serveable::Complete { .. }));
         check(verifying);
 
         let validators = commit.finish(dir.path().join("swept.deb").into());
         assert!(Arc::ptr_eq(&validators, &meta));
-        let finished = await_serveable(&mut status, &conn).await.unwrap();
+        let finished = await_serveable(status, &conn).await.unwrap();
         assert!(matches!(finished, Serveable::Complete { .. }));
         check(finished);
     }
@@ -1180,6 +1186,29 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_joiner_keeps_the_ping_sent_during_its_stat() {
+        use futures_util::FutureExt as _;
+
+        let conn = crate::test_support::connection_details("growing.deb");
+        let (download, status) = downloading();
+        let joined = join_with(status, &conn, |file, path| {
+            let result = RegularCacheFile::shared(file, path);
+            download.ping();
+            result
+        })
+        .await
+        .unwrap();
+        let Serveable::InProgress(mut growing) = joined else {
+            unreachable!("the writer is still downloading");
+        };
+        assert!(matches!(
+            growing.status.progress().now_or_never(),
+            Some(None)
+        ));
+        assert!(growing.status.progress().now_or_never().is_none());
+    }
+
     /// An aborted status holds no file, so a rejection is exact: whoever
     /// reads the status after it gets none.
     #[tokio::test]
@@ -1191,7 +1220,7 @@ mod tests {
             Some(DiscardReason::Cache),
             None,
         ] {
-            let (download, mut status) = downloading();
+            let (download, status) = downloading();
             let file = Arc::downgrade(&download.file);
             let commit = download.begin_verify();
             match reason {
@@ -1199,7 +1228,7 @@ mod tests {
                 None => drop(commit),
             }
             assert!(file.upgrade().is_none());
-            assert!(await_serveable(&mut status, &conn).await.is_err());
+            assert!(await_serveable(status, &conn).await.is_err());
         }
     }
 
@@ -1207,9 +1236,9 @@ mod tests {
     async fn a_rejection_published_during_the_joiners_stat_turns_it_away() {
         crate::test_support::install_runtime_details();
         let conn = crate::test_support::connection_details("raced.deb");
-        let (download, mut status) = downloading();
+        let (download, status) = downloading();
         let commit = download.begin_verify();
-        let joined = join_with(&mut status, &conn, |file, path| {
+        let joined = join_with(status, &conn, |file, path| {
             let result = RegularCacheFile::shared(file, path);
             commit.discard(DiscardReason::ChecksumMismatch);
             result
@@ -1224,10 +1253,10 @@ mod tests {
     async fn a_failure_published_during_the_in_progress_joiners_stat_turns_it_away() {
         crate::test_support::install_runtime_details();
         let conn = crate::test_support::connection_details("raced.deb");
-        let (download, mut status) = downloading();
+        let (download, status) = downloading();
         let failure = DownloadFailure::from(UpstreamError::protocol("short body"))
             .conclude(&conn.mirror, format_args!("short body"));
-        let joined = join_with(&mut status, &conn, |file, path| {
+        let joined = join_with(status, &conn, |file, path| {
             let result = RegularCacheFile::shared(file, path);
             drop(download.failed(&failure));
             result
@@ -1336,15 +1365,14 @@ mod tests {
         let ad = ActiveDownloads::new();
         let mirror = test_mirror();
         let origination = ad.originate_uncapped(key(&mirror, "a.deb"));
-        let Admission::Joiner { mut status } = ad.lookup_or_insert(key(&mirror, "a.deb"), None)
-        else {
+        let Admission::Joiner { status } = ad.lookup_or_insert(key(&mirror, "a.deb"), None) else {
             unreachable!("the key is registered");
         };
         let conn = crate::test_support::connection_details("a.deb");
         let joiner = tokio::spawn({
             let ad = ad.clone();
             async move {
-                let failure = await_serveable(&mut status, &conn).await.err();
+                let failure = await_serveable(status, &conn).await.err();
                 (failure, ad.len(), ad.upstream_slots())
             }
         });

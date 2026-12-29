@@ -2103,61 +2103,55 @@ async fn sendfile_unfinished_transfer(
 async fn serve_unfinished_sendfile(
     conn: ClientConn<'_>,
     conn_details: ConnectionDetails,
-    mut dl_status: StatusReader,
+    dl_status: StatusReader,
     headers: RangeRequestHeaders<'_>,
 ) -> ZeroCopyResult {
     // Wait for the download to leave the Init state; a complete copy
     // (Verifying/Finished) is served like any cached file, an in-progress
     // one below via the partial file plus its status.
-    let (file, file_path, total_size, status_meta) =
-        match await_serveable(&mut dl_status, &conn_details).await {
-            Ok(Serveable::InProgress {
-                file,
-                path,
-                content_length,
-                meta,
-            }) => (file, path, content_length, meta),
-            Ok(Serveable::Complete { file, path, meta }) => {
-                return serve_file_via_sendfile(
-                    conn,
-                    &conn_details,
-                    &file,
-                    &path,
-                    headers,
-                    Some(&meta),
-                )
-                .await
-                .into();
-            }
-            Err(failure @ JoinFailure::Declined(Declined::VerifyThrottled { remaining: _ })) => {
-                // Same answer and keep-alive handling as the pre-upstream
-                // throttle gate (`splice_proxy`).
-                let (status, msg) = failure.response_parts();
-                return match conn.write_invalid(status, msg, failure.retry_after()).await {
-                    Ok(()) => ZeroCopyResult::Served(conn.action),
-                    Err(err) => {
-                        debug!(
-                            "Failed to write verify-throttle response to client {}:  {}",
-                            conn_details.client,
-                            ErrorReport(&err)
-                        );
-                        ZeroCopyResult::Closed
-                    }
-                };
-            }
-            Err(
-                failure @ (JoinFailure::Aborted(_)
-                | JoinFailure::Discarded
-                | JoinFailure::Declined(_)
-                | JoinFailure::CacheAccess),
-            ) => {
-                let (status, msg) = failure.response_parts();
-                return ZeroCopyResult::Invalid { status, msg };
-            }
-        };
+    let growing = match await_serveable(dl_status, &conn_details).await {
+        Ok(Serveable::InProgress(growing)) => growing,
+        Ok(Serveable::Complete { file, path, meta }) => {
+            return serve_file_via_sendfile(
+                conn,
+                &conn_details,
+                &file,
+                &path,
+                headers,
+                Some(&meta),
+            )
+            .await
+            .into();
+        }
+        Err(failure @ JoinFailure::Declined(Declined::VerifyThrottled { remaining: _ })) => {
+            // Same answer and keep-alive handling as the pre-upstream
+            // throttle gate (`splice_proxy`).
+            let (status, msg) = failure.response_parts();
+            return match conn.write_invalid(status, msg, failure.retry_after()).await {
+                Ok(()) => ZeroCopyResult::Served(conn.action),
+                Err(err) => {
+                    debug!(
+                        "Failed to write verify-throttle response to client {}:  {}",
+                        conn_details.client,
+                        ErrorReport(&err)
+                    );
+                    ZeroCopyResult::Closed
+                }
+            };
+        }
+        Err(
+            failure @ (JoinFailure::Aborted(_)
+            | JoinFailure::Discarded
+            | JoinFailure::Declined(_)
+            | JoinFailure::CacheAccess),
+        ) => {
+            let (status, msg) = failure.response_parts();
+            return ZeroCopyResult::Invalid { status, msg };
+        }
+    };
 
     // We need an exact content length to write a Content-Length header.
-    let ContentLength::Exact(exact_size) = total_size else {
+    let ContentLength::Exact(exact_size) = growing.content_length else {
         warn_once_or_debug!(
             "Unknown content length for in-progress download of {} from mirror {}{}; not serving the joining client via sendfile",
             conn_details.cache_name,
@@ -2169,7 +2163,7 @@ async fn serve_unfinished_sendfile(
             #[cfg(feature = "hyper")]
             plan: HandoffPlan::JoinDownload {
                 conn_details,
-                status: dl_status,
+                status: growing.status,
             },
             #[cfg(feature = "hyper")]
             conn_action: conn.action,
@@ -2179,7 +2173,7 @@ async fn serve_unfinished_sendfile(
     // Joiner: use the in-flight metadata captured from the active-
     // downloads status (no xattr reads — the download file may still be
     // having its xattrs written concurrently).
-    let cache_info = CacheInfo::with_meta(&file, &status_meta);
+    let cache_info = CacheInfo::with_meta(&growing.file, &growing.meta);
 
     // Range handling uses the total upstream size (not the current partial
     // size on disk).
@@ -2189,10 +2183,10 @@ async fn serve_unfinished_sendfile(
         headers,
         &cache_info,
         ServeSource {
-            file: file.file(),
-            path: &file_path,
+            file: growing.file.file(),
+            path: &growing.path,
             size: exact_size.get(),
-            progress: Some(dl_status),
+            progress: Some(growing.status),
         },
     )
     .await

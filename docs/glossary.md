@@ -74,7 +74,7 @@ A new concept gets its entry here in the change that introduces it; a plan adds 
 - **joiner**: a request that finds an in-flight entry and is answered from it instead of fetching: it joins, and gets the download's outcome. Not: late joiner, attach. Other senses of join: path join, SQL join.
 - **attached client**: in splice, the client socket a download also writes to while it runs. Distinct from joiner (a role) and from detached download (a splice download that continues without a client).
 - **registration**: the entry and its status before a download starts. `Registration` hands the entry to the write lease and the status to the download barrier.
-- **status**: how far an in-flight download has come and how it ended. The registration, `DownloadStatusWriter` and `CommitStatusWriter` take turns publishing it. Joiners and readers of the growing file follow it through a `StatusReader`.
+- **status**: how far an in-flight download has come and how it ended. The registration, `DownloadStatusWriter` and `CommitStatusWriter` take turns publishing it. Joiners follow it through a `StatusReader`. A `GrowingFile` carries that same reader with the open file and its validators.
 - **barrier**: the typestate chain `InitBarrier`, `DownloadBarrier`, `RenameBarrier` that owns a download's status and controls its partial. A failed transfer ends through `FailedDownload`.
 - **decline**: end an `InitBarrier` for a request answered without downloading.
 - **commit**: verify a finished download and rename it into the cache. Its blocking job owns the download as a `PendingCommit`. Other senses: SQL commit, git commit.
