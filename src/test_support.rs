@@ -232,8 +232,8 @@ pub(crate) async fn download_barrier(
         .acquire(&details.client, length, 0, partial, &details.cache_name)
         .await
         .unwrap();
-    let origination = active.originate_uncapped(details.key());
-    let init = InitBarrier::new(origination, details, "/debian/download");
+    let origination = active.originate(details);
+    let init = InitBarrier::new(origination, "/debian/download");
     let (barrier, file) = ReservedDownload::for_test(init, reservation, length, target);
     (active, barrier, file)
 }

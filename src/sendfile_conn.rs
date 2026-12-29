@@ -54,7 +54,7 @@ use crate::{
     active_downloads::{Declined, JoinFailure, Serveable, StatusReader, await_serveable},
     build_info::APP_NAME,
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
-    cache_layout::{CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason},
+    cache_layout::{CachedFlavor, ConnectionDetails, LookupOutcome, MissReason},
     cache_metadata,
     cache_paths::CachePath,
     client_counter,
@@ -1061,15 +1061,9 @@ async fn try_sendfile_request(
             }
         };
 
-    // `join()` counts the joiner while the shared lock pins the entry.
-    // Without a Content-Length, pass the same status to Hyper in the
-    // `NotApplicable` plan so it doesn't count the joiner twice.
-    if let Some(dl_status) = appstate.active_downloads.join(conn_details.key()) {
-        // Joiners count like any request of their flavor that found no
-        // usable file. `join()` already bumped `JOINERS_TOTAL`.
-        conn_details.count_lookup(LookupOutcome::Miss(MissReason::InFlight));
-        conn_details.count_fetch_role(FetchRole::Joiner);
-
+    // A successful join counts the lookup and the joiner. Without a
+    // Content-Length, pass the same status to Hyper to preserve both.
+    if let Some(dl_status) = appstate.active_downloads.join(&conn_details) {
         return serve_unfinished_sendfile(
             conn,
             conn_details,
@@ -1174,11 +1168,8 @@ async fn try_sendfile_request(
             }
             Ok(SpliceProxyOutcome::ClientLost) => ZeroCopyResult::Closed,
             Ok(SpliceProxyOutcome::Concurrent { status: dl_status }) => {
-                // Race-loser path: another connection registered the
-                // download between our earlier `join()` (which saw
-                // nothing) and `splice_proxy`'s `originate()`, which handed
-                // back its status and bumped `JOINERS_TOTAL`. The miss
-                // was counted above.
+                // Another connection registered during the disk lookup.
+                // We counted the miss above and registration counted the join.
                 serve_unfinished_sendfile(
                     conn,
                     conn_details,
@@ -1188,8 +1179,7 @@ async fn try_sendfile_request(
                 .await
             }
             Ok(SpliceProxyOutcome::AtCapacity { max }) => {
-                // The metric bump happened inside
-                // `ActiveDownloads::lookup_or_insert`.
+                // Registration already counted the refusal.
                 let (status, msg) = at_capacity_refusal(max, &conn_details);
                 ZeroCopyResult::Rejection {
                     status,

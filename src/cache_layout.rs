@@ -253,14 +253,6 @@ impl MissReason {
     }
 }
 
-/// Registration result, distinct from the earlier disk lookup.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum FetchRole {
-    Originator,
-    Joiner,
-    Refused,
-}
-
 /// On-disk cache layout for a request.  Doubles as the discriminator on
 /// the `(mirror, cache_name)` keys for [`crate::active_downloads`] and
 /// [`crate::cache_metadata`] — without it, a flat-pool file and a
@@ -508,18 +500,6 @@ impl ConnectionDetails {
     #[must_use]
     pub(crate) const fn layout(&self) -> CacheLayout {
         self.resource_kind.layout()
-    }
-
-    /// The caller owns the admission decision; handoffs never repeat it.
-    pub(crate) fn count_fetch_role(&self, role: FetchRole) {
-        if self.client.is_cleanup_synthetic() || self.cached_flavor() != CachedFlavor::Volatile {
-            return;
-        }
-        match role {
-            FetchRole::Originator => metrics::VOLATILE_ORIGINATORS.increment(),
-            FetchRole::Joiner => metrics::VOLATILE_JOINERS.increment(),
-            FetchRole::Refused => metrics::VOLATILE_ADMISSION_REFUSED.increment(),
-        }
     }
 
     #[must_use]

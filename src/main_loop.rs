@@ -457,7 +457,7 @@ pub(crate) async fn main_loop(
         database,
         #[cfg(feature = "hyper")]
         https_client,
-        active_downloads: ActiveDownloads::new(),
+        active_downloads: ActiveDownloads::with_limit(config.max_upstream_downloads),
     };
 
     let (listener, addr) = bind_listener(config.bind_addr, config.bind_port.get())?;

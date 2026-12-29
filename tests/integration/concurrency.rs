@@ -314,11 +314,9 @@ fn joining_client_full_request_on_downloading_file() {
     );
 }
 
-/// `max_upstream_downloads = 1`: while one download is in flight, an
-/// origination for a DIFFERENT file is rejected with the canonical 503, while
-/// a request for the SAME file joins the in-flight download. Enforcement
-/// lives in `ActiveDownloads::lookup_or_insert`, so this must hold for
-/// whichever backend (hyper or splice) serves the miss in the current build.
+/// With one upstream slot, a request for another file gets a 503 while
+/// a request for the same file joins the download. `ActiveDownloads::register`
+/// enforces this for both Hyper and splice.
 #[test]
 fn max_upstream_downloads_rejects_second_origination() {
     let body_size = 400 * 1024;

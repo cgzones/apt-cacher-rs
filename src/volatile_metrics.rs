@@ -141,7 +141,10 @@ mod tests {
     }
     #[test]
     fn volatile_diagnostics_exclude_cleanup_requests() {
-        use crate::cache_layout::{FetchRole, LookupOutcome, MissReason, ResourceKind};
+        use crate::{
+            active_downloads::{ActiveDownloads, Admission},
+            cache_layout::{LookupOutcome, MissReason, ResourceKind},
+        };
         let snapshot = || {
             let mut values = vec![
                 metrics::VOLATILE_HIT.get(),
@@ -180,9 +183,19 @@ mod tests {
         ] {
             details.count_lookup(LookupOutcome::Miss(reason));
         }
-        for role in [FetchRole::Originator, FetchRole::Joiner, FetchRole::Refused] {
-            details.count_fetch_role(role);
-        }
+        let active = ActiveDownloads::with_limit(std::num::NonZero::new(1));
+        let _origin = active.originate(&details);
+        assert!(matches!(
+            active.register(&details),
+            Admission::Joiner { .. }
+        ));
+        #[cfg(feature = "sendfile")]
+        assert!(active.join(&details).is_some());
+        details.cache_name = "stable_Release".to_owned();
+        assert!(matches!(
+            active.register(&details),
+            Admission::AtCapacity { .. }
+        ));
         for renewal in [Renewal::Renewed, Renewal::NoBirthTime, Renewal::Failed] {
             renewal.record(&details);
         }

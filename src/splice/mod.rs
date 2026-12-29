@@ -52,7 +52,7 @@ use tokio::net::TcpStream;
 use tracing::debug;
 
 use crate::cache_conditional::{RangeNotSatisfiable, RangeRequestHeaders, ServeParams};
-use crate::cache_layout::{CachedFlavor, ConnectionDetails, FetchRole};
+use crate::cache_layout::{CachedFlavor, ConnectionDetails};
 use crate::error::ErrorReport;
 use crate::fs_open::{CacheFile, RegularCacheFile, regular_file_metadata_typed};
 use crate::guards::{Consequence, DownloadBarrier, FailedDownload, InitBarrier, StartedDownload};
@@ -960,19 +960,10 @@ pub(crate) async fn splice_proxy(
     // between sendfile's earlier `join()` and our `register()` here: the
     // caller retries as a sendfile joiner. No joiner double count,
     // since `join()` and `register()` are mutually exclusive paths.
-    let origination = match appstate.active_downloads.register(conn_details.key()) {
-        Admission::Originator(origination) => {
-            conn_details.count_fetch_role(FetchRole::Originator);
-            origination
-        }
-        Admission::Joiner { status } => {
-            conn_details.count_fetch_role(FetchRole::Joiner);
-            return Ok(SpliceProxyOutcome::Concurrent { status });
-        }
-        Admission::AtCapacity { max } => {
-            conn_details.count_fetch_role(FetchRole::Refused);
-            return Ok(SpliceProxyOutcome::AtCapacity { max });
-        }
+    let origination = match appstate.active_downloads.register(conn_details) {
+        Admission::Originator(origination) => origination,
+        Admission::Joiner { status } => return Ok(SpliceProxyOutcome::Concurrent { status }),
+        Admission::AtCapacity { max } => return Ok(SpliceProxyOutcome::AtCapacity { max }),
     };
 
     // The dial target: the host the client named (an alias is a real
@@ -988,7 +979,7 @@ pub(crate) async fn splice_proxy(
         "a query-carrying request reached the cached splice drive"
     );
 
-    let ibarrier = InitBarrier::new(origination, conn_details, upstream_path);
+    let ibarrier = InitBarrier::new(origination, upstream_path);
 
     // Before anything goes upstream: a file whose recent checksum failures
     // keep it throttled is declined.

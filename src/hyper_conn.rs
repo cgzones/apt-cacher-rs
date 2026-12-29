@@ -55,7 +55,7 @@ use crate::{
     },
     build_info::{APP_USER_AGENT, APP_VIA},
     cache_conditional::{CacheInfo, RangeRequestHeaders, ServePlan, check_volatile_hit},
-    cache_layout::{CachedFlavor, ConnectionDetails, FetchRole, LookupOutcome, MissReason},
+    cache_layout::{CachedFlavor, ConnectionDetails, LookupOutcome, MissReason},
     cache_metadata::{self, UpstreamMetadata, ValidatorGates, check_upstream_validators},
     cache_paths::CachePath,
     channel_body::{ChannelBody, ChannelEvent},
@@ -1092,16 +1092,14 @@ async fn serve_cache_miss(
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
     loop {
-        return match appstate.active_downloads.register(conn_details.key()) {
+        return match appstate.active_downloads.register(&conn_details) {
             Admission::Originator(origination) => {
-                conn_details.count_fetch_role(FetchRole::Originator);
                 if miss == MissReason::Absent {
                     trace!("File {cache_path} not found, serving new version...");
                 }
                 serve_new_file(conn_details, origination, req, miss, cache_path, appstate).await
             }
             Admission::Joiner { status } => {
-                conn_details.count_fetch_role(FetchRole::Joiner);
                 if miss == MissReason::Absent {
                     trace!(
                         "File {} not found, serving in-download version...",
@@ -1126,7 +1124,6 @@ async fn serve_cache_miss(
                 serve_download(joined, conn_details, &req, Role::Joiner)
             }
             Admission::AtCapacity { max } => {
-                conn_details.count_fetch_role(FetchRole::Refused);
                 let (status, msg) = at_capacity_refusal(max, &conn_details);
                 quick_response(status, msg)
             }
@@ -1550,7 +1547,7 @@ async fn serve_new_file(
     cache_path: CachePath,
     appstate: AppState,
 ) -> Response<ProxyCacheBody> {
-    let barrier = InitBarrier::new(origination, &conn_details, req.uri().path());
+    let barrier = InitBarrier::new(origination, req.uri().path());
     let setup = tokio::task::spawn(async move {
         let answer =
             serve_new_file_worker(&conn_details, barrier, &req, miss, cache_path, &appstate).await;

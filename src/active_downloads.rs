@@ -3,9 +3,9 @@
 //! [`ActiveDownloads`] tracks in-flight downloads by [cache entry](CacheEntryKey)
 //! for every backend and enforces
 //! `max_upstream_downloads`: a new origination at the cap returns
-//! `AtCapacity` from [`ActiveDownloads::register`] (joiners are exempt:
-//! they open no new upstream connection). It drives the joiner,
-//! cap-saturation and cap-rejection metrics itself.
+//! `AtCapacity` from [`ActiveDownloads::register`]. Joiners need no slot.
+//! The registry counts admissions, joins and refusals once, before any
+//! handoff between backends.
 //!
 //! The cap counts [`UpstreamSlot`]s, not entries. An entry outlives its slot
 //! on purpose -- it stays mapped through verification and rename so a joiner
@@ -42,7 +42,9 @@ use http::StatusCode;
 use tokio::sync::watch;
 use tracing::{debug, info};
 
-use crate::cache_layout::{CacheEntryKey, CacheEntryKeyRef, ConnectionDetails};
+use crate::cache_layout::{
+    CacheEntryKey, CacheEntryKeyRef, CachedFlavor, ConnectionDetails, ResourceKind,
+};
 use crate::cache_metadata::UpstreamMetadata;
 use crate::client_info::ClientInfo;
 use crate::error::ErrorReport;
@@ -52,7 +54,7 @@ use crate::mem_usage::{ARC_HEADER, Footprint};
 use crate::relay_limiter;
 use crate::transfer_error::{DeliveryFailure, DownloadFailure, ReportedDownloadFailure};
 use crate::upstream_head::{ContentLength, ResponseRejection};
-use crate::{cache_paths::CachePath, global_config, metrics, verify_throttle, warn_once_or_info};
+use crate::{cache_paths::CachePath, metrics, verify_throttle, warn_once_or_info};
 
 /// The shared `Cancelled` every unexplained drop publishes.
 pub(crate) static CANCELLED_DOWNLOAD: LazyLock<Arc<DownloadFailure>> =
@@ -691,9 +693,18 @@ impl ActiveDownloadEntry {
     }
 }
 
-fn record_join(count: usize) {
+/// Only client demand for volatile indexes contributes to the role counters.
+/// Account for each decision before any backend handoff.
+fn record_volatile(details: &ConnectionDetails, counter: &metrics::Counter) {
+    if details.cached_flavor() == CachedFlavor::Volatile && !details.client.is_cleanup_synthetic() {
+        counter.increment();
+    }
+}
+
+fn record_join(details: &ConnectionDetails, count: usize) {
     metrics::JOINERS_TOTAL.increment();
     metrics::JOINER_PEAK_PER_DOWNLOAD.update(count as u64);
+    record_volatile(details, &metrics::VOLATILE_JOINERS);
 }
 
 #[derive(Debug)]
@@ -701,12 +712,7 @@ struct Registry {
     /// Keyed by the allocation the download's barrier chain names its entry
     /// with ([`Registration::key`]).
     entries: HashMap<Arc<CacheEntryKey>, ActiveDownloadEntry>,
-    /// Alive [`UpstreamSlot`] tokens, which is what `max_upstream_downloads`
-    /// caps. Written only by [`UpstreamSlot::mint`] and [`UpstreamSlot`]'s
-    /// `Drop`, which also move the saturation latch.
-    upstream_slots: usize,
-    /// Count a saturation episode once until every slot drains.
-    at_cap: bool,
+    slots: UpstreamSlots,
     #[cfg(test)]
     last_retirement: Option<Retirement>,
 }
@@ -737,7 +743,7 @@ impl std::fmt::Debug for ActiveDownloads {
         let guard = self.inner.read();
         f.debug_struct("ActiveDownloads")
             .field("entries", &guard.entries)
-            .field("upstream_slots", &guard.upstream_slots)
+            .field("upstream_slots", &guard.slots.in_use)
             .finish()
     }
 }
@@ -761,38 +767,56 @@ impl std::fmt::Debug for UpstreamSlot {
     }
 }
 
-impl UpstreamSlot {
-    /// Called under the registry's write lock, after the caller has refused
-    /// the origination if the count is at `max`.
-    fn mint(
-        upstream_slots: &mut usize,
-        at_cap: &mut bool,
-        registry: &ActiveDownloads,
-        max: Option<NonZero<usize>>,
-    ) -> Self {
-        *upstream_slots += 1;
+/// The cap applies while the upstream is in use, independently of
+/// registrations that live on through verification and rename.
+#[derive(Debug, Default)]
+struct UpstreamSlots {
+    limit: Option<NonZero<usize>>,
+    in_use: usize,
+    /// Count a new saturation episode only after a full drain.
+    saturated_since_idle: bool,
+}
+
+impl UpstreamSlots {
+    fn reached_limit(&self) -> Option<NonZero<usize>> {
+        self.limit.filter(|max| self.in_use >= max.get())
+    }
+
+    /// Called only for a vacant entry under the registry's write lock.
+    fn try_acquire(&mut self) -> Result<usize, NonZero<usize>> {
+        if let Some(max) = self.reached_limit() {
+            return Err(max);
+        }
+        self.in_use += 1;
         metrics::UPSTREAM_DOWNLOADS_ADMITTED.increment();
-        record_cap_saturation(*upstream_slots, max, at_cap);
-        Self {
-            registry: registry.clone(),
+        if self.reached_limit().is_some() {
+            metrics::UPSTREAM_DOWNLOAD_CAP_CLOCK.enter();
+            if !self.saturated_since_idle {
+                self.saturated_since_idle = true;
+                metrics::UPSTREAM_DOWNLOAD_CAP_TRANSITIONS.increment();
+            }
+        }
+        Ok(self.in_use)
+    }
+
+    fn release(&mut self) {
+        // A refill can start another clock span in the same episode.
+        if self.reached_limit().is_some() {
+            metrics::UPSTREAM_DOWNLOAD_CAP_CLOCK.leave();
+        }
+        self.in_use = self
+            .in_use
+            .checked_sub(1)
+            .expect("every released slot was acquired");
+        if self.in_use == 0 {
+            self.saturated_since_idle = false;
         }
     }
 }
 
 impl Drop for UpstreamSlot {
     fn drop(&mut self) {
-        let mut guard = self.registry.inner.write();
-        guard.upstream_slots = guard
-            .upstream_slots
-            .checked_sub(1)
-            .expect("every released slot was minted");
-        let Registry {
-            upstream_slots,
-            at_cap,
-            ..
-        } = &mut *guard;
-        record_cap_drain(*upstream_slots, at_cap);
-        drop(guard);
+        self.registry.inner.write().slots.release();
     }
 }
 
@@ -900,9 +924,11 @@ pub(crate) struct Origination {
     /// Declared first: see [`UpstreamSlot`].
     pub(crate) slot: UpstreamSlot,
     pub(crate) registration: Registration,
+    /// Use the same classification for integrity checks as for the cache key.
+    pub(crate) resource_kind: ResourceKind,
 }
 
-/// Outcome of [`ActiveDownloads::register`]. Joiner accounting is
+/// Outcome of [`ActiveDownloads::register`]. Admission accounting is
 /// already complete when this returns; the status handle stays alive even
 /// after the registry entry is retired.
 pub(crate) enum Admission {
@@ -936,39 +962,25 @@ pub(crate) fn at_capacity_refusal(
     )
 }
 
-/// Called under the registry's write lock: counts the first saturation since
-/// the last full drain.
-fn record_cap_saturation(upstream_slots: usize, max: Option<NonZero<usize>>, at_cap: &mut bool) {
-    if max.is_some_and(|max| upstream_slots >= max.get()) {
-        metrics::UPSTREAM_DOWNLOAD_CAP_CLOCK.enter();
-        if !*at_cap {
-            *at_cap = true;
-            metrics::UPSTREAM_DOWNLOAD_CAP_TRANSITIONS.increment();
-        }
-    }
-}
-
-/// Any release stops the time-at-cap span, but only a full drain clears
-/// the transition latch.
-fn record_cap_drain(upstream_slots: usize, at_cap: &mut bool) {
-    metrics::UPSTREAM_DOWNLOAD_CAP_CLOCK.leave();
-    if upstream_slots == 0 {
-        *at_cap = false;
-    }
-}
-
 impl ActiveDownloads {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_limit(limit: Option<NonZero<usize>>) -> Self {
         Self {
             inner: Arc::new(parking_lot::RwLock::new(Registry {
                 entries: HashMap::new(),
-                upstream_slots: 0,
-                at_cap: false,
+                slots: UpstreamSlots {
+                    limit,
+                    ..UpstreamSlots::default()
+                },
                 #[cfg(test)]
                 last_retirement: None,
             })),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::with_limit(None)
     }
 
     /// Every mapped entry, whether or not its upstream connection is still
@@ -1007,82 +1019,65 @@ impl ActiveDownloads {
     /// `max_upstream_downloads` is compared against.
     #[must_use]
     pub(crate) fn upstream_slots(&self) -> usize {
-        self.inner.read().upstream_slots
+        self.inner.read().slots.in_use
     }
 
-    /// [`Self::register`] with an explicit cap, so unit tests need no global
-    /// configuration.
-    ///
-    /// The cap check happens under the same write lock as the insert and the
-    /// slot mint, so no check-then-insert race can overshoot it. Joiners
-    /// are exempt: an occupied entry opens no new upstream connection.
-    fn lookup_or_insert(
-        &self,
-        keyref: CacheEntryKeyRef<'_>,
-        max_upstream_downloads: Option<NonZero<usize>>,
-    ) -> Admission {
+    /// Originate or join a download after a cache miss. The caller has
+    /// counted the miss. Record the admission before any backend handoff.
+    #[must_use]
+    pub(crate) fn register(&self, details: &ConnectionDetails) -> Admission {
+        // The cap check and insert share the write lock. An occupied
+        // entry never needs a new slot.
+        let keyref = details.key();
         let mut guard = self.inner.write();
-        let Registry {
-            entries,
-            upstream_slots,
-            at_cap,
-            #[cfg(test)]
-                last_retirement: _,
-        } = &mut *guard;
-        let ventry = match entries.entry_ref(&keyref) {
+        let registry = &mut *guard;
+        let ventry = match registry.entries.entry_ref(&keyref) {
             EntryRef::Occupied(oentry) => {
                 let (status, count) = oentry.get().join();
                 drop(guard);
-                record_join(count);
+                record_join(details, count);
                 return Admission::Joiner { status };
             }
             EntryRef::Vacant(ventry) => ventry,
         };
-        // The slot count, not the map length: an entry whose upstream
-        // connection is already back in the pool holds nothing the cap
-        // protects.
-        let reached = max_upstream_downloads.filter(|max| *upstream_slots >= max.get());
-        let outcome = if let Some(max) = reached {
-            Admission::AtCapacity { max }
-        } else {
-            let key = Arc::new(keyref.to_owned());
-            let (writer, status) = PendingAbort::new();
-            ventry.insert_with_key(Arc::clone(&key), ActiveDownloadEntry::new(status));
-            Admission::Originator(Origination {
-                slot: UpstreamSlot::mint(upstream_slots, at_cap, self, max_upstream_downloads),
-                registration: Registration {
-                    entry: Arc::new(EntryGuard {
-                        registry: self.clone(),
-                        key,
-                    }),
-                    status: writer,
-                },
-            })
+        let in_use = match registry.slots.try_acquire() {
+            Ok(count) => count,
+            Err(max) => {
+                drop(guard);
+                metrics::UPSTREAM_DOWNLOAD_REJECTED_CAP.increment();
+                record_volatile(details, &metrics::VOLATILE_ADMISSION_REFUSED);
+                return Admission::AtCapacity { max };
+            }
         };
-        let upstream_slots = *upstream_slots;
+        let key = Arc::new(keyref.to_owned());
+        let (writer, status) = PendingAbort::new();
+        ventry.insert_with_key(Arc::clone(&key), ActiveDownloadEntry::new(status));
         drop(guard);
 
-        metrics::ACTIVE_UPSTREAM_DOWNLOADS_PEAK.update(upstream_slots as u64);
-        if matches!(outcome, Admission::AtCapacity { max: _ }) {
-            metrics::UPSTREAM_DOWNLOAD_REJECTED_CAP.increment();
-        }
-        outcome
+        metrics::ACTIVE_UPSTREAM_DOWNLOADS_PEAK.update(in_use as u64);
+        record_volatile(details, &metrics::VOLATILE_ORIGINATORS);
+        Admission::Originator(Origination {
+            resource_kind: details.resource_kind,
+            slot: UpstreamSlot {
+                registry: self.clone(),
+            },
+            registration: Registration {
+                entry: Arc::new(EntryGuard {
+                    registry: self.clone(),
+                    key,
+                }),
+                status: writer,
+            },
+        })
     }
 
-    /// Originate a new download, or join the one already in flight.
-    #[must_use]
-    pub(crate) fn register(&self, key: CacheEntryKeyRef<'_>) -> Admission {
-        self.lookup_or_insert(key, global_config().max_upstream_downloads)
-    }
-
-    /// Build the ordinary slot-owning origination without process globals.
+    /// Tests that need a newly registered download.
     #[cfg(test)]
-    pub(crate) fn originate_uncapped(&self, key: CacheEntryKeyRef<'_>) -> Origination {
-        match self.lookup_or_insert(key, None) {
-            Admission::Originator(origination) => Some(origination),
-            Admission::Joiner { .. } | Admission::AtCapacity { .. } => None,
-        }
-        .expect("test key must be newly registered")
+    pub(crate) fn originate(&self, details: &ConnectionDetails) -> Origination {
+        let Admission::Originator(origin) = self.register(details) else {
+            unreachable!("test download must have a vacant key and a free slot");
+        };
+        origin
     }
 
     /// Whether `key` is still registered, for the download `status` is of.
@@ -1103,7 +1098,7 @@ impl ActiveDownloads {
         #[cfg(test)]
         {
             guard.last_retirement = Some(Retirement {
-                upstream_slots: guard.upstream_slots,
+                upstream_slots: guard.slots.in_use,
                 claimed_partials: crate::partial_claim::claimed(),
             });
         }
@@ -1118,7 +1113,9 @@ impl ActiveDownloads {
         self.inner.write().last_retirement.take()
     }
 
-    /// Join an in-flight download; `None` if none is in flight for this key.
+    /// Probe before looking on disk. A successful join counts as both a
+    /// cache miss and an admission. On a miss here, the disk lookup still
+    /// has to decide whether the request is a hit or miss.
     ///
     /// When `serve_unfinished_sendfile` cannot frame the response (upstream
     /// omitted Content-Length) the returned status travels to hyper inside
@@ -1126,11 +1123,15 @@ impl ActiveDownloads {
     /// `register()`.
     #[cfg(feature = "sendfile")]
     #[must_use]
-    pub(crate) fn join(&self, key: CacheEntryKeyRef<'_>) -> Option<StatusReader> {
+    pub(crate) fn join(&self, details: &ConnectionDetails) -> Option<StatusReader> {
+        use crate::cache_layout::{LookupOutcome, MissReason};
+
         // Sendfile probes every cacheable request. Both a miss and a join
         // take a single lookup under the shared lock.
+        let key = details.key();
         let (status, count) = self.inner.read().entries.get(&key)?.join();
-        record_join(count);
+        details.count_lookup(LookupOutcome::Miss(MissReason::InFlight));
+        record_join(details, count);
         Some(status)
     }
 }
@@ -1139,7 +1140,7 @@ impl ActiveDownloads {
 mod tests {
     use super::*;
     use crate::deb_mirror::Mirror;
-    use crate::test_support::{structured_mirror, structured_pool_key as key};
+    use crate::test_support::{connection_details, structured_mirror};
     use crate::transfer_error::UpstreamError;
 
     fn test_mirror() -> Mirror {
@@ -1165,7 +1166,7 @@ mod tests {
         std::fs::write(&path, b"the next download, still growing").unwrap();
 
         let meta = Arc::new(UpstreamMetadata::default());
-        let conn = crate::test_support::connection_details("a.deb");
+        let conn = connection_details("a.deb");
         let (download, status) = DownloadStatusWriter::unregistered(
             file,
             path.into(),
@@ -1216,7 +1217,7 @@ mod tests {
     async fn a_joiner_keeps_the_ping_sent_during_its_stat() {
         use futures_util::FutureExt as _;
 
-        let conn = crate::test_support::connection_details("growing.deb");
+        let conn = connection_details("growing.deb");
         let (download, status) = downloading();
         let joined = join_with(status, &conn, |file, path| {
             let result = RegularCacheFile::shared(file, path);
@@ -1240,7 +1241,7 @@ mod tests {
     #[tokio::test]
     async fn an_abort_takes_the_file_out_of_the_status() {
         crate::test_support::install_runtime_details();
-        let conn = crate::test_support::connection_details("rejected.deb");
+        let conn = connection_details("rejected.deb");
         for reason in [
             Some(DiscardReason::ChecksumMismatch),
             Some(DiscardReason::Cache),
@@ -1261,7 +1262,7 @@ mod tests {
     #[tokio::test]
     async fn a_rejection_published_during_the_joiners_stat_turns_it_away() {
         crate::test_support::install_runtime_details();
-        let conn = crate::test_support::connection_details("raced.deb");
+        let conn = connection_details("raced.deb");
         let (download, status) = downloading();
         let commit = download.begin_verify();
         let joined = join_with(status, &conn, |file, path| {
@@ -1278,7 +1279,7 @@ mod tests {
     #[tokio::test]
     async fn a_failure_published_during_the_in_progress_joiners_stat_turns_it_away() {
         crate::test_support::install_runtime_details();
-        let conn = crate::test_support::connection_details("raced.deb");
+        let conn = connection_details("raced.deb");
         let (download, status) = downloading();
         let failure = DownloadFailure::from(UpstreamError::protocol("short body"))
             .conclude(&conn.mirror, format_args!("short body"));
@@ -1304,7 +1305,7 @@ mod tests {
     #[tokio::test]
     async fn a_drain_starting_during_the_joiners_stat_turns_it_away() {
         crate::test_support::install_runtime_details();
-        let conn = crate::test_support::connection_details("draining.deb");
+        let conn = connection_details("draining.deb");
         let (download, status) = downloading();
         let failure = DownloadFailure::from(UpstreamError::protocol("short body"))
             .conclude(&conn.mirror, format_args!("short body"));
@@ -1399,8 +1400,9 @@ mod tests {
     #[test]
     fn a_status_moves_only_forward() {
         let ad = ActiveDownloads::new();
-        let Origination { slot, registration } =
-            ad.originate_uncapped(key(&test_mirror(), "a.deb"));
+        let Origination {
+            slot, registration, ..
+        } = ad.originate(&connection_details("a.deb"));
         let status = registration.reader();
         assert!(matches!(status.snapshot(), ActiveDownloadStatus::Init));
         assert!(status.ended().is_none());
@@ -1439,12 +1441,11 @@ mod tests {
     async fn an_origination_dropped_undriven_ends_cancelled_and_retired() {
         crate::test_support::install_runtime_details();
         let ad = ActiveDownloads::new();
-        let mirror = test_mirror();
-        let origination = ad.originate_uncapped(key(&mirror, "a.deb"));
-        let Admission::Joiner { status } = ad.lookup_or_insert(key(&mirror, "a.deb"), None) else {
+        let conn = connection_details("a.deb");
+        let origination = ad.originate(&conn);
+        let Admission::Joiner { status } = ad.register(&conn) else {
             unreachable!("the key is registered");
         };
-        let conn = crate::test_support::connection_details("a.deb");
         let joiner = tokio::spawn({
             let ad = ad.clone();
             async move {
@@ -1469,14 +1470,14 @@ mod tests {
     }
 
     #[test]
-    fn lookup_or_insert_joiner_peak_counts_per_entry() {
+    fn registration_joiner_peak_counts_per_entry() {
         let ad = ActiveDownloads::new();
-        let mirror = test_mirror();
-        let _orig = ad.lookup_or_insert(key(&mirror, "foo.deb"), None);
+        let details = connection_details("foo.deb");
+        let _orig = ad.originate(&details);
         for _ in 0..3 {
-            let _join = ad.lookup_or_insert(key(&mirror, "foo.deb"), None);
+            let _join = ad.register(&details);
         }
-        let key = key(&mirror, "foo.deb");
+        let key = details.key();
         let joiners = ad
             .inner
             .read()
@@ -1492,12 +1493,12 @@ mod tests {
     #[test]
     fn concurrent_joins_count_once_and_follow_the_same_download() {
         let active = ActiveDownloads::new();
-        let mirror = test_mirror();
-        let key = key(&mirror, "shared.deb");
-        assert!(active.join(key).is_none());
-        let download = active.originate_uncapped(key);
+        let mut details = connection_details("sid_Release");
+        details.resource_kind = ResourceKind::Release;
+        let key = details.key();
+        assert!(active.join(&details).is_none());
+        let download = active.originate(&details);
         let reader = download.registration.reader();
-        let before = metrics::JOINERS_TOTAL.get();
         let start = std::sync::Barrier::new(4);
         let (done, completed) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
@@ -1508,7 +1509,7 @@ mod tests {
                 scope.spawn(|| {
                     start.wait();
                     for _ in 0..64 {
-                        let joined = active.join(key).expect("still registered");
+                        let joined = active.join(&details).expect("still registered");
                         assert!(joined.0.same_channel(&reader.0));
                     }
                     done.send(()).unwrap();
@@ -1525,30 +1526,32 @@ mod tests {
             assert_eq!(count, 256);
         });
         drop(download);
-        assert!(active.join(key).is_none());
-        assert!(metrics::JOINERS_TOTAL.get() >= before + 256);
-        assert!(metrics::JOINER_PEAK_PER_DOWNLOAD.get() >= 256);
+        assert!(active.join(&details).is_none());
+        assert_eq!(metrics::JOINERS_TOTAL.get(), 256);
+        assert_eq!(metrics::JOINER_PEAK_PER_DOWNLOAD.get(), 256);
+        assert_eq!(metrics::VOLATILE_JOINERS.get(), 256);
+        assert_eq!(metrics::VOLATILE_REFETCHED.get(), 256);
+        assert_eq!(metrics::VOLATILE_IN_FLIGHT.get(), 256);
     }
 
     #[test]
-    fn lookup_or_insert_originates_up_to_the_cap_and_rejects_past_it() {
-        let mirror = test_mirror();
+    fn registration_originates_up_to_the_cap_and_rejects_past_it() {
         let names = ["a.deb", "b.deb", "c.deb"];
         for cap in [1, 2] {
-            let ad = ActiveDownloads::new();
             let max = NonZero::new(cap).expect("nonzero");
+            let ad = ActiveDownloads::with_limit(Some(max));
             let (below, at) = names.split_at(cap);
             // Held: dropping an origination frees its slot.
             let admitted: Vec<_> = below
                 .iter()
-                .map(|name| ad.lookup_or_insert(key(&mirror, name), Some(max)))
+                .map(|name| ad.register(&connection_details(name)))
                 .collect();
             assert!(
                 admitted
                     .iter()
                     .all(|admission| matches!(admission, Admission::Originator(_)))
             );
-            let rejected = ad.lookup_or_insert(key(&mirror, at[0]), Some(max));
+            let rejected = ad.register(&connection_details(at[0]));
             assert!(matches!(rejected, Admission::AtCapacity { max: m } if m == max));
             assert_eq!(ad.len(), cap, "rejected origination must not insert");
             assert_eq!(
@@ -1560,15 +1563,65 @@ mod tests {
     }
 
     #[test]
-    fn lookup_or_insert_allows_join_at_cap() {
-        let ad = ActiveDownloads::new();
-        let mirror = test_mirror();
+    fn registration_allows_join_at_cap() {
         let max = NonZero::new(1).expect("nonzero");
-        let first = ad.lookup_or_insert(key(&mirror, "a.deb"), Some(max));
+        let ad = ActiveDownloads::with_limit(Some(max));
+        let first = ad.register(&connection_details("a.deb"));
         assert!(matches!(first, Admission::Originator(_)));
-        let join = ad.lookup_or_insert(key(&mirror, "a.deb"), Some(max));
+        let join = ad.register(&connection_details("a.deb"));
         assert!(matches!(join, Admission::Joiner { .. }));
         assert_eq!(ad.upstream_slots(), 1, "a join mints no slot");
+    }
+
+    /// Both keys race for the sole slot. The other request for the winning
+    /// key joins it, even when it runs after both refusals.
+    #[test]
+    fn concurrent_registrations_share_the_last_slot_only_for_the_same_key() {
+        let active = &ActiveDownloads::with_limit(NonZero::new(1));
+        let [a, b] = ["stable_Release", "sid_Release"].map(|name| {
+            let mut details = connection_details(name);
+            details.resource_kind = ResourceKind::Release;
+            details
+        });
+        let requests = [&a, &b, &a, &b];
+        let start = &std::sync::Barrier::new(requests.len());
+        // Keep the winning registration until all four decisions are final.
+        let admissions = std::thread::scope(|scope| {
+            requests
+                .map(|details| {
+                    scope.spawn(move || {
+                        start.wait();
+                        active.register(details)
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+
+        let winner = admissions
+            .iter()
+            .find_map(|admission| match admission {
+                Admission::Originator(origin) => Some(&origin.registration),
+                Admission::Joiner { .. } | Admission::AtCapacity { .. } => None,
+            })
+            .expect("one free slot");
+        let reader = winner.reader();
+        for (request, admission) in requests.into_iter().zip(&admissions) {
+            let same_key = request.key().equivalent(winner.key());
+            match admission {
+                Admission::Originator(_) => assert!(same_key),
+                Admission::Joiner { status } => {
+                    assert!(same_key);
+                    assert!(status.0.same_channel(&reader.0));
+                }
+                Admission::AtCapacity { .. } => assert!(!same_key),
+            }
+        }
+        assert_eq!((active.len(), active.upstream_slots()), (1, 1));
+        assert_eq!(metrics::VOLATILE_ORIGINATORS.get(), 1);
+        assert_eq!(metrics::VOLATILE_JOINERS.get(), 1);
+        assert_eq!(metrics::VOLATILE_ADMISSION_REFUSED.get(), 2);
+        drop(admissions);
+        assert_eq!((active.len(), active.upstream_slots()), (0, 0));
     }
 
     /// The cap follows the slot, not the entry: an entry whose slot is gone
@@ -1577,13 +1630,13 @@ mod tests {
     /// still held does not.
     #[test]
     fn cap_frees_when_the_slot_drops_not_when_the_entry_goes() {
-        let ad = ActiveDownloads::new();
-        let mirror = test_mirror();
         let max = NonZero::new(1).expect("nonzero");
-        let first = ad.lookup_or_insert(key(&mirror, "a.deb"), Some(max));
+        let ad = ActiveDownloads::with_limit(Some(max));
+        let first = ad.register(&connection_details("a.deb"));
         let Admission::Originator(Origination {
             slot,
             registration: _registration,
+            ..
         }) = first
         else {
             unreachable!("an empty registry originates");
@@ -1593,10 +1646,11 @@ mod tests {
         drop(slot);
         assert_eq!(ad.len(), 1, "the entry outlives its slot");
         assert_eq!(ad.upstream_slots(), 0, "dropping the slot frees it");
-        let second = ad.lookup_or_insert(key(&mirror, "b.deb"), Some(max));
+        let second = ad.register(&connection_details("b.deb"));
         let Admission::Originator(Origination {
             slot: second_slot,
             registration: second_registration,
+            ..
         }) = second
         else {
             unreachable!("a committing entry holds no slot, so the cap admits the origination");
@@ -1605,7 +1659,7 @@ mod tests {
         // Entry retired, slot still held: nothing the cap counts changed.
         drop(second_registration);
         assert_eq!(ad.upstream_slots(), 1, "the entry does not hold the slot");
-        let third = ad.lookup_or_insert(key(&mirror, "c.deb"), Some(max));
+        let third = ad.register(&connection_details("c.deb"));
         assert!(matches!(third, Admission::AtCapacity { max: _ }));
         drop(second_slot);
         assert_eq!(ad.upstream_slots(), 0);
@@ -1613,52 +1667,45 @@ mod tests {
 
     #[test]
     fn saturation_latches_until_full_drain_and_is_owned_by_each_registry() {
-        let registry = ActiveDownloads::new();
-        let other = ActiveDownloads::new();
-        let max = NonZero::new(2);
-        let mint = |registry: &ActiveDownloads| {
-            let mut state = registry.inner.write();
-            let Registry {
-                upstream_slots,
-                at_cap,
-                ..
-            } = &mut *state;
-            let slot = UpstreamSlot::mint(upstream_slots, at_cap, registry, max);
-            drop(state);
-            slot
-        };
-        let first = mint(&registry);
-        assert!(!registry.inner.read().at_cap);
-        let second = mint(&registry);
-        assert!(registry.inner.read().at_cap);
+        let registry = ActiveDownloads::with_limit(NonZero::new(2));
+        let other = ActiveDownloads::with_limit(NonZero::new(2));
+        let admit =
+            |registry: &ActiveDownloads, name| registry.originate(&connection_details(name));
+        let clock = &metrics::UPSTREAM_DOWNLOAD_CAP_CLOCK;
+        let episodes = &metrics::UPSTREAM_DOWNLOAD_CAP_TRANSITIONS;
+        let first = admit(&registry, "a.deb");
+        assert!(!clock.is_at_cap());
+        let second = admit(&registry, "b.deb");
+        assert!(clock.is_at_cap());
+        assert_eq!(episodes.get(), 1);
         drop(second);
-        assert!(
-            registry.inner.read().at_cap,
-            "partial drain keeps the episode"
-        );
-        let refill = mint(&registry);
+        assert!(!clock.is_at_cap());
+        let refill = admit(&registry, "b.deb");
+        assert!(clock.is_at_cap());
+        assert_eq!(episodes.get(), 1, "partial drain keeps the episode");
         drop(first);
         drop(refill);
-        assert!(!registry.inner.read().at_cap, "full drain ends the episode");
-        let first = mint(&registry);
-        let second = mint(&registry);
-        let other_slot = mint(&other);
-        drop(other_slot);
+        assert!(!clock.is_at_cap());
+
+        let first = admit(&registry, "a.deb");
+        let second = admit(&registry, "b.deb");
+        assert_eq!(episodes.get(), 2, "full drain ends the episode");
+        drop(admit(&other, "a.deb"));
         assert!(
-            registry.inner.read().at_cap,
-            "another registry cannot clear the latch"
+            clock.is_at_cap(),
+            "an unrelated release cannot stop the clock"
         );
         drop(first);
         drop(second);
+        assert!(!clock.is_at_cap());
     }
 
     #[test]
-    fn lookup_or_insert_unlimited_without_cap() {
+    fn registration_unlimited_without_cap() {
         let ad = ActiveDownloads::new();
-        let mirror = test_mirror();
         let mut admissions = Vec::new();
         for name in ["a.deb", "b.deb", "c.deb", "d.deb"] {
-            let result = ad.lookup_or_insert(key(&mirror, name), None);
+            let result = ad.register(&connection_details(name));
             assert!(matches!(result, Admission::Originator(_)));
             admissions.push(result);
         }

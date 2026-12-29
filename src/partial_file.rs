@@ -1368,7 +1368,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let origin = active.originate_uncapped(details.key());
+            let origin = active.originate(&details);
             let status = origin.registration.reader();
             let quota = quota_for(&path);
             let mut prepare = Box::pin(prepare_partial_resume_at(

@@ -40,7 +40,6 @@
 
 use std::{fmt, sync::Arc};
 
-use hashbrown::Equivalent as _;
 use tracing::{error, info, trace, warn};
 
 use crate::{
@@ -376,23 +375,17 @@ impl InitBarrier {
     /// `raw_uri_path` is the client's request path exactly as received
     /// (pre-normalisation, and for the splice backend pre-redirect and
     /// query-stripped) - both backends must agree, or registry keys diverge.
-    pub(crate) fn new(
-        origination: Origination,
-        conn_details: &ConnectionDetails,
-        raw_uri_path: &str,
-    ) -> Self {
-        debug_assert!(
-            conn_details
-                .key()
-                .equivalent(origination.registration.key().as_ref()),
-            "the origination was registered for this request's key"
-        );
-        let Origination { slot, registration } = origination;
+    pub(crate) fn new(origination: Origination, raw_uri_path: &str) -> Self {
+        let Origination {
+            slot,
+            registration,
+            resource_kind,
+        } = origination;
         Self {
             slot,
             partial: PartialDownload::Scratch,
             registration,
-            resource_kind: conn_details.resource_kind,
+            resource_kind,
             raw_uri_path: raw_uri_path.to_owned(),
         }
     }
@@ -967,7 +960,7 @@ mod tests {
         let expected = failed.reported.shared();
         let mut salvage = Box::pin(failed.salvage(std::future::pending()));
         assert!(salvage.as_mut().now_or_never().is_none());
-        let Admission::Joiner { status } = active.register(key.as_ref()) else {
+        let Admission::Joiner { status } = active.register(&details) else {
             unreachable!("the drain still holds the entry");
         };
         let joined = await_serveable(status, &details).now_or_never();
@@ -1298,9 +1291,9 @@ mod tests {
     /// Originate `key` and decline it with `why`; returns the status its
     /// joiners wait on.
     fn decline(active: &ActiveDownloads, key: &CacheEntryKey, why: Declined) -> StatusReader {
-        let origination = active.originate_uncapped(key.as_ref());
+        let origination = active.originate(&details_for(key));
         let status = origination.registration.reader();
-        let barrier = InitBarrier::new(origination, &details_for(key), "/debian/pool/test.deb");
+        let barrier = InitBarrier::new(origination, "/debian/pool/test.deb");
         let (_settled, _) = barrier.decline(why);
         status
     }
@@ -1319,11 +1312,7 @@ mod tests {
     ) -> (DownloadBarrier, DrainedFile) {
         let details = details_for(key);
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
-        let init = InitBarrier::new(
-            active.originate_uncapped(key.as_ref()),
-            &details,
-            "/debian/pool/test.deb",
-        );
+        let init = InitBarrier::new(active.originate(&details), "/debian/pool/test.deb");
         let started = init
             .reserve_from(&CacheQuota::new(0, None), &details.client, length, 0)
             .await
@@ -1455,11 +1444,7 @@ mod tests {
         key: &CacheEntryKey,
         path: &CachePath,
     ) -> InitBarrier {
-        let mut barrier = InitBarrier::new(
-            active.originate_uncapped(key.as_ref()),
-            &details_for(key),
-            "/test.deb",
-        );
+        let mut barrier = InitBarrier::new(active.originate(&details_for(key)), "/test.deb");
         barrier.partial = PartialDownload::Fresh(DownloadPath::keeping(
             PartialClaim::for_entry(path.clone(), barrier.registration.hold_entry()).unwrap(),
             CacheQuota::new(0, None),
@@ -1765,9 +1750,9 @@ mod tests {
         let active = ActiveDownloads::new();
         let key = key("confirmed.deb");
         let details = details_for(&key);
-        let origination = active.originate_uncapped(key.as_ref());
+        let origination = active.originate(&details);
         let status = origination.registration.reader();
-        let barrier = InitBarrier::new(origination, &details, "/confirmed.deb");
+        let barrier = InitBarrier::new(origination, "/confirmed.deb");
         let path = CachePath::from("confirmed.deb");
         let file = shared_cache_file(b"cached");
         let cached = RegularCacheFile::shared(Arc::clone(&file), &path).unwrap();
@@ -1836,7 +1821,7 @@ mod tests {
         }
 
         let originate = || {
-            let origination = active.originate_uncapped(key.as_ref());
+            let origination = active.originate(&details_for(&key));
             let status = origination.registration.reader();
             (origination, status)
         };
@@ -1845,7 +1830,7 @@ mod tests {
         assert_eq!(seen, [(true, 0, 0)], "never driven");
 
         let (origination, status) = originate();
-        let barrier = InitBarrier::new(origination, &details_for(&key), "/test.deb");
+        let barrier = InitBarrier::new(origination, "/test.deb");
         let seen = at_wake(&active, status, || {
             let (_settled, _) = barrier.decline(THROTTLED);
         });
@@ -2403,11 +2388,7 @@ mod tests {
         let active = ActiveDownloads::new();
         let key = key("shared-key.deb");
         let details = details_for(&key);
-        let init = InitBarrier::new(
-            active.originate_uncapped(key.as_ref()),
-            &details,
-            "/test.deb",
-        );
+        let init = InitBarrier::new(active.originate(&details), "/test.deb");
         let identity = Arc::clone(init.registration.key());
         let length = ContentLength::Exact(std::num::NonZero::new(1024).unwrap());
         let started = init
