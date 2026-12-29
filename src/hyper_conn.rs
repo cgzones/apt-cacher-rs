@@ -2573,12 +2573,10 @@ async fn serve_passthrough(
 
     let upstream_authority = upstream_host.format_authority(requested_port);
     let uri = upstream_uri(req.uri(), &upstream_authority);
-    let (exchange, redirect) = match fetch_upstream(
+    let exchange = match forward_get(
         upstream_client,
         &uri,
         FetchMode::Fresh(CachedFlavor::Permanent),
-        &upstream_authority,
-        uri.path(),
     )
     .await
     {
@@ -2587,20 +2585,18 @@ async fn serve_passthrough(
     };
 
     // Only a 2xx from the original mirror proves the index exists there.
-    if redirect.is_none()
-        && exchange.response.status().is_success()
+    if exchange.response.status().is_success()
         && let Some(origin) = Origin::from_path(uri.path(), main_host, requested_port, &client)
     {
         debug!("Extracted origin: {origin:?}");
         send_db_command(DatabaseCommand::Origin(origin, OriginSighting::Upstream)).await;
     }
 
-    let fetched = redirect.as_ref().unwrap_or(&uri);
     relay_response(
         exchange.response,
         Subject::Relay {
-            host: endpoint_of(fetched),
-            path: fetched.path().to_owned(),
+            host: endpoint_of(&uri),
+            path: uri.path().to_owned(),
             client,
             request_received_at: passthrough_request_received_at,
             request_sent: exchange.sent,

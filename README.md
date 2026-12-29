@@ -76,6 +76,8 @@ The proxy's default `https_upgrade_mode = 'Auto'` tries HTTPS first. An attacker
 `https_upgrade_mode = 'Always'` requires upstream HTTPS, except for hosts listed in `http_only_mirrors`.
 Either mode protects only the proxy-to-mirror connection.
 
+For uncached requests such as `/README.txt` or paths with a query string, the proxy returns the first redirect to the client.
+
 APT sends *https://* sources through the same proxy as CONNECT tunnels, which the proxy refuses unless `https_tunnel_enabled` is set and the host is listed in `https_tunnel_allowed_mirrors`.
 Tunneled content is encrypted end to end and is not cached.
 To bypass the proxy for such a host instead, add `Acquire::https::Proxy::<host> "DIRECT";` on the client.

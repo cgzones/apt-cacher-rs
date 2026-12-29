@@ -70,20 +70,18 @@ fn a_followed_redirect_logs_no_userinfo() {
     assert_no_credentials_logged(&server);
 }
 
-/// The completion line of a relay names the redirect target. Splice relays
-/// the redirect of a passthrough instead of following it.
-#[cfg(not(feature = "splice"))]
 #[test]
-fn a_followed_passthrough_redirect_logs_no_userinfo() {
+fn a_relayed_passthrough_redirect_logs_no_userinfo() {
     let target = MockUpstream::status(200, b"readme");
-    let mirror = MockUpstream::fixed(ResponseSpec::new(302, Vec::new()).header(format!(
+    let mirror = MockUpstream::fixed(ResponseSpec::new(302, b"moved").header(format!(
         "Location: http://{USER}:{SECRET}@127.0.0.1:{}/target.txt",
         target.port()
     )));
     let server = TestServer::for_mock("");
-    assert_served(&server, mirror.url("/README.txt"), b"readme");
+    assert_served_status(&server, mirror.url("/README.txt"), 302, b"moved");
+    assert_eq!(target.connection_count(), 0);
     server.expect_log(
-        &format!("/target.txt from endpoint 127.0.0.1:{}", target.port()),
+        &format!("/README.txt from endpoint 127.0.0.1:{}", mirror.port()),
         Duration::from_secs(5),
     );
     assert_no_credentials_logged(&server);
