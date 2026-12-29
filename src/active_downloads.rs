@@ -1,7 +1,7 @@
 //! Coordinated state for in-flight downloads.
 //!
-//! [`ActiveDownloads`] answers "is a download for this (mirror, cache name)
-//! currently in flight?" for every backend, and enforces
+//! [`ActiveDownloads`] tracks in-flight downloads by [cache entry](CacheEntryKey)
+//! for every backend and enforces
 //! `max_upstream_downloads`: a new origination at the cap returns
 //! `AtCapacity` from [`ActiveDownloads::register`] (joiners are exempt:
 //! they open no new upstream connection). It drives the joiner,
@@ -22,11 +22,11 @@
 //!   +--> Finished (an upstream 304) or Aborted
 //! ```
 //!
-//! One watch channel carries it, and the progress pings too: whatever a
-//! [`StatusReader`] waits for, the change of status that ends the wait is
-//! also what wakes it. The [`Registration`] is the other end. It owns the
-//! entry and the only [`StatusWriter`], and the barrier chain in `guards.rs`
-//! owns it.
+//! One watch channel carries the status and the progress pings. The change
+//! that ends a [reader's](StatusReader) wait is also what wakes it. The
+//! sender passes from [registration](Registration) to [download](DownloadStatusWriter)
+//! to [commit](CommitStatusWriter). Each transition consumes its predecessor.
+//! The writer's type determines which transitions are possible.
 
 use std::num::NonZero;
 use std::sync::{Arc, LazyLock};
@@ -44,7 +44,7 @@ use crate::fs_open::{CacheAccessFailure, RegularCacheFile, SharedCacheFile};
 use crate::humanfmt::HumanFmt;
 use crate::mem_usage::{ARC_HEADER, Footprint};
 use crate::relay_limiter;
-use crate::transfer_error::{DeliveryFailure, DownloadFailure};
+use crate::transfer_error::{DeliveryFailure, DownloadFailure, ReportedDownloadFailure};
 use crate::upstream_head::{ContentLength, ResponseRejection};
 use crate::{cache_paths::CachePath, global_config, metrics, verify_throttle, warn_once_or_info};
 
@@ -132,11 +132,14 @@ pub(crate) enum AbortReason {
     /// failure). Readers holding an open handle drain it like `Verifying`
     /// (apt verifies the bytes itself), while anyone still looking for the
     /// file fails: the download file may already be unlinked.
-    /// `checksum_mismatch` marks the verdict that armed the verify throttle,
-    /// so a joiner reading this status answers with the throttle's 503.
-    Discarded {
-        checksum_mismatch: bool,
-    },
+    Discarded(DiscardReason),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DiscardReason {
+    Cache,
+    /// Arms the verify throttle, so a joiner answers with its 503.
+    ChecksumMismatch,
 }
 
 impl AbortReason {
@@ -149,12 +152,10 @@ impl AbortReason {
                 metrics::DOWNLOADS_DECLINED.increment();
                 return;
             }
-            Self::Discarded {
-                checksum_mismatch: true,
-            } => &metrics::DOWNLOADS_ABORTED_CHECKSUM,
-            Self::Discarded {
-                checksum_mismatch: false,
-            } => &metrics::DOWNLOADS_ABORTED_CACHE,
+            Self::Discarded(DiscardReason::ChecksumMismatch) => {
+                &metrics::DOWNLOADS_ABORTED_CHECKSUM
+            }
+            Self::Discarded(DiscardReason::Cache) => &metrics::DOWNLOADS_ABORTED_CACHE,
             Self::Failed(failure) => match failure.as_ref() {
                 DownloadFailure::Upstream(_) => &metrics::DOWNLOADS_ABORTED_UPSTREAM,
                 DownloadFailure::Cache(_) => &metrics::DOWNLOADS_ABORTED_CACHE,
@@ -200,7 +201,7 @@ pub(crate) enum ActiveDownloadStatus {
 }
 
 /// The joiners' and readers' side of a download's status: it can be read and
-/// awaited, but only the [`StatusWriter`] changes it.
+/// awaited. Only the barrier holding the sender can change it.
 ///
 /// The channel's lock is reached only through these methods, so nothing holds
 /// it across an `.await`. The former async lock deadlocked shutdown of a
@@ -253,7 +254,7 @@ impl StatusReader {
             ActiveDownloadStatus::Init | ActiveDownloadStatus::Download { .. } => None,
             ActiveDownloadStatus::Verifying { .. }
             | ActiveDownloadStatus::Finished { .. }
-            | ActiveDownloadStatus::Aborted(AbortReason::Discarded { .. }) => Some(Ok(())),
+            | ActiveDownloadStatus::Aborted(AbortReason::Discarded(_)) => Some(Ok(())),
             ActiveDownloadStatus::Aborted(AbortReason::Failed(failure)) => {
                 Some(Err(DeliveryFailure::Download(Arc::clone(failure))))
             }
@@ -280,171 +281,151 @@ impl StatusReader {
     }
 }
 
-/// The barrier chain's side of a download's status. Only a registration mints
-/// one and it is not `Clone`, so nothing else can end or advance a download.
-///
-/// Each transition checks the state it leaves, and `Finished` and `Aborted`
-/// are terminal: whatever published first stands. Its drop publishes
-/// `Cancelled`, or the failure set by [`Self::fail_with`], if nothing terminal
-/// was published, so a reader never waits for a writer that is gone.
+/// The only sender. A dropped barrier wakes readers with `Cancelled`.
+/// After [`DownloadStatusWriter::failed`] only this guard remains, armed
+/// with the reported failure until the drain ends.
+#[must_use = "dropping this guard publishes the failure"]
 #[derive(Debug)]
-pub(crate) struct StatusWriter {
+pub(crate) struct PendingAbort {
     tx: watch::Sender<ActiveDownloadStatus>,
-    failure: Arc<DownloadFailure>,
+    on_drop: Option<Arc<DownloadFailure>>,
 }
 
-impl StatusWriter {
-    fn new(status: ActiveDownloadStatus) -> (Self, StatusReader) {
-        let (tx, rx) = watch::channel(status);
-        let failure = Arc::clone(&CANCELLED_DOWNLOAD);
-        (Self { tx, failure }, StatusReader(rx))
+impl PendingAbort {
+    fn new() -> (Self, StatusReader) {
+        let (tx, rx) = watch::channel(ActiveDownloadStatus::Init);
+        let on_drop = Some(Arc::clone(&CANCELLED_DOWNLOAD));
+        (Self { tx, on_drop }, StatusReader(rx))
     }
 
-    /// The failure the drop publishes. Nobody learns of it earlier: received
-    /// bytes may still be on their way into the file.
-    pub(crate) fn fail_with(&mut self, failure: Arc<DownloadFailure>) {
-        self.failure = failure;
+    /// Keep the latest value even with no readers. Dropping the old value
+    /// can close the file, so do that outside the channel lock.
+    fn publish(&self, status: ActiveDownloadStatus) {
+        drop(self.tx.send_replace(status));
     }
 
-    /// A reader that counts everything up to now as seen: open or read the
-    /// file only after this.
-    #[must_use]
-    pub(crate) fn reader(&self) -> StatusReader {
-        StatusReader(self.tx.subscribe())
+    fn finish(mut self, file: Arc<SharedCacheFile>, path: CachePath, meta: Arc<UpstreamMetadata>) {
+        self.on_drop = None;
+        self.publish(ActiveDownloadStatus::Finished { file, path, meta });
     }
 
-    /// Wake the readers of the growing file, which read it on waking.
-    pub(crate) fn ping(&self) {
-        self.tx.send_modify(|_status| {});
+    fn abort(mut self, reason: AbortReason) {
+        self.on_drop = None;
+        self.publish_abort(reason);
     }
 
-    /// Swap in the status `next` derives from the current one and wake the
-    /// readers; whether it did. `next` runs with the status locked, but the
-    /// replaced status is dropped after that, since it can close the
-    /// download's file.
-    fn transition(
-        &self,
-        next: impl FnOnce(&ActiveDownloadStatus) -> Option<ActiveDownloadStatus>,
-    ) -> bool {
-        let mut replaced = None;
-        let published = self.tx.send_if_modified(|status| {
-            let Some(next) = next(status) else {
-                return false;
-            };
-            replaced = Some(std::mem::replace(status, next));
-            true
-        });
-        drop(replaced);
-        published
+    fn publish_abort(&self, reason: AbortReason) {
+        reason.count();
+        self.publish(ActiveDownloadStatus::Aborted(reason));
     }
+}
 
-    fn leave_init(&self, next: ActiveDownloadStatus) -> bool {
-        self.transition(|status| matches!(status, ActiveDownloadStatus::Init).then_some(next))
+impl Drop for PendingAbort {
+    fn drop(&mut self) {
+        if let Some(cause) = self.on_drop.take() {
+            self.publish_abort(AbortReason::Failed(cause));
+        }
     }
+}
 
-    /// `Init -> Download`.
-    pub(crate) fn start_download(
-        &self,
+/// The growing file. Only this writer can ping readers or begin verification.
+#[must_use]
+pub(crate) struct DownloadStatusWriter {
+    status: PendingAbort,
+    file: Arc<SharedCacheFile>,
+    meta: Arc<UpstreamMetadata>,
+}
+
+impl DownloadStatusWriter {
+    fn start(
+        status: PendingAbort,
         file: Arc<SharedCacheFile>,
         path: CachePath,
         content_length: ContentLength,
         meta: Arc<UpstreamMetadata>,
-    ) -> bool {
-        self.leave_init(ActiveDownloadStatus::Download {
-            file,
+    ) -> Self {
+        status.publish(ActiveDownloadStatus::Download {
+            file: Arc::clone(&file),
             path,
             content_length,
-            meta,
-        })
-    }
-
-    /// `Download -> Verifying`.
-    pub(crate) fn begin_verify(&self) -> bool {
-        self.transition(|status| match status {
-            ActiveDownloadStatus::Download {
-                file,
-                path,
-                content_length: _,
-                meta,
-            } => Some(ActiveDownloadStatus::Verifying {
-                file: Arc::clone(file),
-                path: path.clone(),
-                meta: Arc::clone(meta),
-            }),
-            ActiveDownloadStatus::Init
-            | ActiveDownloadStatus::Verifying { .. }
-            | ActiveDownloadStatus::Finished { .. }
-            | ActiveDownloadStatus::Aborted(_) => None,
-        })
-    }
-
-    /// `Verifying -> Finished` at `path`, the download's file renamed there;
-    /// its validators if the status was `Verifying`.
-    pub(crate) fn finish_committed(&self, path: CachePath) -> Option<Arc<UpstreamMetadata>> {
-        let mut validators = None;
-        self.transition(|status| match status {
-            ActiveDownloadStatus::Verifying {
-                file,
-                path: _,
-                meta,
-            } => {
-                validators = Some(Arc::clone(meta));
-                Some(ActiveDownloadStatus::Finished {
-                    file: Arc::clone(file),
-                    path,
-                    meta: Arc::clone(meta),
-                })
-            }
-            ActiveDownloadStatus::Init
-            | ActiveDownloadStatus::Download { .. }
-            | ActiveDownloadStatus::Finished { .. }
-            | ActiveDownloadStatus::Aborted(_) => None,
+            meta: Arc::clone(&meta),
         });
-        validators
+        Self { status, file, meta }
     }
 
-    /// `Init -> Finished`: the cached `file` an upstream 304 confirmed.
-    pub(crate) fn finish_revalidated(
-        &self,
-        file: Arc<SharedCacheFile>,
-        path: CachePath,
-        meta: Arc<UpstreamMetadata>,
-    ) -> bool {
-        self.leave_init(ActiveDownloadStatus::Finished { file, path, meta })
+    /// Counts everything up to now as seen. Read the file only after this.
+    pub(crate) fn reader(&self) -> StatusReader {
+        StatusReader(self.status.tx.subscribe())
     }
 
-    /// Any nonterminal status `-> Aborted`.
-    pub(crate) fn abort(&self, reason: AbortReason) -> bool {
-        self.transition(|status| match status {
-            ActiveDownloadStatus::Init
-            | ActiveDownloadStatus::Download { .. }
-            | ActiveDownloadStatus::Verifying { .. } => {
-                reason.count();
-                Some(ActiveDownloadStatus::Aborted(reason))
-            }
-            ActiveDownloadStatus::Finished { .. } | ActiveDownloadStatus::Aborted(_) => None,
-        })
+    pub(crate) fn ping(&self) {
+        self.status.tx.send_modify(|_status| {});
+    }
+
+    /// No more pings or commit. Received bytes may still be on their way
+    /// into the file, so publish the failure only when the guard drops.
+    pub(crate) fn failed(mut self, failure: &ReportedDownloadFailure) -> PendingAbort {
+        self.status.on_drop = Some(failure.shared());
+        self.status
+    }
+
+    /// Wake readers to drain the file, even if the last write had no ping.
+    pub(crate) fn begin_verify(self) -> CommitStatusWriter {
+        let Self { status, file, meta } = self;
+        // Move the file, path and validators together. The channel stays
+        // locked throughout the swap, so readers never see the placeholder.
+        status.tx.send_modify(|current| {
+            let ActiveDownloadStatus::Download {
+                file, path, meta, ..
+            } = std::mem::replace(current, ActiveDownloadStatus::Init)
+            else {
+                unreachable!("only the download writer can leave Download");
+            };
+            *current = ActiveDownloadStatus::Verifying { file, path, meta };
+        });
+        CommitStatusWriter { status, file, meta }
     }
 }
 
-impl Drop for StatusWriter {
-    fn drop(&mut self) {
-        self.abort(AbortReason::Failed(Arc::clone(&self.failure)));
+/// Verification can change the name of the file, never its identity or
+/// validators. Discarding it turns away new joiners.
+#[must_use]
+pub(crate) struct CommitStatusWriter {
+    status: PendingAbort,
+    file: Arc<SharedCacheFile>,
+    meta: Arc<UpstreamMetadata>,
+}
+
+impl CommitStatusWriter {
+    pub(crate) fn finish(self, path: CachePath) -> Arc<UpstreamMetadata> {
+        self.status.finish(self.file, path, Arc::clone(&self.meta));
+        self.meta
+    }
+
+    pub(crate) fn discard(self, reason: DiscardReason) {
+        self.status.abort(AbortReason::Discarded(reason));
     }
 }
 
 #[cfg(test)]
-impl StatusWriter {
-    /// The status of a download no registry knows.
-    #[cfg(any(feature = "hyper", feature = "sendfile"))]
-    pub(crate) fn unregistered(status: ActiveDownloadStatus) -> (Self, StatusReader) {
-        Self::new(status)
+impl DownloadStatusWriter {
+    /// Start a download without a registry, following the same transitions.
+    pub(crate) fn unregistered(
+        file: Arc<SharedCacheFile>,
+        path: CachePath,
+        content_length: ContentLength,
+        meta: Arc<UpstreamMetadata>,
+    ) -> (Self, StatusReader) {
+        let (status, _) = PendingAbort::new();
+        let writer = Self::start(status, file, path, content_length, meta);
+        let reader = writer.reader();
+        (writer, reader)
     }
 
     /// Wait until the last [`StatusReader`] is gone.
     #[cfg(feature = "hyper")]
     pub(crate) async fn abandoned(&self) {
-        self.tx.closed().await;
+        self.status.tx.closed().await;
     }
 }
 
@@ -543,102 +524,103 @@ pub(crate) async fn await_serveable(
     status: &mut StatusReader,
     conn_details: &ConnectionDetails,
 ) -> Result<Serveable, JoinFailure> {
-    /// The joiner's own stat of the shared file, logged and counted if it
-    /// fails. Never with the status locked.
-    fn regular(
-        file: Arc<SharedCacheFile>,
-        path: &CachePath,
-    ) -> Result<RegularCacheFile, JoinFailure> {
-        RegularCacheFile::shared(file, path)
-            .map_err(|CacheAccessFailure(_)| JoinFailure::CacheAccess)
+    join_with(status, conn_details, RegularCacheFile::shared).await
+}
+
+async fn join_with(
+    status: &mut StatusReader,
+    conn_details: &ConnectionDetails,
+    stat: impl FnOnce(
+        Arc<SharedCacheFile>,
+        &std::path::Path,
+    ) -> Result<RegularCacheFile, CacheAccessFailure>,
+) -> Result<Serveable, JoinFailure> {
+    let (file, path, content_length, meta) = match status.started().await {
+        ActiveDownloadStatus::Init => unreachable!("started waits for the end of Init"),
+        ActiveDownloadStatus::Aborted(reason) => return Err(reason.join_failure(conn_details)),
+        ActiveDownloadStatus::Download {
+            file,
+            path,
+            content_length,
+            meta,
+        } => (file, path, Some(content_length), meta),
+        ActiveDownloadStatus::Verifying { file, path, meta }
+        | ActiveDownloadStatus::Finished { file, path, meta } => (file, path, None, meta),
+    };
+
+    // Stat without the channel lock. An abort during the syscall still
+    // turns the joiner away. An abort after this second look finds a reader
+    // holding its file, which drains a discard and fails on a failed download.
+    let file = stat(file, &path).map_err(|CacheAccessFailure(_)| JoinFailure::CacheAccess)?;
+    let aborted = status.read(|status| match status {
+        ActiveDownloadStatus::Aborted(reason) => Some(reason.clone()),
+        ActiveDownloadStatus::Init
+        | ActiveDownloadStatus::Download { .. }
+        | ActiveDownloadStatus::Verifying { .. }
+        | ActiveDownloadStatus::Finished { .. } => None,
+    });
+    if let Some(reason) = aborted {
+        return Err(reason.join_failure(conn_details));
     }
 
-    /// The second look after [`regular`]: the stat is a syscall, and an abort
-    /// published during it must still turn this joiner away. One published
-    /// after this read finds a reader with an open file, which drains a discarded
-    /// file and fails on a failed download.
-    fn aborted_meanwhile(status: &StatusReader) -> bool {
-        status.read(|status| matches!(status, ActiveDownloadStatus::Aborted(_)))
-    }
+    Ok(match content_length {
+        Some(content_length) => Serveable::InProgress {
+            file,
+            path,
+            content_length,
+            meta,
+        },
+        None => Serveable::Complete { file, path, meta },
+    })
+}
 
-    loop {
-        match status.started().await {
-            ActiveDownloadStatus::Download {
-                file,
-                path,
-                content_length,
-                meta,
-            } => {
-                let file = regular(file, &path)?;
-                if aborted_meanwhile(status) {
-                    continue;
+impl AbortReason {
+    /// Answer outside the channel lock, including the throttle lookup.
+    fn join_failure(self, conn_details: &ConnectionDetails) -> JoinFailure {
+        match self {
+            Self::Failed(cause) => {
+                let failure = JoinFailure::Aborted(Arc::clone(&cause));
+                info!(
+                    "Download of {} from mirror {}{} was aborted; returning {} to joining client {}:  {}",
+                    conn_details.cache_name,
+                    conn_details.mirror,
+                    conn_details.alias_suffix(),
+                    failure.response_parts().0.as_u16(),
+                    conn_details.client,
+                    ErrorReport(cause.as_ref()),
+                );
+                failure
+            }
+            Self::Declined(why) => {
+                let failure = JoinFailure::Declined(why);
+                if failure.exempts(&conn_details.client) {
+                    // Not rejected: the caller fetches it itself, as
+                    // the gate would have let it.
+                    debug!(
+                        "Download of {} from mirror {}{} was declined ({why}); the exempt joining client {} fetches it itself",
+                        conn_details.cache_name,
+                        conn_details.mirror,
+                        conn_details.alias_suffix(),
+                        conn_details.client,
+                    );
+                    return failure;
                 }
-                return Ok(Serveable::InProgress {
-                    file,
-                    path,
-                    content_length,
-                    meta,
-                });
-            }
-            ActiveDownloadStatus::Verifying { file, path, meta }
-            | ActiveDownloadStatus::Finished { file, path, meta } => {
-                let file = regular(file, &path)?;
-                if aborted_meanwhile(status) {
-                    continue;
+                // A request the throttle rejected, counted like the
+                // originator's own.
+                if let Declined::VerifyThrottled { remaining: _ } = why {
+                    metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.increment();
                 }
-                return Ok(Serveable::Complete { file, path, meta });
+                debug!(
+                    "Download of {} from mirror {}{} was declined ({why}); returning {} to joining client {}",
+                    conn_details.cache_name,
+                    conn_details.mirror,
+                    conn_details.alias_suffix(),
+                    failure.response_parts().0.as_u16(),
+                    conn_details.client,
+                );
+                failure
             }
-            // `started` waits this one out.
-            ActiveDownloadStatus::Init => {}
-            ActiveDownloadStatus::Aborted(reason) => {
-                return Err(match reason {
-                    AbortReason::Failed(cause) => {
-                        let failure = JoinFailure::Aborted(Arc::clone(&cause));
-                        info!(
-                            "Download of {} from mirror {}{} was aborted; returning {} to joining client {}:  {}",
-                            conn_details.cache_name,
-                            conn_details.mirror,
-                            conn_details.alias_suffix(),
-                            failure.response_parts().0.as_u16(),
-                            conn_details.client,
-                            ErrorReport(cause.as_ref()),
-                        );
-                        failure
-                    }
-                    AbortReason::Declined(why) => {
-                        let failure = JoinFailure::Declined(why);
-                        if failure.exempts(&conn_details.client) {
-                            // Not rejected: the caller fetches it itself, as
-                            // the gate would have let it.
-                            debug!(
-                                "Download of {} from mirror {}{} was declined ({why}); the exempt joining client {} fetches it itself",
-                                conn_details.cache_name,
-                                conn_details.mirror,
-                                conn_details.alias_suffix(),
-                                conn_details.client,
-                            );
-                            return Err(failure);
-                        }
-                        // A request the throttle rejected, counted like the
-                        // originator's own.
-                        if let Declined::VerifyThrottled { remaining: _ } = why {
-                            metrics::DOWNLOAD_REJECTED_VERIFY_THROTTLE.increment();
-                        }
-                        debug!(
-                            "Download of {} from mirror {}{} was declined ({why}); returning {} to joining client {}",
-                            conn_details.cache_name,
-                            conn_details.mirror,
-                            conn_details.alias_suffix(),
-                            failure.response_parts().0.as_u16(),
-                            conn_details.client,
-                        );
-                        failure
-                    }
-                    AbortReason::Discarded { checksum_mismatch } => {
-                        discarded_join(checksum_mismatch, conn_details)
-                    }
-                });
-            }
+            Self::Discarded(reason) => discarded_join(reason, conn_details),
         }
     }
 }
@@ -647,8 +629,10 @@ pub(crate) async fn await_serveable(
 /// before publishing this status, so a joiner landing here gets the answer it
 /// would get from the pre-upstream gate a moment later; cleanup's synthetic
 /// client is exempt there and stays exempt here.
-fn discarded_join(checksum_mismatch: bool, conn_details: &ConnectionDetails) -> JoinFailure {
-    if checksum_mismatch && let Some(why) = verify_throttle::refusal(conn_details, "Rejecting") {
+fn discarded_join(reason: DiscardReason, conn_details: &ConnectionDetails) -> JoinFailure {
+    if matches!(reason, DiscardReason::ChecksumMismatch)
+        && let Some(why) = verify_throttle::refusal(conn_details, "Rejecting")
+    {
         return JoinFailure::Declined(why);
     }
     let failure = JoinFailure::Discarded;
@@ -801,18 +785,20 @@ impl Drop for EntryGuard {
     }
 }
 
-/// Exclusive ownership of a download's registry entry and its status.
-///
-/// Dropping it retires the entry and publishes `Cancelled` if nothing
-/// terminal was, in this order: a joiner that learns of the end looks the
-/// resource up without finding the ended download again.
-///
-/// Only a running download splits it, as a blocking write can hold the entry
-/// for longer than the status (`guards::DownloadWriteLease`).
+/// Proof that the originator answered or started its download. Hyper returns
+/// one with every successful setup so no answer can leave the entry to a
+/// drop's `Cancelled`.
+#[must_use = "the barrier's sink is only proven by handing this on"]
+pub(crate) struct Settled(());
+
+/// The entry and sender while the download is in `Init`. Retire the entry
+/// before publishing an answer so a retry cannot rejoin it. Field order
+/// does the same on cancellation. Only starting a download splits the two,
+/// since a blocking cache write can hold the entry longer than the sender.
 #[derive(Debug)]
 pub(crate) struct Registration {
-    pub(crate) entry: EntryGuard,
-    pub(crate) status: StatusWriter,
+    entry: EntryGuard,
+    status: PendingAbort,
 }
 
 impl Registration {
@@ -821,12 +807,45 @@ impl Registration {
         self.entry.key()
     }
 
-    /// End the download with the status `publish` sets, its entry retired
-    /// first.
-    pub(crate) fn end<T>(self, publish: impl FnOnce(&StatusWriter) -> T) -> T {
-        let Self { entry, status } = self;
-        drop(entry);
-        publish(&status)
+    #[cfg(test)]
+    pub(crate) fn reader(&self) -> StatusReader {
+        StatusReader(self.status.tx.subscribe())
+    }
+
+    pub(crate) fn start_download(
+        self,
+        file: Arc<SharedCacheFile>,
+        path: CachePath,
+        content_length: ContentLength,
+        meta: Arc<UpstreamMetadata>,
+    ) -> (Settled, EntryGuard, DownloadStatusWriter) {
+        let writer = DownloadStatusWriter::start(self.status, file, path, content_length, meta);
+        (Settled(()), self.entry, writer)
+    }
+
+    fn retire(self) -> PendingAbort {
+        drop(self.entry);
+        self.status
+    }
+
+    pub(crate) fn fail(self, failure: &ReportedDownloadFailure) {
+        self.retire().abort(AbortReason::Failed(failure.shared()));
+    }
+
+    pub(crate) fn decline(self, why: Declined) -> Settled {
+        self.retire().abort(AbortReason::Declined(why));
+        Settled(())
+    }
+
+    /// An upstream 304 confirmed this cached file.
+    pub(crate) fn revalidated(
+        self,
+        file: Arc<SharedCacheFile>,
+        path: CachePath,
+        meta: Arc<UpstreamMetadata>,
+    ) -> Settled {
+        self.retire().finish(file, path, meta);
+        Settled(())
     }
 }
 
@@ -984,7 +1003,7 @@ impl ActiveDownloads {
             Admission::AtCapacity { max }
         } else {
             let key = Arc::new(keyref.to_owned());
-            let (writer, status) = StatusWriter::new(ActiveDownloadStatus::Init);
+            let (writer, status) = PendingAbort::new();
             ventry.insert_with_key(Arc::clone(&key), ActiveDownloadEntry { status, joiners: 0 });
             Admission::Originator(Origination {
                 slot: UpstreamSlot::mint(upstream_slots, at_cap, self, max_upstream_downloads),
@@ -1116,47 +1135,50 @@ mod tests {
 
         let meta = Arc::new(UpstreamMetadata::default());
         let conn = crate::test_support::connection_details("a.deb");
-        let statuses = [
-            ActiveDownloadStatus::Download {
-                file: Arc::clone(&file),
-                path: path.clone().into(),
-                content_length: ContentLength::Unknown(crate::nonzero!(1)),
-                meta: Arc::clone(&meta),
-            },
-            ActiveDownloadStatus::Verifying {
-                file: Arc::clone(&file),
-                path: path.clone().into(),
-                meta: Arc::clone(&meta),
-            },
-            ActiveDownloadStatus::Finished {
-                file: Arc::clone(&file),
-                path: dir.path().join("swept.deb").into(),
-                meta: Arc::clone(&meta),
-            },
-        ];
-        for status in statuses {
-            let (_writer, mut status) = StatusWriter::new(status);
-            let (joined, validators) = match await_serveable(&mut status, &conn).await {
-                Ok(
-                    Serveable::InProgress {
-                        file,
-                        path: _,
-                        content_length: _,
-                        meta,
-                    }
-                    | Serveable::Complete {
-                        file,
-                        path: _,
-                        meta,
-                    },
-                ) => Some((file, meta)),
-                Err(_) => None,
+        let (download, mut status) = DownloadStatusWriter::unregistered(
+            file,
+            path.into(),
+            ContentLength::Unknown(crate::nonzero!(16)),
+            Arc::clone(&meta),
+        );
+        let check = |served: Serveable| {
+            let (Serveable::InProgress {
+                file,
+                meta: validators,
+                ..
             }
-            .expect("the download's file is served");
-            assert_eq!(joined.metadata().ino(), inode);
-            assert_eq!(joined.metadata().len(), 8);
+            | Serveable::Complete {
+                file,
+                meta: validators,
+                ..
+            }) = served;
+            assert_eq!(file.metadata().ino(), inode);
+            assert_eq!(file.metadata().len(), 8);
             assert!(Arc::ptr_eq(&validators, &meta));
-        }
+        };
+        let growing = await_serveable(&mut status, &conn).await.unwrap();
+        assert!(matches!(growing, Serveable::InProgress { .. }));
+        check(growing);
+
+        let commit = download.begin_verify();
+        let verifying = await_serveable(&mut status, &conn).await.unwrap();
+        assert!(matches!(verifying, Serveable::Complete { .. }));
+        check(verifying);
+
+        let validators = commit.finish(dir.path().join("swept.deb").into());
+        assert!(Arc::ptr_eq(&validators, &meta));
+        let finished = await_serveable(&mut status, &conn).await.unwrap();
+        assert!(matches!(finished, Serveable::Complete { .. }));
+        check(finished);
+    }
+
+    fn downloading() -> (DownloadStatusWriter, StatusReader) {
+        DownloadStatusWriter::unregistered(
+            crate::test_support::shared_cache_file(b"body"),
+            "read.deb.partial".into(),
+            ContentLength::Exact(crate::nonzero!(8)),
+            Arc::default(),
+        )
     }
 
     /// An aborted status holds no file, so a rejection is exact: whoever
@@ -1165,176 +1187,80 @@ mod tests {
     async fn an_abort_takes_the_file_out_of_the_status() {
         crate::test_support::install_runtime_details();
         let conn = crate::test_support::connection_details("rejected.deb");
-        let reasons = [
-            AbortReason::Discarded {
-                checksum_mismatch: true,
-            },
-            AbortReason::Discarded {
-                checksum_mismatch: false,
-            },
-            AbortReason::Failed(Arc::clone(&CANCELLED_DOWNLOAD)),
-        ];
-        for reason in reasons {
-            let file = crate::test_support::shared_cache_file(b"rejected");
-            let (writer, mut status) = StatusWriter::new(ActiveDownloadStatus::Verifying {
-                file: Arc::clone(&file),
-                path: "rejected.deb.partial".into(),
-                meta: Arc::default(),
-            });
-            assert!(writer.abort(reason));
-            assert_eq!(Arc::strong_count(&file), 1);
+        for reason in [
+            Some(DiscardReason::ChecksumMismatch),
+            Some(DiscardReason::Cache),
+            None,
+        ] {
+            let (download, mut status) = downloading();
+            let file = Arc::downgrade(&download.file);
+            let commit = download.begin_verify();
+            match reason {
+                Some(reason) => commit.discard(reason),
+                None => drop(commit),
+            }
+            assert!(file.upgrade().is_none());
             assert!(await_serveable(&mut status, &conn).await.is_err());
         }
     }
 
-    /// Races `reason` against a joiner's stat until an abort lands between
-    /// the snapshot and the post-stat status check. A second thread aborts
-    /// as soon as the snapshot shows in the file's reference count. When it
-    /// misses that window, `served` checks the file view the joiner gets.
-    async fn race_an_abort_against_the_joiners_stat(
-        status: fn(Arc<SharedCacheFile>) -> ActiveDownloadStatus,
-        reason: AbortReason,
-        served: fn(&Serveable) -> bool,
-    ) -> JoinFailure {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        // Only a failing run takes this long: a round is under a microsecond.
-        const BUDGET_SECS: u64 = 30;
-
-        crate::test_support::install_runtime_details();
-        let conn = crate::test_support::connection_details("raced.deb");
-        let file = crate::test_support::shared_cache_file(b"raced");
-        let round = Arc::new(parking_lot::Mutex::new(None::<StatusWriter>));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        let aborter = std::thread::spawn({
-            let (file, round, stop) = (Arc::clone(&file), Arc::clone(&round), Arc::clone(&stop));
-            move || {
-                // This thread's handle, the test's and the round's status;
-                // the joiner's snapshot is the next one.
-                const WITHOUT_A_JOINER: usize = 3;
-                while !stop.load(Ordering::Relaxed) {
-                    // Under the round's lock, so never a status whose joiner
-                    // has yet to take its snapshot.
-                    if let Some(status) = round.lock().as_ref()
-                        && Arc::strong_count(&file) > WITHOUT_A_JOINER
-                    {
-                        status.abort(reason.clone());
-                    }
-                    std::hint::spin_loop();
-                }
-            }
-        });
-
-        let started = coarsetime::Instant::now();
-        let mut rounds = 0_u64;
-        let failure = loop {
-            rounds += 1;
-            let (writer, mut status) = StatusWriter::new(status(Arc::clone(&file)));
-            *round.lock() = Some(writer);
-            let joined = await_serveable(&mut status, &conn).await;
-            // Before the joiner's handle and the status go, which the next
-            // round's count must not include.
-            *round.lock() = None;
-            match joined {
-                // Only the second look can have observed the abort.
-                Err(failure) => break Some(failure),
-                Ok(serveable) => assert!(served(&serveable)),
-            }
-            if started.elapsed().as_secs() >= BUDGET_SECS {
-                break None;
-            }
-        };
-        stop.store(true, Ordering::Relaxed);
-        aborter.join().unwrap();
-
-        assert!(
-            failure.is_some(),
-            "no abort landed between a joiner's snapshot and its post-stat check in {rounds} rounds"
-        );
-        failure.expect("asserted above")
-    }
-
     #[tokio::test]
     async fn a_rejection_published_during_the_joiners_stat_turns_it_away() {
-        let failure = race_an_abort_against_the_joiners_stat(
-            |file| ActiveDownloadStatus::Verifying {
-                file,
-                path: "raced.deb.partial".into(),
-                meta: Arc::default(),
-            },
-            AbortReason::Discarded {
-                checksum_mismatch: true,
-            },
-            |served| matches!(served, Serveable::Complete { .. }),
-        )
+        crate::test_support::install_runtime_details();
+        let conn = crate::test_support::connection_details("raced.deb");
+        let (download, mut status) = downloading();
+        let commit = download.begin_verify();
+        let joined = join_with(&mut status, &conn, |file, path| {
+            let result = RegularCacheFile::shared(file, path);
+            commit.discard(DiscardReason::ChecksumMismatch);
+            result
+        })
         .await;
-        assert!(
-            matches!(failure, JoinFailure::Discarded),
-            "expected a discarded download, got {failure:?}"
-        );
+        assert!(matches!(joined, Err(JoinFailure::Discarded)));
     }
 
     /// An in-progress joiner that missed the abort would answer 200 and then
     /// break off the body.
     #[tokio::test]
     async fn a_failure_published_during_the_in_progress_joiners_stat_turns_it_away() {
-        let upstream_failure = Arc::new(UpstreamError::protocol("short body").into());
-        let failure = race_an_abort_against_the_joiners_stat(
-            |file| ActiveDownloadStatus::Download {
-                file,
-                path: "raced.deb.partial".into(),
-                content_length: ContentLength::Exact(crate::nonzero!(5)),
-                meta: Arc::default(),
-            },
-            AbortReason::Failed(Arc::clone(&upstream_failure)),
-            |served| matches!(served, Serveable::InProgress { .. }),
-        )
+        crate::test_support::install_runtime_details();
+        let conn = crate::test_support::connection_details("raced.deb");
+        let (download, mut status) = downloading();
+        let failure = DownloadFailure::from(UpstreamError::protocol("short body"))
+            .conclude(&conn.mirror, format_args!("short body"));
+        let joined = join_with(&mut status, &conn, |file, path| {
+            let result = RegularCacheFile::shared(file, path);
+            drop(download.failed(&failure));
+            result
+        })
         .await;
+        let error = joined.err().expect("the joiner fails");
         assert!(
-            matches!(&failure, JoinFailure::Aborted(actual) if Arc::ptr_eq(actual, &upstream_failure)),
-            "expected the published upstream failure, got {failure:?}"
+            matches!(&error, JoinFailure::Aborted(actual) if Arc::ptr_eq(actual, &failure.shared())),
+            "expected the published upstream failure, got {error:?}"
         );
         assert_eq!(
-            failure.response_parts(),
+            error.response_parts(),
             (StatusCode::BAD_GATEWAY, "Upstream Error")
         );
-    }
-
-    fn verifying() -> ActiveDownloadStatus {
-        ActiveDownloadStatus::Verifying {
-            file: crate::test_support::shared_cache_file(b"body"),
-            path: "read.deb.partial".into(),
-            meta: Arc::default(),
-        }
-    }
-
-    fn downloading() -> ActiveDownloadStatus {
-        ActiveDownloadStatus::Download {
-            file: crate::test_support::shared_cache_file(b"body"),
-            path: "read.deb.partial".into(),
-            content_length: ContentLength::Exact(crate::nonzero!(8)),
-            meta: Arc::default(),
-        }
     }
 
     /// A reader with the file open drains a complete download, a discarded
     /// one included, and gets the published cause of any other end.
     #[test]
     fn an_open_reader_learns_how_the_download_ended() {
-        let ended = |status| StatusWriter::new(status).0.reader().ended();
-        assert!(ended(ActiveDownloadStatus::Init).is_none());
-        assert!(ended(downloading()).is_none());
-        assert!(matches!(ended(verifying()), Some(Ok(()))));
-        let discarded = ActiveDownloadStatus::Aborted(AbortReason::Discarded {
-            checksum_mismatch: true,
-        });
-        assert!(matches!(ended(discarded), Some(Ok(()))));
-        let cause = Arc::new(DownloadFailure::Cancelled);
-        let failed = ActiveDownloadStatus::Aborted(AbortReason::Failed(Arc::clone(&cause)));
+        let (download, status) = downloading();
+        assert!(status.ended().is_none());
+        let commit = download.begin_verify();
+        assert!(matches!(status.ended(), Some(Ok(()))));
+        commit.discard(DiscardReason::ChecksumMismatch);
+        assert!(matches!(status.ended(), Some(Ok(()))));
+
+        let (download, status) = downloading();
+        drop(download);
         assert!(
-            matches!(ended(failed), Some(Err(DeliveryFailure::Download(actual)))
-                if Arc::ptr_eq(&actual, &cause))
+            matches!(status.ended(), Some(Err(DeliveryFailure::Download(actual)))
+                if Arc::ptr_eq(&actual, &CANCELLED_DOWNLOAD))
         );
     }
 
@@ -1345,22 +1271,20 @@ mod tests {
     async fn a_reader_is_woken_by_pings_and_by_the_end() {
         use futures_util::FutureExt as _;
 
-        let (writer, _) = StatusWriter::new(downloading());
-        let mut status = writer.reader();
+        let (writer, mut status) = downloading();
         assert!(status.progress().now_or_never().is_none(), "nothing new");
         writer.ping();
         assert!(matches!(status.progress().now_or_never(), Some(None)));
         assert!(status.progress().now_or_never().is_none(), "ping consumed");
         // Coalesced into the end behind it.
         writer.ping();
-        assert!(writer.begin_verify());
+        let _commit = writer.begin_verify();
         assert!(matches!(
             status.progress().now_or_never(),
             Some(Some(Ok(())))
         ));
 
-        let (writer, _) = StatusWriter::new(downloading());
-        let mut status = writer.reader();
+        let (writer, mut status) = downloading();
         drop(writer);
         for look in ["first", "repeated"] {
             assert!(
@@ -1372,32 +1296,37 @@ mod tests {
         }
     }
 
-    /// Terminal states stand, and each transition leaves only its own state.
+    /// One subscriber follows the entire registration. The partial's path
+    /// moves into the channel and stays there until the rename.
     #[test]
     fn a_status_moves_only_forward() {
-        let failed = || AbortReason::Failed(Arc::new(DownloadFailure::Cancelled));
-        let file = || crate::test_support::shared_cache_file(b"body");
-
-        let (writer, _) = StatusWriter::new(ActiveDownloadStatus::Init);
-        assert!(!writer.begin_verify());
-        assert!(writer.finish_committed("a.deb".into()).is_none());
-        assert!(writer.start_download(
-            file(),
-            "a.deb.partial".into(),
+        let ad = ActiveDownloads::new();
+        let Origination { slot, registration } =
+            ad.originate_uncapped(key(&test_mirror(), "a.deb"));
+        let status = registration.reader();
+        assert!(matches!(status.snapshot(), ActiveDownloadStatus::Init));
+        assert!(status.ended().is_none());
+        let allocation = |path: &CachePath| path.as_os_str().as_encoded_bytes().as_ptr();
+        let partial = CachePath::from("a.deb.partial");
+        let original = allocation(&partial);
+        let (_settled, entry, download) = registration.start_download(
+            crate::test_support::shared_cache_file(b"body"),
+            partial,
             ContentLength::Exact(crate::nonzero!(4)),
             Arc::default(),
-        ));
-        assert!(!writer.finish_revalidated(file(), "a.deb".into(), Arc::default()));
-        assert!(writer.finish_committed("a.deb".into()).is_none());
-        assert!(writer.begin_verify());
-        assert!(!writer.begin_verify());
-        assert!(writer.finish_committed("a.deb".into()).is_some());
-        assert!(!writer.abort(failed()));
-        let status = writer.reader();
-        drop(writer);
+        );
+        assert!(status.read(|state| matches!(state,
+            ActiveDownloadStatus::Download { path, .. } if allocation(path) == original)));
+        drop(slot);
+        let commit = download.begin_verify();
+        assert!(status.read(|state| matches!(state,
+            ActiveDownloadStatus::Verifying { path, .. } if allocation(path) == original)));
+        let meta = commit.finish("a.deb".into());
+        drop(entry);
         assert!(matches!(
             status.snapshot(),
-            ActiveDownloadStatus::Finished { .. }
+            ActiveDownloadStatus::Finished { path, meta: finished, .. }
+                if path == CachePath::from("a.deb") && Arc::ptr_eq(&meta, &finished)
         ));
     }
 
@@ -1421,7 +1350,7 @@ mod tests {
             }
         });
         tokio::task::yield_now().await;
-        let status = origination.registration.status.reader();
+        let status = origination.registration.reader();
         let cancelled = metrics::DOWNLOADS_ABORTED_CANCELLED.get();
         drop(origination);
         let (failure, entries, slots) = joiner.await.unwrap();

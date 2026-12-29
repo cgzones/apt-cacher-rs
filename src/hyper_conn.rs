@@ -50,7 +50,7 @@ use crate::{
     AppState, Scheme,
     accounted_body::{AccountedBody, Subject},
     active_downloads::{
-        Admission, Declined, JoinFailure, Origination, Serveable, StatusReader,
+        Admission, Declined, JoinFailure, Origination, Serveable, Settled, StatusReader,
         at_capacity_refusal, await_serveable,
     },
     build_info::{APP_USER_AGENT, APP_VIA},
@@ -80,7 +80,7 @@ use crate::{
         hint_sequential_read,
     },
     global_config, global_webif_hosts,
-    guards::{Consequence, DownloadBarrier, InitBarrier, Settled, WriterLease},
+    guards::{Consequence, DownloadBarrier, InitBarrier, WriterLease},
     humanfmt::HumanFmt,
     hyper_transport::{TransportConnector, is_transport_error},
     integrity::{FinishedCacheFile, note_cached_index_touch},
@@ -3848,22 +3848,22 @@ mod tests {
     fn growing_body(
         file: std::sync::Arc<crate::fs_open::SharedCacheFile>,
         content_length: super::ContentLength,
-    ) -> (super::ProxyCacheBody, crate::active_downloads::StatusWriter) {
+    ) -> (
+        super::ProxyCacheBody,
+        crate::active_downloads::DownloadStatusWriter,
+    ) {
         use super::{Arc, CachePath, RegularCacheFile, Role, UpstreamMetadata};
-        use crate::{
-            active_downloads::{ActiveDownloadStatus, StatusWriter},
-            test_support,
-        };
+        use crate::{active_downloads::DownloadStatusWriter, test_support};
 
         test_support::install_runtime_details();
         let path = CachePath::from("growing.deb");
         let meta = Arc::new(UpstreamMetadata::default());
-        let (writer, status) = StatusWriter::unregistered(ActiveDownloadStatus::Download {
-            file: Arc::clone(&file),
-            path: path.clone(),
+        let (writer, status) = DownloadStatusWriter::unregistered(
+            Arc::clone(&file),
+            path.clone(),
             content_length,
-            meta: Arc::clone(&meta),
-        });
+            Arc::clone(&meta),
+        );
         let mut conn_details = test_support::connection_details("growing.deb");
         // Accounted nowhere, so the test needs no database queue.
         conn_details.client = super::ClientInfo::new_cleanup();
@@ -3885,25 +3885,23 @@ mod tests {
     async fn an_originator_serves_a_download_rejected_before_it_runs_again() {
         use super::{Arc, CachePath, ContentLength, Serveable, UpstreamMetadata, spawn_download};
         use crate::{
-            active_downloads::{AbortReason, ActiveDownloadStatus, StatusWriter},
+            active_downloads::{DiscardReason, DownloadStatusWriter},
             nonzero,
             test_support::connection_details,
         };
         use std::task::Poll;
         use tokio::task::coop::poll_proceed;
 
-        let (writer, mut status) = StatusWriter::unregistered(ActiveDownloadStatus::Download {
-            file: shared_cache_file(b"rejected"),
-            path: CachePath::from("tiny.deb"),
-            content_length: ContentLength::Exact(nonzero!(8)),
-            meta: Arc::new(UpstreamMetadata::default()),
-        });
+        let (writer, mut status) = DownloadStatusWriter::unregistered(
+            shared_cache_file(b"rejected"),
+            CachePath::from("tiny.deb"),
+            ContentLength::Exact(nonzero!(8)),
+            Arc::new(UpstreamMetadata::default()),
+        );
         let details = connection_details("tiny.deb");
         let (ran, has_run) = tokio::sync::oneshot::channel();
         let download = || {
-            assert!(writer.abort(AbortReason::Discarded {
-                checksum_mismatch: false,
-            }));
+            writer.begin_verify().discard(DiscardReason::Cache);
             async move { ran.send(()).unwrap() }
         };
 
@@ -3934,7 +3932,7 @@ mod tests {
         let length = std::num::NonZero::new(content.len() as u64).unwrap();
         let (mut body, status) =
             growing_body(shared_cache_file(&content), ContentLength::Exact(length));
-        assert!(status.begin_verify());
+        let _commit = status.begin_verify();
         let mut frames = Vec::new();
         while let Some(frame) = body.frame().await {
             frames.push(frame.unwrap().into_data().unwrap());
@@ -4001,7 +3999,7 @@ mod tests {
         body.frame().await.unwrap().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(body.frame().now_or_never().is_none(), "ended at the limit");
-        assert!(status.begin_verify());
+        let _commit = status.begin_verify();
         assert!(body.frame().await.is_none());
     }
 

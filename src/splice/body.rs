@@ -2380,7 +2380,7 @@ mod tests {
                 | ActiveDownloadStatus::Verifying { .. }
                 | ActiveDownloadStatus::Finished { .. }
                 | ActiveDownloadStatus::Aborted(
-                    AbortReason::Discarded { .. } | AbortReason::Declined(_),
+                    AbortReason::Discarded(_) | AbortReason::Declined(_),
                 ) => None,
             };
             assert!(

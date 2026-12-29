@@ -2397,8 +2397,7 @@ mod transfer_tests {
 
         use super::{CacheFile, CachePath, DeliveryEnd, async_sendfile_unfinished};
         use crate::{
-            active_downloads::{ActiveDownloadStatus, StatusWriter},
-            fs_open::SharedCacheFile,
+            active_downloads::DownloadStatusWriter, fs_open::SharedCacheFile,
             upstream_head::ContentLength,
         };
 
@@ -2406,12 +2405,12 @@ mod transfer_tests {
         let mut partial = tempfile::NamedTempFile::new().unwrap();
         partial.write_all(b"begun").unwrap();
         let path = CachePath::from(partial.path().to_path_buf());
-        let (writer, status) = StatusWriter::unregistered(ActiveDownloadStatus::Download {
-            file: SharedCacheFile::open_beside(partial.as_file(), &path).unwrap(),
-            path: path.clone(),
-            content_length: ContentLength::Exact(crate::nonzero!(1000)),
-            meta: Arc::default(),
-        });
+        let (writer, status) = DownloadStatusWriter::unregistered(
+            SharedCacheFile::open_beside(partial.as_file(), &path).unwrap(),
+            path.clone(),
+            ContentLength::Exact(crate::nonzero!(1000)),
+            Arc::default(),
+        );
         let file = CacheFile::from(partial.reopen().unwrap());
         let (client, mut peer) = crate::test_support::connected_tcp_pair().await;
 
