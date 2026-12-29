@@ -29,6 +29,7 @@
 //! The writer's type determines which transitions are possible.
 
 use std::num::NonZero;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use hashbrown::{Equivalent, HashMap, hash_map::EntryRef};
@@ -652,16 +653,29 @@ struct ActiveDownloadEntry {
     status: StatusReader,
     /// Joiners so far; only ever grows, so the peak it feeds is joiners per
     /// download, not concurrent joiners.
-    joiners: usize,
+    joiners: AtomicUsize,
 }
 
 impl ActiveDownloadEntry {
+    fn new(status: StatusReader) -> Self {
+        Self {
+            status,
+            joiners: AtomicUsize::new(0),
+        }
+    }
+
     /// Returns the cumulative count; the caller records it only after
     /// dropping the registry guard.
-    fn join(&mut self) -> (StatusReader, usize) {
-        self.joiners += 1;
-        (self.status.clone(), self.joiners)
+    fn join(&self) -> (StatusReader, usize) {
+        // The registry lock pins this entry. The count orders no other data.
+        let count = self.joiners.fetch_add(1, Ordering::Relaxed) + 1;
+        (self.status.clone(), count)
     }
+}
+
+fn record_join(count: usize) {
+    metrics::JOINERS_TOTAL.increment();
+    metrics::JOINER_PEAK_PER_DOWNLOAD.update(count as u64);
 }
 
 #[derive(Debug)]
@@ -984,12 +998,10 @@ impl ActiveDownloads {
                 last_retirement: _,
         } = &mut *guard;
         let ventry = match entries.entry_ref(&keyref) {
-            EntryRef::Occupied(mut oentry) => {
-                let (status, peak) = oentry.get_mut().join();
+            EntryRef::Occupied(oentry) => {
+                let (status, count) = oentry.get().join();
                 drop(guard);
-
-                metrics::JOINERS_TOTAL.increment();
-                metrics::JOINER_PEAK_PER_DOWNLOAD.update(peak as u64);
+                record_join(count);
                 return Admission::Joiner { status };
             }
             EntryRef::Vacant(ventry) => ventry,
@@ -997,14 +1009,13 @@ impl ActiveDownloads {
         // The slot count, not the map length: an entry whose upstream
         // connection is already back in the pool holds nothing the cap
         // protects.
-        let outcome = if let Some(max) =
-            max_upstream_downloads.filter(|max| *upstream_slots >= max.get())
-        {
+        let reached = max_upstream_downloads.filter(|max| *upstream_slots >= max.get());
+        let outcome = if let Some(max) = reached {
             Admission::AtCapacity { max }
         } else {
             let key = Arc::new(keyref.to_owned());
             let (writer, status) = PendingAbort::new();
-            ventry.insert_with_key(Arc::clone(&key), ActiveDownloadEntry { status, joiners: 0 });
+            ventry.insert_with_key(Arc::clone(&key), ActiveDownloadEntry::new(status));
             Admission::Originator(Origination {
                 slot: UpstreamSlot::mint(upstream_slots, at_cap, self, max_upstream_downloads),
                 registration: Registration {
@@ -1084,22 +1095,10 @@ impl ActiveDownloads {
     #[cfg(feature = "sendfile")]
     #[must_use]
     pub(crate) fn join(&self, key: CacheEntryKeyRef<'_>) -> Option<StatusReader> {
-        // Fast path under the shared lock: this runs on every cacheable
-        // sendfile request and almost always misses (nothing in flight for
-        // the key), so don't pay the exclusive lock for a pure lookup.
-        if !self.inner.read().entries.contains_key(&key) {
-            return None;
-        }
-
-        // Re-check under the write lock — the entry may have been removed
-        // between the two acquisitions.
-        let mut guard = self.inner.write();
-        let entry = guard.entries.get_mut(&key)?;
-        let (status, peak) = entry.join();
-        drop(guard);
-
-        metrics::JOINERS_TOTAL.increment();
-        metrics::JOINER_PEAK_PER_DOWNLOAD.update(peak as u64);
+        // Sendfile probes every cacheable request. Both a miss and a join
+        // take a single lookup under the shared lock.
+        let (status, count) = self.inner.read().entries.get(&key)?.join();
+        record_join(count);
         Some(status)
     }
 }
@@ -1380,8 +1379,51 @@ mod tests {
             .entries
             .get(&key)
             .expect("entry exists")
-            .joiners;
+            .joiners
+            .load(Ordering::Relaxed);
         assert_eq!(joiners, 3, "1 originator + 3 joiners -> peak 3");
+    }
+
+    #[cfg(feature = "sendfile")]
+    #[test]
+    fn concurrent_joins_count_once_and_follow_the_same_download() {
+        let active = ActiveDownloads::new();
+        let mirror = test_mirror();
+        let key = key(&mirror, "shared.deb");
+        assert!(active.join(key).is_none());
+        let download = active.originate_uncapped(key);
+        let reader = download.registration.reader();
+        let before = metrics::JOINERS_TOTAL.get();
+        let start = std::sync::Barrier::new(4);
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            // Keep a reader until the joins finish. On timeout this guard
+            // drops before the scope waits for any blocked writers.
+            let registry = active.inner.read();
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..64 {
+                        let joined = active.join(key).expect("still registered");
+                        assert!(joined.0.same_channel(&reader.0));
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            for _ in 0..4 {
+                completed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("joining must work under a shared registry lock");
+            }
+            let entry = registry.entries.get(&key).expect("still registered");
+            let count = entry.joiners.load(Ordering::Relaxed);
+            drop(registry);
+            assert_eq!(count, 256);
+        });
+        drop(download);
+        assert!(active.join(key).is_none());
+        assert!(metrics::JOINERS_TOTAL.get() >= before + 256);
+        assert!(metrics::JOINER_PEAK_PER_DOWNLOAD.get() >= 256);
     }
 
     #[test]

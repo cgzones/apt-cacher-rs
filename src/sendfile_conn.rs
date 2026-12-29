@@ -1061,10 +1061,9 @@ async fn try_sendfile_request(
             }
         };
 
-    // `join()` atomically records the joiner under the same write
-    // lock as the lookup; should the response turn out unframeable here (no
-    // Content-Length), the joined status travels to hyper in the
-    // `NotApplicable` plan, so the joiner is never registered twice.
+    // `join()` counts the joiner while the shared lock pins the entry.
+    // Without a Content-Length, pass the same status to Hyper in the
+    // `NotApplicable` plan so it doesn't count the joiner twice.
     if let Some(dl_status) = appstate.active_downloads.join(conn_details.key()) {
         // Joiners count like any request of their flavor that found no
         // usable file. `join()` already bumped `JOINERS_TOTAL`.
