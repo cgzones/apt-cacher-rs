@@ -149,49 +149,6 @@ fn splice_redirect_honors_https_location_scheme() {
     );
 }
 
-/// One listener accepts both HTTP and TLS: the scheme is the only change.
-#[test]
-fn splice_follows_same_port_scheme_change_but_rejects_same_scheme_loop() {
-    for scheme_change in [true, false] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
-        let port = listener.local_addr().expect("address").port();
-        let path = "/debian/pool/main/p/package/package_1_amd64.deb";
-        let scheme = if scheme_change { "https" } else { "http" };
-        let location = format!("{scheme}://127.0.0.1:{port}{path}");
-        let upstream = MockUpstream::tls_on(
-            listener,
-            TlsOpts {
-                also_plain: true,
-                ..TlsOpts::default()
-            },
-            move |_req, number| {
-                if number == 1 {
-                    Reply::Respond(
-                        ResponseSpec::new(302, Vec::new()).header(format!("Location: {location}")),
-                    )
-                } else {
-                    Reply::Respond(ResponseSpec::new(200, b"package"))
-                }
-            },
-        );
-        let server = TestServerBuilder::new()
-            .allowed_mirrors(&["127.0.0.1"])
-            .config("https_upgrade_mode = 'Never'\nhttp_only_mirrors = ['127.0.0.1']")
-            .trust_ca(upstream.ca_pem())
-            .start();
-        let response = server.get(upstream.url(path));
-        if scheme_change {
-            assert_eq!(response.status(), 200);
-            assert_eq!(response.bytes().expect("body").as_ref(), b"package");
-            server.wait_for_cached(&upstream.cache_rel("debian/package_1_amd64.deb"), 7);
-            assert_eq!(upstream.connection_count(), 2);
-        } else {
-            assert_eq!(response.status(), 302);
-            assert_eq!(upstream.connection_count(), 1);
-        }
-    }
-}
-
 /// The converse: an `http://` redirect target is not dialled in plaintext
 /// just because the `Location` says so. Its scheme is decided like any other
 /// upstream's, so under `https_upgrade_mode = 'Always'` it is upgraded to

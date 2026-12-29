@@ -1,31 +1,25 @@
 //! Acquiring an upstream exchange for a cache-miss download:
 //! [`standard_upstream_connect`] owns the retry/backoff envelope over pool
-//! checkout + connect + send + read-headers, [`follow_redirect`] and
+//! checkout + connect + send + read-headers, [`fetch_upstream`] and
 //! [`discard_partial_and_retry`] replace the exchange on a redirect or a
 //! non-resumable partial. The result is an [`UpstreamExchange`] (connection,
 //! parsed head, header buffer and body-prefix boundary).
 
-use std::{num::NonZero, time::Duration};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tracing::debug;
 
 use crate::cache_layout::ConnectionDetails;
-use crate::config::WireHost;
 use crate::error::ErrorReport;
-use crate::log_value::WithoutUserinfo;
 use crate::mirror_perf::HeadTiming;
 use crate::partial_file;
 use crate::precise_instant::PreciseInstant;
 use crate::scheme_cache::SchemeDecision;
 use crate::upstream_head::BodyFraming;
+use crate::upstream_redirect::{Redirect, RedirectTarget, redirect_target};
 use crate::upstream_retry::RetryStop;
-use crate::uri_authority;
-use crate::{
-    Scheme, global_config, metrics,
-    permitted_host_cache::{HostReject, permitted_host, permitted_port},
-    scheme_cache, upstream_retry, warn_once_or_info,
-};
+use crate::{Scheme, global_config, metrics, scheme_cache, upstream_retry, warn_once_or_info};
 
 use super::http::{
     HeadError, MAX_ERROR_BODY_DRAIN, RequestConditions, UpstreamRequest, UpstreamResponse,
@@ -354,9 +348,8 @@ pub(super) async fn standard_upstream_connect(
     ))
 }
 
-/// Request `upstream_path` and follow one permitted redirect, as the client
-/// download path does: a mirror that redirects its indexes would otherwise
-/// fail every fetch and never be reconciled against them.
+/// Cleanup follows the same redirects as a client download so that it can
+/// reconcile mirrors that redirect their indexes.
 #[cfg(any(test, not(feature = "hyper")))]
 pub(super) async fn request_index(
     conn_details: &ConnectionDetails,
@@ -364,32 +357,12 @@ pub(super) async fn request_index(
 ) -> Result<UpstreamExchange, UpstreamError> {
     let mirror = &conn_details.mirror;
     let request = UpstreamRequest::plain(mirror.format_authority(), upstream_path);
-    let exchange = standard_upstream_connect(mirror.into(), request, None).await?;
-    if !exchange.response.is_redirect() {
-        return Ok(exchange);
-    }
-    let (exchange, _target) = Box::pin(follow_redirect(
-        exchange,
-        conn_details,
-        upstream_path,
-        request.conditions,
-    ))
-    .await?;
+    let (exchange, _) = fetch_upstream(mirror.into(), request, None, conn_details).await?;
     Ok(exchange)
 }
 
-/// Where a followed redirect landed: the endpoint the retry/resume logic must
-/// keep talking to, its `Host` authority and the redirected path.
-pub(super) struct RedirectTarget {
-    /// Used only for upstream dispatch/formatting; never persisted.
-    host: WireHost,
-    port: Option<NonZero<u16>>,
-    pub(super) authority: String,
-    pub(super) path: String,
-}
-
 impl RedirectTarget {
-    pub(super) fn endpoint(&self) -> UpstreamEndpoint<'_> {
+    fn endpoint(&self) -> UpstreamEndpoint<'_> {
         UpstreamEndpoint {
             host: &self.host,
             port: self.port,
@@ -397,261 +370,113 @@ impl RedirectTarget {
     }
 }
 
-/// The origin-form target sent to the next mirror and reused for a retry.
-/// An absolute URI may have a query but no path. In that case the request
-/// still needs the leading slash (RFC 9112 section 3.2.1).
-fn redirect_path(uri: &http::Uri) -> String {
-    let target = uri
-        .path_and_query()
-        .map_or("/", http::uri::PathAndQuery::as_str);
-    if target.starts_with('?') {
-        format!("/{target}")
-    } else {
-        target.to_owned()
-    }
+/// Fetch a cacheable resource or cleanup index. Keep a followed target for
+/// a possible unconditional retry of the same resource.
+pub(super) async fn fetch_upstream(
+    endpoint: UpstreamEndpoint<'_>,
+    request: UpstreamRequest<'_>,
+    scheme_override: Option<Scheme>,
+    details: &ConnectionDetails,
+) -> Result<(UpstreamExchange, Option<RedirectTarget>), UpstreamError> {
+    let exchange = standard_upstream_connect(endpoint, request, scheme_override).await?;
+    let Some(target) = redirect_target(exchange.response.status_code, details, || Redirect {
+        location: exchange.response.location.as_deref(),
+        scheme: exchange.conn.scheme(),
+        endpoint: exchange.conn.endpoint().into(),
+        path: request.path,
+    }) else {
+        return Ok((exchange, None));
+    };
+
+    // Keep the uncommon redirect's owned TLS state off the hot path.
+    let exchange = Box::pin(follow_redirect(
+        exchange,
+        details,
+        &target,
+        request.conditions,
+    ))
+    .await?;
+    Ok((exchange, Some(target)))
 }
 
-/// Follow a 3xx redirect if the Location target is valid and allowed.
-///
-/// Returns the replacement exchange and the [`RedirectTarget`] it landed
-/// on. If the redirect is not followable (invalid URI, disallowed host),
-/// logs and returns the original exchange with `None` so a client gets the 3xx
-/// and cleanup treats it as an unsuccessful fetch.
-///
-/// `original_path` is the target of the request that drew the redirect;
-/// the target is fetched with the same `conditions`.
-pub(super) async fn follow_redirect(
+async fn follow_redirect(
     exchange: UpstreamExchange,
-    conn_details: &ConnectionDetails,
-    original_path: &str,
+    details: &ConnectionDetails,
+    target: &RedirectTarget,
     conditions: RequestConditions<'_>,
-) -> Result<(UpstreamExchange, Option<RedirectTarget>), UpstreamError> {
-    let cleanup = conn_details.client.is_cleanup_synthetic();
-    let prefix = if cleanup {
-        "splice cleanup:"
-    } else {
-        "splice proxy:"
-    };
-    let status = exchange.response.status_code;
-    let Some(location) = exchange.response.location.as_deref() else {
-        warn_once_or_info!(
-            "{prefix} upstream {} answered {status} for {} without a Location header; not following the redirect",
-            conn_details.mirror,
-            conn_details.cache_name
-        );
-        return Ok((exchange, None));
-    };
-    let Some(moved_uri) = location
-        .parse::<http::Uri>()
-        .ok()
-        .and_then(uri_authority::without_userinfo)
-    else {
-        debug!(
-            "{prefix} {status} with unusable Location `{}`, not following",
-            WithoutUserinfo(location.escape_debug())
-        );
-        return Ok((exchange, None));
-    };
-    if moved_uri.scheme().is_none() {
-        // A relative Location (`/pool/...`) is legal per RFC 9110 and common
-        // on redirectors, but this backend only follows absolute targets, so
-        // the resource is forwarded uncached on every request. Checked before
-        // the scheme branch, which would report it as a non-HTTP scheme.
-        warn_once_or_info!(
-            "{prefix} upstream {} sent {status} for {} with relative Location `{}`; not following the redirect and not caching the response",
-            conn_details.mirror,
-            conn_details.cache_name,
-            moved_uri.path().escape_debug()
-        );
-        return Ok((exchange, None));
-    }
-    let Some(redirect_scheme) = moved_uri.scheme().and_then(Scheme::from_uri_scheme) else {
-        debug!(
-            "{prefix} {status} redirect to non-HTTP scheme `{}`, not following",
-            moved_uri.scheme_str().unwrap_or_default()
-        );
-        return Ok((exchange, None));
-    };
-    let Some(moved_authority) = moved_uri.authority() else {
-        debug_assert!(false, "a URI with a scheme has an authority");
-        warn_once_or_info!(
-            "{prefix} upstream {} sent {status} for {} with a redirect target without a host; not following the redirect and not caching the response",
-            conn_details.mirror,
-            conn_details.cache_name
-        );
-        return Ok((exchange, None));
-    };
-    let moved_port = match uri_authority::port(moved_authority) {
-        Ok(port) => port,
-        Err(err) => {
-            warn_once_or_info!(
-                "{prefix} upstream {} sent an invalid redirect port ({err}) on {status} for {}; not following the redirect",
-                conn_details.mirror,
-                conn_details.cache_name
-            );
-            return Ok((exchange, None));
-        }
-    };
-    let moved_host = moved_authority.host();
-    let moved_domain = match permitted_host(moved_host) {
-        Ok(host) => host,
-        Err(HostReject::Forbidden) => {
-            debug!(
-                "{prefix} {status} redirect host `{moved_host}` not in allowed_mirrors, not following"
-            );
-            return Ok((exchange, None));
-        }
-        Err(HostReject::Unsupported(err)) => {
-            // Upstream-controlled and per request, like its sibling branches.
-            warn_once_or_info!(
-                "{prefix} upstream {} sent {status} for {} with an invalid redirect host `{}` ({err}); not following the redirect and not caching the response",
-                conn_details.mirror,
-                conn_details.cache_name,
-                moved_host.escape_debug()
-            );
-            return Ok((exchange, None));
-        }
-    };
+) -> Result<UpstreamExchange, UpstreamError> {
+    // Release the connection first so a same-host redirect can reuse it.
+    let cleanup = details.client.is_cleanup_synthetic();
+    exchange
+        .dispose(if cleanup {
+            "splice cleanup:"
+        } else {
+            "splice proxy:"
+        })
+        .await;
 
-    if !permitted_port(moved_port, redirect_scheme == Scheme::Https) {
-        debug!(
-            "{prefix} {status} redirect target `{moved_uri}` names a port outside allowed_mirror_ports, not following"
-        );
-        return Ok((exchange, None));
-    }
-
-    // Reject self-redirects: following one would repeat the same request (and
-    // potentially loop on a misconfigured mirror).
-    let moved_path = redirect_path(&moved_uri);
-    let moved_port_effective = endpoint_port(
-        UpstreamEndpoint {
-            host: &moved_domain,
-            port: moved_port,
-        },
-        redirect_scheme == Scheme::Https,
-    );
-    // The endpoint that answered, not the request's mirror: on the
-    // `discard_partial_and_retry` refetch this response came from an earlier
-    // redirect's target.
-    let dial_endpoint = exchange.conn.endpoint();
-    let original_port_effective = endpoint_port(dial_endpoint, exchange.conn.is_tls());
-    if redirect_scheme == exchange.conn.scheme()
-        && moved_domain == *dial_endpoint.host
-        && moved_port_effective == original_port_effective
-        && moved_path == original_path
-    {
-        debug!(
-            "{prefix} {status} redirect target `{moved_uri}` matches original request, not following"
-        );
-        return Ok((exchange, None));
-    }
-
-    debug!(
-        "{prefix} following {status} redirect from {} to {moved_uri}",
-        conn_details.mirror
-    );
-
-    // Give the connection back before dialling the target: a redirect that
-    // stays on this host (a path rewrite, a `by-hash` bounce) then reuses it.
-    exchange.dispose(prefix).await;
-
-    let redirect_port = uri_authority::normalize_http_port(moved_port, moved_uri.scheme());
-    let endpoint = UpstreamEndpoint {
-        host: &moved_domain,
-        port: redirect_port,
-    };
-    let redirect_authority = endpoint.format_authority().into_owned();
-
-    // An `https://` target is fetched over TLS whatever the policy says. An
-    // `http://` one is decided like any upstream (scheme cache,
-    // `http_only_mirrors`, `https_upgrade_mode`), as hyper's
-    // `request_with_retry` does: forcing plaintext would let a redirect
-    // downgrade a mirror the operator requires TLS for.
-    let redirect_override = match redirect_scheme {
-        Scheme::Https => Some(Scheme::Https),
-        Scheme::Http => None,
-    };
-    let exchange = standard_upstream_connect(
+    let endpoint = target.endpoint();
+    let authority = endpoint.format_authority();
+    // An explicit HTTPS target requires TLS. HTTP goes through the normal
+    // upgrade policy, so a redirect cannot force a downgrade.
+    let scheme_override = (target.scheme == Scheme::Https).then_some(Scheme::Https);
+    standard_upstream_connect(
         endpoint,
         UpstreamRequest {
-            authority: &redirect_authority,
-            path: &moved_path,
+            authority: &authority,
+            path: target.path.as_str(),
             conditions,
         },
-        redirect_override,
+        scheme_override,
     )
     .await
     .map_err(|err| {
-        debug!(
-            "{prefix} failed to connect after a {status} redirect from {} to `{moved_uri}`",
-            conn_details.mirror
-        );
-        // Cleanup reports this failure with its own index URI. An upstream
-        // redirect may carry a signed query in its request target.
+        // Cleanup reports its own index URI. A redirect can have a signed query.
         if cleanup {
-            err.with_target(redirect_authority.clone())
+            err.with_target(authority.as_ref())
         } else {
             err
         }
-    })?;
-
-    Ok((
-        exchange,
-        Some(RedirectTarget {
-            authority: redirect_authority,
-            path: moved_path,
-            host: moved_domain,
-            port: redirect_port,
-        }),
-    ))
+    })
 }
 
-/// Discard a stale partial download file and retry the upstream request from
-/// scratch (the 416 and invalid-Content-Range recovery).
+/// Discard an unusable partial and retry without Range at the last target,
+/// preserving its scheme even when a redirect explicitly required HTTPS.
 pub(super) async fn discard_partial_and_retry(
     partial: &mut partial_file::PartialDownload,
-    endpoint: UpstreamEndpoint<'_>,
-    host_authority: &str,
-    upstream_path: &str,
     exchange: UpstreamExchange,
-    conn_details: &ConnectionDetails,
+    details: &ConnectionDetails,
+    upstream_path: &str,
+    redirect: Option<&RedirectTarget>,
 ) -> Result<UpstreamExchange, DownloadFailure> {
-    // Try a bounded drain before refetching. Preserve the scheme used by
-    // the discarded connection -- after a redirect to an `https://` target
-    // it was fixed by the `Location` URL and never cached for the target
-    // host, so re-deciding it (an HTTP decision for an `http_only_mirrors`
-    // target) would look the pooled connection up under the wrong key.
     let scheme = exchange.conn.scheme();
     exchange.dispose("splice proxy:").await;
     partial.discard_resume().await?;
-    let conditions = partial.fetch_mode(None);
-    let mut exchange = standard_upstream_connect(
+
+    let (endpoint, path) = match redirect {
+        Some(target) => (target.endpoint(), target.path.as_str()),
+        None => (details.upstream_endpoint(), upstream_path),
+    };
+    let (exchange, _) = fetch_upstream(
         endpoint,
         UpstreamRequest {
-            authority: host_authority,
-            path: upstream_path,
-            conditions,
+            authority: &endpoint.format_authority(),
+            path,
+            conditions: partial.fetch_mode(None),
         },
         Some(scheme),
+        details,
     )
     .await?;
-    // The caller's redirect handling already ran on the discarded response,
-    // so follow one redirect here if the refetch also lands on a 3xx.
-    if exchange.response.is_redirect() {
-        (exchange, _) = Box::pin(follow_redirect(
-            exchange,
-            conn_details,
-            upstream_path,
-            conditions,
-        ))
-        .await?;
-    }
     Ok(exchange)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZero;
     use tokio::io::AsyncWriteExt as _;
+
+    use crate::config::WireHost;
 
     use crate::test_support::{connected_tcp_pair, install_runtime_details};
 
@@ -683,18 +508,6 @@ mod tests {
         )
         .await;
         assert_eq!(metrics::HTTPS_UPGRADE_ATTEMPTED.get(), 0);
-    }
-
-    #[test]
-    fn redirect_target_has_a_path_and_preserves_the_query() {
-        for (location, expected) in [
-            ("http://mirror", "/"),
-            ("http://mirror?file=a%2Fb&v=1", "/?file=a%2Fb&v=1"),
-            ("https://mirror:8443/?", "/?"),
-            ("https://mirror/apt/pkg.deb?sig=a+b", "/apt/pkg.deb?sig=a+b"),
-        ] {
-            assert_eq!(redirect_path(&location.parse().unwrap()), expected);
-        }
     }
 
     /// Whether `dispose` pools the keep-alive connection an exchange with

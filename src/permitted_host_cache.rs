@@ -10,7 +10,7 @@ use crate::{
     global_config,
     mem_usage::Footprint,
     metrics,
-    uri_authority::HTTP_DEFAULT_PORT,
+    uri_authority::{HTTP_DEFAULT_PORT, default_port},
     warn_once_or_info,
 };
 
@@ -193,7 +193,7 @@ pub(crate) fn port_permitted(
     port: Option<NonZero<u16>>,
     https: bool,
 ) -> bool {
-    let port = port.map_or(if https { 443 } else { HTTP_DEFAULT_PORT }, NonZero::get);
+    let port = port.map_or_else(|| default_port(https), NonZero::get);
     allowed.is_empty() || allowed.binary_search_by_key(&port, |p| p.get()).is_ok()
 }
 

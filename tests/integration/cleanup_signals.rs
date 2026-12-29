@@ -87,6 +87,32 @@ fn cleanup_fetches_both_mirrors_with_one_upstream_slot() {
     assert!(!server.log_has("Max upstream downloads"));
 }
 
+/// Cleanup fetches a cacheable index. Its first redirect is followed, but a
+/// second redirect ends this fetch even when the next mirror is permitted.
+#[test]
+fn cleanup_follows_only_one_redirect_for_an_index() {
+    let last = MockUpstream::status(200, b"too far");
+    let target = MockUpstream::fixed(
+        ResponseSpec::new(307, b"moved").header(format!("Location: {}", last.url("/last"))),
+    );
+    let location = target.url("/index?version=1");
+    let mirror = MockUpstream::routing(move |req| {
+        if req.is_get_of("/Packages") {
+            ResponseSpec::new(302, b"moved").header(format!("Location: {location}"))
+        } else {
+            ResponseSpec::new(404, b"")
+        }
+    });
+    let server = TestServer::for_mock("");
+    server.seed_cache(&mirror.cache_rel("flat/apt/foo_1.0_amd64.deb"), b"deb");
+    assert_served(&server, mirror.url("/apt/foo_1.0_amd64.deb"), b"deb");
+    server.wait_for_mirror_registered(&mirror.cache_rel("apt"));
+    server.run_cleanup(1);
+
+    assert_eq!(target.only_request().path(), "/index?version=1");
+    assert_eq!(last.connection_count(), 0);
+}
+
 #[test]
 fn cleanup_enumerates_udeb_in_structured_layout() {
     // Regression: an earlier `scan_cached_files` filter admitted only

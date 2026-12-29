@@ -108,6 +108,7 @@ mod transfer_error;
 mod uncacheables;
 mod upstream_dial;
 mod upstream_head;
+mod upstream_redirect;
 mod upstream_retry;
 mod uri_authority;
 mod verified_marker;

@@ -87,7 +87,7 @@ use crate::{
     mirror_perf::{self, HeadTiming},
     parallel_hack::{NUDGE_BODY, log_nudge, nudge_head, should_nudge},
     partial_file::{ResumeLog, log_resume},
-    permitted_host_cache::{HostReject, authorize_cache_access, permitted_host, permitted_port},
+    permitted_host_cache::authorize_cache_access,
     precise_instant::PreciseInstant,
     proxy_body::{ProxyCacheBody, full_body, quick_response, quick_response_closing},
     rate_checked_body::{MaybeRated, RateCheckedBodyErr},
@@ -107,13 +107,13 @@ use crate::{
     },
     upstream_head::{
         BodyFraming, ContentLength, DownloadPlan, FetchMode, RejectGates, RelayedHeaders,
-        ResumeGates, UpstreamHead, is_followed_redirect, plan_download, plan_fresh_download,
-        resolve_body_framing,
+        ResumeGates, UpstreamHead, plan_download, plan_fresh_download, resolve_body_framing,
     },
+    upstream_redirect::{Redirect, redirect_target},
     upstream_retry::{self, RetryStop},
     uri_authority, verify_throttle,
     volatile_metrics::Revalidation,
-    warn_once_or_debug, warn_once_or_info, warn_once_or_info_logged,
+    warn_once_or_info, warn_once_or_info_logged,
     web::serve_web_interface,
 };
 #[cfg(feature = "tls_rustls")]
@@ -280,10 +280,34 @@ impl Traffic {
 #[derive(Debug)]
 pub(crate) struct UpstreamExchange {
     pub(crate) response: Response<Incoming>,
+    /// The request that answered, including the scheme after upgrade or fallback.
+    uri: Uri,
     /// Start of the exchange, including retries. `timing` covers only the last attempt.
     sent: PreciseInstant,
     timing: HeadTiming,
     framing: BodyFraming,
+}
+
+impl UpstreamExchange {
+    fn redirect(&self) -> Redirect<'_> {
+        let uri = &self.uri;
+        Redirect {
+            location: self
+                .response
+                .headers()
+                .get(LOCATION)
+                .and_then(|value| std::str::from_utf8(value.as_bytes()).ok()),
+            scheme: uri
+                .scheme()
+                .and_then(Scheme::from_uri_scheme)
+                .expect("HTTP upstream"),
+            endpoint: uri.authority().expect("absolute upstream URI").into(),
+            path: uri
+                .path_and_query()
+                .expect("absolute upstream URI")
+                .as_str(),
+        }
+    }
 }
 
 fn with_scheme(uri: Uri, scheme: Scheme) -> Result<Uri, http::uri::InvalidUriParts> {
@@ -547,13 +571,14 @@ async fn send_with_retry(
         traffic.count(|| metrics::UPSTREAM_PROTOCOL_VIOLATION.increment());
         RequestFailure::new(FailedRequest {
             error: RequestError::Framing(reason),
-            uri: parts.uri,
+            uri: parts.uri.clone(),
             connect: None,
         })
     })?;
     traffic.count(|| metrics::record_upstream_status(response.status()));
     Ok(UpstreamExchange {
         response,
+        uri: parts.uri,
         sent,
         timing,
         framing,
@@ -1344,94 +1369,6 @@ async fn download_file(
     send_db_command(cmd).await;
 }
 
-/// The `Location` of a redirect this proxy follows
-/// ([`is_followed_redirect`]), parsed into a URI; `None` for any other
-/// response.
-///
-/// The other reasons a redirect is not followed (relative target, unsupported
-/// scheme, host not permitted) are named by [`redirect_permitted`]; a
-/// `Location` that does not parse -- or is missing entirely -- would otherwise
-/// leave nothing but a bare "failed with code 302" further down.
-#[must_use]
-fn followed_redirect_location<B>(
-    response: &Response<B>,
-    source: &(impl fmt::Display + ?Sized),
-    what: &str,
-) -> Option<Uri> {
-    let status = response.status();
-    if !is_followed_redirect(status) {
-        return None;
-    }
-    let Some(location) = response.headers().get(LOCATION) else {
-        warn_once_or_debug!(
-            "Upstream {source} answered {status} for {what} without a Location header; forwarding the response to the client"
-        );
-        return None;
-    };
-    let parsed = location
-        .to_str()
-        .ok()
-        .and_then(|lc_str| lc_str.parse::<Uri>().ok())
-        .and_then(uri_authority::without_userinfo);
-    if parsed.is_none() {
-        warn_once_or_debug!(
-            "Upstream {source} sent an unusable Location header `{}` on {status} for {what}; forwarding the response to the client",
-            WithoutUserinfo(location.as_bytes().escape_ascii())
-        );
-    }
-    if let Some(authority) = parsed.as_ref().and_then(Uri::authority)
-        && let Err(err) = uri_authority::port(authority)
-    {
-        warn_once_or_info!(
-            "Upstream {source} sent an invalid redirect port ({err}) on {status} for {what}; not following the redirect"
-        );
-        return None;
-    }
-    parsed
-}
-
-/// Logs why a redirect is not followed. `followed_redirect_location` has
-/// already checked explicit port validity.
-fn redirect_permitted(moved_uri: &Uri, source: &(impl fmt::Display + ?Sized), what: &str) -> bool {
-    let Some(scheme) = moved_uri.scheme() else {
-        debug!("Moved URI `{moved_uri}` is relative; not following the redirect");
-        return false;
-    };
-    if *scheme != http::uri::Scheme::HTTP && *scheme != http::uri::Scheme::HTTPS {
-        debug!("Scheme `{scheme}` of moved URI not supported");
-        return false;
-    }
-    let Some(authority) = moved_uri.authority() else {
-        debug_assert!(false, "a URI with a scheme has an authority");
-        warn_once_or_info!(
-            "Upstream {source} sent a redirect without a host for {what}; not following the redirect"
-        );
-        return false;
-    };
-    let moved_host = authority.host();
-    match permitted_host(moved_host) {
-        Err(HostReject::Unsupported(err)) => {
-            warn_once_or_info!(
-                "Upstream sent a redirect to the invalid host `{}` ({err}); not following the redirect",
-                moved_host.escape_debug()
-            );
-            return false;
-        }
-        Err(HostReject::Forbidden) => {
-            debug!("Host `{moved_host}` of moved URI not permitted");
-            return false;
-        }
-        Ok(_) => {}
-    }
-    if !uri_authority::port(authority)
-        .is_ok_and(|port| permitted_port(port, *scheme == http::uri::Scheme::HTTPS))
-    {
-        debug!("Port of moved URI `{moved_uri}` not permitted by `allowed_mirror_ports`");
-        return false;
-    }
-    true
-}
-
 /// Open a stale copy again once the caller owns the resource's
 /// active-downloads entry, behind which no other download can replace it; a
 /// copy gone meanwhile is a plain miss.
@@ -1630,36 +1567,31 @@ async fn forward_get(
     Ok(exchange)
 }
 
-/// Follow at most one permitted redirect, carrying any validators or resume
-/// range along. Keep the Location before scheme selection so a fresh refetch
-/// can target the same resource and apply the usual scheme policy again.
+/// Fetch a cacheable resource or cleanup index. Only the first response
+/// can redirect, and the next GET carries the same validators or resume range.
 async fn fetch_upstream(
     client: &HttpClient,
     uri: &Uri,
     mode: FetchMode<'_, &UpstreamMetadata>,
-    source: &(impl fmt::Display + Sync + ?Sized),
-    what: &str,
-) -> Result<(UpstreamExchange, Option<Uri>), RequestFailure> {
-    let exchange = forward_get(client, uri, mode).await?;
-    let Some(target) = followed_redirect_location(&exchange.response, source, what)
-        .filter(|target| redirect_permitted(target, source, what))
-    else {
-        return Ok((exchange, None));
+    details: &ConnectionDetails,
+) -> Result<UpstreamExchange, RequestFailure> {
+    let target = {
+        let exchange = forward_get(client, uri, mode).await?;
+        let Some(target) =
+            redirect_target(exchange.response.status(), details, || exchange.redirect())
+        else {
+            return Ok(exchange);
+        };
+        target.into_uri()
     };
-    debug!("Requested URI: {uri}, Moved URI: {target}");
-    drop(exchange);
-    let redirected = forward_get(client, &target, mode).await?;
-    Ok((redirected, Some(target)))
+    forward_get(client, &target, mode).await
 }
 
 /// What the upstream made of the request for a new file, and what the fetch
 /// prepared for its download.
-struct NewFileFetch<'a> {
+struct NewFileFetch {
     exchange: UpstreamExchange,
     plan: DownloadPlan<RegularCacheFile>,
-    /// What was dialled last: the client's URI under the upstream's
-    /// authority, or a redirect's target.
-    req_uri: Cow<'a, Uri>,
     /// No cached copy is there for the download to replace.
     warn_on_override: bool,
     /// The size of that copy, which the commit frees.
@@ -1668,14 +1600,14 @@ struct NewFileFetch<'a> {
 
 /// The fallible part of [`serve_new_file_worker`] up to the plan for the
 /// upstream's answer: a retried exchange is final on return.
-async fn fetch_new_file<'a>(
+async fn fetch_new_file(
     conn_details: &ConnectionDetails,
     ibarrier: &mut InitBarrier,
-    req: &'a Request<Empty<()>>,
+    req: &Request<Empty<()>>,
     miss: MissReason,
     cache_path: &CachePath,
     appstate: &AppState,
-) -> Result<NewFileFetch<'a>, DownloadFailure> {
+) -> Result<NewFileFetch, DownloadFailure> {
     let config = global_config();
 
     // The stale copy was opened before this request owned the entry: a
@@ -1697,20 +1629,17 @@ async fn fetch_new_file<'a>(
     );
 
     let mut revalidation = Revalidation::new(conn_details, revalidate);
-    let upstream = upstream_uri(req.uri(), &conn_details.upstream_authority());
-    let (mut exchange, redirect) = fetch_upstream(
+    let mut exchange = fetch_upstream(
         &appstate.https_client,
-        &upstream,
+        &upstream_uri(req.uri(), &conn_details.upstream_authority()),
         partial.fetch_mode(revalidate),
-        &conn_details.mirror,
-        &conn_details.cache_name,
+        conn_details,
     )
     .await
     .map_err(|error| {
         revalidation.failed();
         error.into_failure()
     })?;
-    let req_uri = redirect.map_or(upstream, Cow::Owned);
 
     let head = UpstreamHead::from_response(&exchange.response, exchange.framing);
 
@@ -1737,11 +1666,17 @@ async fn fetch_new_file<'a>(
             partial.discard_resume().await?;
 
             if anomaly.needs_refetch() {
-                // A failed resume is never a revalidation. Retry the final
-                // target unconditionally, without following another redirect.
-                exchange = forward_get(&appstate.https_client, &req_uri, partial.fetch_mode(None))
-                    .await
-                    .map_err(RequestFailure::into_failure)?;
+                // Start a fresh GET at the endpoint that rejected the resume.
+                let uri = exchange.uri;
+                drop(exchange.response);
+                exchange = fetch_upstream(
+                    &appstate.https_client,
+                    &uri,
+                    partial.fetch_mode(None),
+                    conn_details,
+                )
+                .await
+                .map_err(RequestFailure::into_failure)?;
             }
 
             plan_fresh_download(
@@ -1756,7 +1691,6 @@ async fn fetch_new_file<'a>(
     Ok(NewFileFetch {
         exchange,
         plan,
-        req_uri,
         warn_on_override,
         prev_file_size,
     })
@@ -1812,12 +1746,12 @@ async fn serve_new_file_worker(
         exchange:
             UpstreamExchange {
                 response: fwd_response,
+                uri: req_uri,
                 timing: head_timing,
                 sent: upstream_request_sent,
                 framing: _,
             },
         plan,
-        req_uri,
         warn_on_override,
         prev_file_size,
     } = fetch;
@@ -1888,7 +1822,7 @@ async fn serve_new_file_worker(
             } else {
                 let Some(slot) = relay_limiter::admit(
                     config.max_passthrough_relays,
-                    &*req_uri,
+                    &req_uri,
                     &conn_details.client,
                 ) else {
                     return Ok(declined_response(ibarrier.decline(Declined::RelayRefused)));
@@ -2179,10 +2113,9 @@ async fn fetch_current_of(
     let (validators, _complete) = cache_metadata::read_stored(cached.file(), cache_path);
     let conditional = validators != UpstreamMetadata::default();
     let mode = FetchMode::Revalidate(&validators);
-    let (exchange, _redirect) =
-        fetch_upstream(client, &uri, mode, mirror, &conn_details.cache_name)
-            .await
-            .map_err(RequestFailure::into_failure)?;
+    let exchange = fetch_upstream(client, &uri, mode, conn_details)
+        .await
+        .map_err(RequestFailure::into_failure)?;
 
     match exchange.response.status() {
         StatusCode::OK => {}
@@ -2595,8 +2528,8 @@ async fn serve_passthrough(
     relay_response(
         exchange.response,
         Subject::Relay {
-            host: endpoint_of(&uri),
-            path: uri.path().to_owned(),
+            host: endpoint_of(&exchange.uri),
+            path: exchange.uri.path().to_owned(),
             client,
             request_received_at: passthrough_request_received_at,
             request_sent: exchange.sent,
@@ -3400,34 +3333,6 @@ mod tests {
         assert_eq!(resumed.headers()[RANGE], "bytes=40-");
         assert_eq!(resumed.headers()[IF_RANGE], "\"v1\"");
         assert!(!resumed.headers().contains_key(IF_NONE_MATCH));
-    }
-
-    #[test]
-    fn redirects_with_invalid_ports_are_left_for_the_client() {
-        for host in ["mirror.example", "192.0.2.1", "[::1]"] {
-            for port in ["0", "65536", "nonsense", "+80"] {
-                let target = format!("http://{host}:{port}/package.deb");
-                let response = http::Response::builder()
-                    .status(302)
-                    .header(http::header::LOCATION, &target)
-                    .body(())
-                    .expect("redirect response");
-                assert!(
-                    super::followed_redirect_location(&response, "mirror.example", "package.deb")
-                        .is_none(),
-                    "{target}"
-                );
-                assert_eq!(response.headers()[http::header::LOCATION], target);
-            }
-        }
-        let response = http::Response::builder()
-            .status(302)
-            .header(http::header::LOCATION, "http://[0:0::1]:00080/package.deb")
-            .body(())
-            .expect("redirect response");
-        let target = super::followed_redirect_location(&response, "mirror.example", "package.deb")
-            .expect("valid redirect port");
-        assert_eq!(host_header_from_uri(&target), "[::1]");
     }
 
     /// Feed actual wire bytes through Hyper, with the same transport marker

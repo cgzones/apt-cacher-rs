@@ -27,6 +27,7 @@ use crate::deb_mirror::Mirror;
 use crate::error::{ErrorReport, is_peer_disconnect, is_tls_certificate_rejection};
 use crate::humanfmt::HumanFmt;
 use crate::limits::UPSTREAM_POOL_MAX_IDLE_PER_HOST;
+use crate::uri_authority::default_port;
 use crate::{
     Scheme, global_config, metrics, scheme_cache, upstream_dial, warn_once_or_debug,
     warn_once_or_info,
@@ -203,7 +204,7 @@ impl<'a> From<UpstreamEndpoint<'a>> for scheme_cache::SchemeKeyRef<'a> {
 pub(super) fn endpoint_port(endpoint: UpstreamEndpoint<'_>, is_tls: bool) -> u16 {
     endpoint
         .port
-        .map_or(if is_tls { 443 } else { 80 }, NonZero::get)
+        .map_or_else(|| default_port(is_tls), NonZero::get)
 }
 
 /// The inverse of [`endpoint_port`]: a dialled port as an endpoint names it,
@@ -211,7 +212,7 @@ pub(super) fn endpoint_port(endpoint: UpstreamEndpoint<'_>, is_tls: bool) -> u16
 /// named without a port. An explicit `:443` would otherwise reach the `Host`
 /// header and the authority of a URI resolved against the connection.
 fn named_port(port: u16, is_tls: bool) -> Option<NonZero<u16>> {
-    NonZero::new(port).filter(|port| port.get() != if is_tls { 443 } else { 80 })
+    NonZero::new(port).filter(|port| port.get() != default_port(is_tls))
 }
 
 pub(super) enum PoolCheckout {

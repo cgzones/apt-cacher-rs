@@ -10,6 +10,11 @@ use crate::decimal::parse_digits;
 /// no port (RFC 3986 §6.2.3).
 pub(crate) const HTTP_DEFAULT_PORT: u16 = 80;
 
+/// The scheme's default when an upstream authority omits the port.
+pub(crate) const fn default_port(https: bool) -> u16 {
+    if https { 443 } else { HTTP_DEFAULT_PORT }
+}
+
 /// Canonical optional port for an upstream URI, before HTTPS upgrade policy.
 /// Only HTTP's explicit default is erased; HTTPS and nondefault ports retain
 /// their meaning in scheme-cache and connection-pool identities.

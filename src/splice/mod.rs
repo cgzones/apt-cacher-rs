@@ -92,9 +92,7 @@ use crate::{
 pub(crate) use upstream::UpstreamEndpoint;
 
 use crate::{http_etag::ETag, http_last_modified::LastModified};
-use acquire::{
-    UpstreamExchange, discard_partial_and_retry, follow_redirect, standard_upstream_connect,
-};
+use acquire::{UpstreamExchange, discard_partial_and_retry, fetch_upstream};
 use body::{BodyClient, CacheWriter, ClientEnd, SpliceRangeFilter, shutdown_client_write};
 use commit::{CompletionBytes, Served};
 use detached::DetachedDownload;
@@ -511,35 +509,26 @@ fn read_volatile_validators(
     )))
 }
 
-/// Settle the upstream response into a [`DownloadPlan`]. Follows one 3xx
-/// redirect if the target host is allowed (no loops), and does so first, so
-/// the resume/304/relay handling all operates on the (possibly
-/// redirected) response. A resume anomaly discards the partial (re-fetching
-/// without `Range` when the response is unusable) and re-plans the fresh
-/// head. No reconnect helper runs past this point, so the exchange is final
-/// on return.
+/// Fetch and plan the final response, retrying a failed resume at the
+/// endpoint that answered. Both GETs use the same redirect policy.
 async fn plan_upstream_response(
-    exchange: UpstreamExchange,
     conn_details: &ConnectionDetails,
-    host_authority: &str,
     upstream_path: &str,
     resume: &mut PartialDownload,
     validators: Option<&UpstreamMetadata>,
     stale: Option<StaleCopy>,
 ) -> Result<(UpstreamExchange, DownloadPlan<StaleCopy>), DownloadFailure> {
-    let (mut exchange, redirect) = if exchange.response.is_redirect() {
-        // Keep the uncommon redirect future's owned TLS state off the
-        // stack of every download.
-        Box::pin(follow_redirect(
-            exchange,
-            conn_details,
-            upstream_path,
-            resume.fetch_mode(validators),
-        ))
-        .await?
-    } else {
-        (exchange, None)
-    };
+    let (mut exchange, redirect) = fetch_upstream(
+        conn_details.upstream_endpoint(),
+        UpstreamRequest {
+            authority: &conn_details.upstream_authority(),
+            path: upstream_path,
+            conditions: resume.fetch_mode(validators),
+        },
+        None,
+        conn_details,
+    )
+    .await?;
     exchange.response.discard_invalid_validators(conn_details);
 
     match plan_download(
@@ -560,27 +549,12 @@ async fn plan_upstream_response(
                 ),
             );
             if anomaly.needs_refetch() {
-                // After a redirect the discard-and-retry talks to the
-                // redirect target, not to the original mirror with the
-                // redirected path.
-                let dial_endpoint = conn_details.upstream_endpoint();
-                let (upstream_endpoint, host_authority, upstream_path) = redirect.as_ref().map_or(
-                    (dial_endpoint, host_authority, upstream_path),
-                    |target| {
-                        (
-                            target.endpoint(),
-                            target.authority.as_str(),
-                            target.path.as_str(),
-                        )
-                    },
-                );
                 exchange = Box::pin(discard_partial_and_retry(
                     resume,
-                    upstream_endpoint,
-                    host_authority,
-                    upstream_path,
                     exchange,
                     conn_details,
+                    upstream_path,
+                    redirect.as_ref(),
                 ))
                 .await?;
                 // A new response: its validators get the same filter as the
@@ -958,14 +932,10 @@ pub(crate) async fn splice_proxy(
         Admission::AtCapacity { max } => return Ok(SpliceProxyOutcome::AtCapacity { max }),
     };
 
-    // The dial target: the host the client named (an alias is a real
-    // mirror), never the alias-resolved mirror the caches key on.
-    let host_authority = conn_details.upstream_authority();
     // A cacheable request carrying a query is an uncached passthrough
     // (`PassthroughReason::QueryString`), so the path is the cache identity
     // as is: the registry key (`InitBarrier::new`), the index-touch hooks and
-    // the relay limiter all take it. A redirect never rewrites it --
-    // `plan_upstream_response` dials the `RedirectTarget` it returns.
+    // the relay limiter all take it. A redirect never rewrites it.
     debug_assert!(
         !upstream_path.contains('?'),
         "a query-carrying request reached the cached splice drive"
@@ -992,28 +962,10 @@ pub(crate) async fn splice_proxy(
             let validators = validators.as_deref();
             let mut revalidation =
                 crate::volatile_metrics::Revalidation::new(conn_details, validators);
-            let exchange = standard_upstream_connect(
-                conn_details.upstream_endpoint(),
-                UpstreamRequest {
-                    authority: &host_authority,
-                    path: upstream_path,
-                    conditions: resume.fetch_mode(validators),
-                },
-                None,
-            )
-            .await
-            .inspect_err(|_| revalidation.failed())?;
-            let (exchange, plan) = plan_upstream_response(
-                exchange,
-                conn_details,
-                &host_authority,
-                upstream_path,
-                resume,
-                validators,
-                stale,
-            )
-            .await
-            .inspect_err(|_| revalidation.failed())?;
+            let (exchange, plan) =
+                plan_upstream_response(conn_details, upstream_path, resume, validators, stale)
+                    .await
+                    .inspect_err(|_| revalidation.failed())?;
             revalidation.responded(exchange.response.status_code);
             Ok((exchange, plan, prev_file_size))
         })

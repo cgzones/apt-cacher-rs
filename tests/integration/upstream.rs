@@ -1450,6 +1450,137 @@ fn resume_anomaly_after_redirect_refetches_with_the_target_host() {
     }
 }
 
+/// The mirror only redirects the full GET. The target must receive neither
+/// the old Range nor its validator, and the original cache key still wins.
+#[test]
+fn resume_refetch_follows_a_redirect_and_caches_the_whole_file() {
+    let body = b"the complete replacement";
+    let target = MockUpstream::fixed(ResponseSpec::deb(body));
+    // An absolute Location can start its query immediately after the authority.
+    let location = target.url("?mirror=2");
+    let mirror = MockUpstream::routing(move |req| {
+        if req.header("range").is_some() {
+            ResponseSpec::new(416, b"")
+        } else {
+            ResponseSpec::new(302, b"moved").header(format!("Location: {location}"))
+        }
+    });
+    let server = TestServer::for_mock("");
+    let name = "resume_1.0_amd64.deb";
+    let partial = seed_partial(&server, &mirror, name, b"stale", Some("\"old\""));
+
+    assert_served(&server, deb_url(&mirror), body);
+    server.assert_cached(&mirror.cache_rel(&format!("debian/{name}")), body);
+    assert!(!partial.exists());
+    let requests = mirror.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("range"), Some("bytes=5-"));
+    assert_eq!(requests[0].header("if-range"), Some("\"old\""));
+    let redirected = target.only_request();
+    assert_eq!(redirected.path(), "/?mirror=2");
+    let host = format!("127.0.0.1:{}", target.port());
+    assert_eq!(redirected.header("host"), Some(host.as_str()));
+    for request in [&requests[1], &redirected] {
+        assert_eq!(request.header("range"), None);
+        assert_eq!(request.header("if-range"), None);
+    }
+}
+
+/// One hop for the resume and one for the full GET. A further redirect
+/// belongs to the client, even when its destination would be permitted.
+#[test]
+fn resume_refetch_gets_its_own_single_redirect() {
+    let last = MockUpstream::status(200, b"too far");
+    let stop = MockUpstream::fixed(
+        ResponseSpec::new(307, b"client redirect")
+            .header(format!("Location: {}", last.url("/last"))),
+    );
+    let next = stop.url("/stop");
+    let target = MockUpstream::routing(move |req| {
+        if req.header("range").is_some() {
+            // A 206 with a missing Content-Range also requires a full GET.
+            ResponseSpec::new(206, b"invalid")
+        } else {
+            ResponseSpec::new(308, b"retry redirect").header(format!("Location: {next}"))
+        }
+    });
+    let mirror = MockUpstream::fixed(
+        ResponseSpec::new(301, b"resume redirect")
+            .header(format!("Location: {}", target.url("/moved?version=1"))),
+    );
+    let server = TestServer::for_mock("");
+    seed_partial(
+        &server,
+        &mirror,
+        "resume_1.0_amd64.deb",
+        b"part",
+        Some("\"old\""),
+    );
+
+    let response = server.get(deb_url(&mirror));
+    assert_eq!(response.status(), 307);
+    assert_eq!(response.headers()["location"], last.url("/last"));
+    assert_eq!(
+        response.bytes().expect("relay").as_ref(),
+        b"client redirect"
+    );
+    assert_eq!(mirror.only_request().header("range"), Some("bytes=4-"));
+    assert_eq!(target.recorded_paths(), ["/moved?version=1"; 2]);
+    let requests = target.recorded_requests();
+    assert_eq!(requests[0].header("if-range"), Some("\"old\""));
+    assert_eq!(requests[1].header("range"), None);
+    assert_eq!(stop.only_request().path(), "/stop");
+    assert_eq!(last.connection_count(), 0);
+}
+
+/// Compare the redirect with the scheme that answered. An upgraded HTTP
+/// request has already reached the HTTPS endpoint in the Location.
+#[cfg(not(feature = "webpki-roots"))]
+#[test]
+fn redirect_at_the_same_address_uses_the_scheme_that_answered() {
+    for (upgrade, scheme, follow) in [
+        ("Never", "https", true),
+        ("Never", "http", false),
+        ("Always", "https", false),
+    ] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let path = "/debian/pool/main/p/package/package_1_amd64.deb";
+        let location = format!("{scheme}://127.0.0.1:{port}{path}");
+        let upstream = MockUpstream::tls_on(
+            listener,
+            TlsOpts {
+                also_plain: true,
+                ..TlsOpts::default()
+            },
+            move |_req, number| {
+                if number == 1 {
+                    Reply::Respond(
+                        ResponseSpec::new(302, Vec::new()).header(format!("Location: {location}")),
+                    )
+                } else {
+                    Reply::Respond(ResponseSpec::new(200, b"package"))
+                }
+            },
+        );
+        let server = TestServerBuilder::new()
+            .allowed_mirrors(&["127.0.0.1"])
+            .config(&format!("https_upgrade_mode = '{upgrade}'"))
+            .trust_ca(upstream.ca_pem())
+            .start();
+        let response = server.get(upstream.url(path));
+        if follow {
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.bytes().expect("body").as_ref(), b"package");
+            server.wait_for_cached(&upstream.cache_rel("debian/package_1_amd64.deb"), 7);
+            assert_eq!(upstream.connection_count(), 2);
+        } else {
+            assert_eq!(response.status(), 302);
+            assert_eq!(upstream.connection_count(), 1);
+        }
+    }
+}
+
 /// A redirect `Location` naming a permitted host in another case is
 /// followed: DNS names are case-insensitive, and the target is checked
 /// against `allowed_mirrors` as the host it names, not as raw text.
@@ -1522,11 +1653,8 @@ fn a_redirect_to_an_invalid_host_is_reported_with_its_reason() {
         302,
         "relayed, not followed"
     );
-    server.expect_log_any(
-        &[
-            "redirect to the invalid host `deb_ian.example` (not a valid DNS name or IP address)",
-            "invalid redirect host `deb_ian.example` (not a valid DNS name or IP address)",
-        ],
+    server.expect_log(
+        "invalid redirect host `deb_ian.example` (not a valid DNS name or IP address)",
         Duration::from_secs(5),
     );
 }

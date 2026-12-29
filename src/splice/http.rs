@@ -40,8 +40,7 @@ use crate::rate_checker::RateChecker;
 use crate::sendfile_conn::write_all_to_stream_rated;
 use crate::transfer_error::{DeliveryFailure, UpstreamError};
 use crate::upstream_head::{
-    BodyFraming, ResponseRejection, UpstreamHead, is_followed_redirect, resolve_body_framing,
-    well_formed_etag,
+    BodyFraming, ResponseRejection, UpstreamHead, resolve_body_framing, well_formed_etag,
 };
 use crate::{
     build_info::{APP_USER_AGENT, APP_VIA},
@@ -411,11 +410,6 @@ impl UpstreamResponse {
             });
         }
         Ok(())
-    }
-
-    /// A 3xx the drive follows when the `Location` target is allowed.
-    pub(super) fn is_redirect(&self) -> bool {
-        is_followed_redirect(self.status_code)
     }
 
     fn content_length(&self) -> Option<u64> {
