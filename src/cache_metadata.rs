@@ -64,7 +64,7 @@ use crate::{
 };
 
 /// Upstream-supplied metadata for a single cached file.  Used both as the
-/// in-flight value carried on [`crate::active_downloads::ActiveDownloadStatus::Download`] and
+/// in-flight value carried on [`crate::active_downloads::PublishedFile`] and
 /// as the post-flight cache entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UpstreamMetadata {

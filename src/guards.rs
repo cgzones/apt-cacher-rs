@@ -14,8 +14,8 @@
 //!   of unknown cause, so a failing setup step's concluded cause is published
 //!   by the barrier that ran it.
 //! - [`DownloadBarrier`] (bytes flowing, readers ping-woken): a failure
-//!   turns it into a [`FailedDownload`]. After draining any received bytes,
-//!   its drop publishes the concluded cause.
+//!   turns it into a [`FailedDownload`]. New joiners get the cause at once.
+//!   Readers get it on drop, after draining any received bytes.
 //!   A background sync can keep the partial claimed for longer.
 //!   A cache write failure skips salvage.
 //! - [`DownloadBarrier::begin_rename`] takes back the [`WriterLease`], which
@@ -662,11 +662,11 @@ impl fmt::Debug for DownloadBarrier {
     }
 }
 
-/// A download whose runner concluded a terminal failure. Its status is still
-/// `Download`, and its upstream slot taken, while any remaining bytes are
-/// drained. Dropping it publishes the concluded cause, including on
-/// cancellation of the drain. The write lease keeps the registry entry and the
-/// partial claim until the last write or sync finishes.
+/// A download whose runner concluded a terminal failure. While `Draining`,
+/// joiners get the cause and readers can still receive bytes. Dropping this
+/// guard releases the upstream slot and ends the read with that same cause,
+/// including on cancellation. The write lease keeps the registry entry and
+/// the partial claim until the last write or sync finishes.
 #[must_use = "dropping a failed download publishes its failure; salvage it first"]
 pub(crate) struct FailedDownload {
     // Same drop order as DownloadBarrier. Only the failure can be published.
@@ -794,7 +794,8 @@ mod tests {
     use super::*;
     use crate::{
         active_downloads::{
-            AbortReason, ActiveDownloadStatus, ActiveDownloads, CANCELLED_DOWNLOAD,
+            AbortReason, ActiveDownloadStatus, ActiveDownloads, CANCELLED_DOWNLOAD, FilePhase,
+            PublishedFile,
         },
         cache_layout::CacheLayout,
         cache_quota::CacheQuota,
@@ -822,6 +823,54 @@ mod tests {
             cache_name: cache_name.into(),
             layout: CacheLayout::StructuredPool,
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_turns_away_joiners_while_its_reader_waits_for_the_drain() {
+        use crate::active_downloads::{Admission, JoinFailure, Serveable, await_serveable};
+        use crate::transfer_error::{DeliveryFailure, UpstreamError};
+
+        crate::test_support::install_runtime_details();
+        let active = ActiveDownloads::new();
+        let key = key("draining.deb");
+        let details = details_for(&key);
+        let (barrier, writer) = downloading(&active, &key).await;
+        let served = await_serveable(barrier.status(), &details).await.unwrap();
+        let Serveable::InProgress(mut growing) = served else {
+            unreachable!("the worker is still downloading");
+        };
+        let before = metrics::DOWNLOADS_ABORTED_UPSTREAM.get();
+        let failed = barrier
+            .run(Consequence::Abandon, async |_barrier| {
+                Err::<(), _>(UpstreamError::protocol("short body").into())
+            })
+            .await
+            .unwrap_err();
+        let expected = failed.reported.shared();
+        let mut salvage = Box::pin(failed.salvage(std::future::pending()));
+        assert!(salvage.as_mut().now_or_never().is_none());
+        let Admission::Joiner { status } = active.register(key.as_ref()) else {
+            unreachable!("the drain still holds the entry");
+        };
+        let joined = await_serveable(status, &details).now_or_never();
+        assert!(matches!(joined, Some(Err(JoinFailure::Aborted(actual)))
+            if Arc::ptr_eq(&actual, &expected)));
+        assert!(growing.status.ended().is_none());
+        assert!(matches!(
+            growing.status.progress().now_or_never(),
+            Some(None)
+        ));
+        assert!(growing.status.progress().now_or_never().is_none());
+        assert_eq!(metrics::DOWNLOADS_ABORTED_UPSTREAM.get(), before);
+
+        drop(writer);
+        drop(salvage);
+        assert!(matches!(growing.status.progress().now_or_never(),
+            Some(Some(Err(DeliveryFailure::Download(actual))))
+                if Arc::ptr_eq(&actual, &expected)));
+        assert_eq!(metrics::DOWNLOADS_ABORTED_UPSTREAM.get(), before + 1);
+        assert_eq!(active.upstream_slots(), 0);
+        assert_eq!(active.len(), 0);
     }
 
     #[tokio::test]
@@ -1368,9 +1417,8 @@ mod tests {
         }
     }
 
-    /// Poll `status` once, then return what `end` had published and released
-    /// when it woke the reader: whether the download has ended, and how many
-    /// slots and entries are left.
+    /// Consume any pending progress, then record whether the download has
+    /// ended and how many slots and entries remain when `end` wakes the reader.
     fn at_wake(
         active: &ActiveDownloads,
         mut status: StatusReader,
@@ -1386,7 +1434,7 @@ mod tests {
                 seen.lock().push(state);
             }
         })));
-        let mut progress = std::pin::pin!(status.progress());
+        let mut progress = std::pin::pin!(async { while status.progress().await.is_none() {} });
         let mut context = std::task::Context::from_waker(&waker);
         assert!(progress.as_mut().poll(&mut context).is_pending());
         end();
@@ -1432,7 +1480,7 @@ mod tests {
         let seen = at_wake(&active, status.clone(), || {
             let (_settled, _, renewed) = barrier.revalidated(&details, cached, &path, update);
             assert!(matches!(status.snapshot(),
-                ActiveDownloadStatus::Finished { file: published, path: name, meta }
+                ActiveDownloadStatus::File(PublishedFile { phase: FilePhase::Finished, file: published, path: name, meta })
                     if Arc::ptr_eq(&file, &published) && name == path && Arc::ptr_eq(&renewed, &meta)));
         });
         assert_eq!(seen, [(true, 0, 0)]);
@@ -1579,7 +1627,10 @@ mod tests {
         let rename = barrier.begin_rename(writer);
         assert!(matches!(
             status.snapshot(),
-            ActiveDownloadStatus::Verifying { .. }
+            ActiveDownloadStatus::File(PublishedFile {
+                phase: FilePhase::Verifying,
+                ..
+            })
         ));
         assert_eq!(active.upstream_slots(), 0);
         assert_eq!(active.len(), 1, "verification still owns the entry");
@@ -1755,7 +1806,7 @@ mod tests {
             drop(commit);
             assert!(matches!(
                 status.snapshot(),
-                ActiveDownloadStatus::Verifying { .. }
+                ActiveDownloadStatus::File(PublishedFile { phase: FilePhase::Verifying, .. })
             ));
             assert!(
                 active.is_registered(key.as_ref().as_ref(), &status),
@@ -1766,7 +1817,7 @@ mod tests {
             tokio::task::spawn_blocking(|| ()).await.unwrap();
 
             assert!(
-                matches!(status.snapshot(), ActiveDownloadStatus::Finished { file: _, path, meta: _ }
+                matches!(status.snapshot(), ActiveDownloadStatus::File(PublishedFile { phase: FilePhase::Finished, path, .. })
                     if path == destination),
                 "{:?}",
                 status.snapshot()
@@ -1817,7 +1868,10 @@ mod tests {
             .expect("the old validators are dropped");
         assert!(matches!(
             status.snapshot(),
-            ActiveDownloadStatus::Verifying { .. }
+            ActiveDownloadStatus::File(PublishedFile {
+                phase: FilePhase::Verifying,
+                ..
+            })
         ));
         drop(locks);
         runtime.block_on(commit).unwrap().unwrap();

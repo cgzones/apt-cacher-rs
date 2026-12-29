@@ -2336,9 +2336,8 @@ mod tests {
                     Some(Arc::clone(failure))
                 }
                 ActiveDownloadStatus::Init
-                | ActiveDownloadStatus::Download { .. }
-                | ActiveDownloadStatus::Verifying { .. }
-                | ActiveDownloadStatus::Finished { .. }
+                | ActiveDownloadStatus::File(_)
+                | ActiveDownloadStatus::Draining(_)
                 | ActiveDownloadStatus::Aborted(
                     AbortReason::Discarded(_) | AbortReason::Declined(_),
                 ) => None,
