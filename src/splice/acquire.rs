@@ -163,16 +163,17 @@ pub(super) async fn standard_upstream_connect(
         path: upstream_path,
         conditions: _,
     } = request;
-    // A forced scheme (an `https://` redirect target, a refetch keeping its
-    // discarded connection's scheme) carries no decision, and so does none of
-    // the scheme-cache / upgrade-metric bookkeeping below.
-    let (resolved_scheme, decision) = if let Some(scheme) = scheme_override {
-        (Some(scheme), None)
-    } else {
-        let decision = scheme_cache::resolve(endpoint.into(), global_config());
-        // `None` = Auto upgrade, i.e. try HTTPS then fall back to HTTP.
-        (decision.fixed_scheme(), Some(decision))
+    // Explicit HTTPS bypasses the scheme cache. Only a refetch can carry
+    // forward an HTTP connection's scheme.
+    let decision = match scheme_override {
+        Some(Scheme::Https) => None,
+        Some(Scheme::Http) => Some(scheme_cache::resolve_http_refetch(
+            endpoint.into(),
+            global_config(),
+        )),
+        None => Some(scheme_cache::resolve(endpoint.into(), global_config())),
     };
+    let resolved_scheme = decision.map_or(Some(Scheme::Https), SchemeDecision::fixed_scheme);
 
     // In Auto mode without a cached scheme there is no pool key to look up
     // by; `POOL_MISS_NO_SCHEME` keeps `POOL_NEW == sum(POOL_MISS_*)`.
@@ -252,7 +253,7 @@ pub(super) async fn standard_upstream_connect(
     let mut up = loop {
         // A concurrent probe can supersede cached HTTP while we try a
         // pooled connection or wait in backoff. Leave forced schemes alone.
-        let scheme = if decision == Some(SchemeDecision::CachedHttp)
+        let scheme = if decision == Some(SchemeDecision::HttpFallback)
             && scheme_cache::https_verified_before(endpoint.into())
         {
             Some(Scheme::Https)
@@ -286,7 +287,7 @@ pub(super) async fn standard_upstream_connect(
                             endpoint.format_authority(),
                             scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
                         );
-                    } else if decision == SchemeDecision::CachedHttp
+                    } else if decision == SchemeDecision::HttpFallback
                         && scheme_cache::forget_http(endpoint.into())
                     {
                         warn_once_or_info!(
@@ -482,8 +483,7 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn cached_http_retry_uses_https_after_concurrent_verification() {
+    async fn check_http_retry(scheme_override: Option<Scheme>) {
         install_runtime_details();
         #[cfg(feature = "tls_rustls")]
         crate::init_splice_tls_client_config(crate::test_support::probe_tls_config());
@@ -498,16 +498,29 @@ mod tests {
             port: NonZero::new(socket.local_addr().unwrap().port()),
         };
         assert!(scheme_cache::record_success(endpoint.into(), Scheme::Http));
+        if scheme_override.is_some() {
+            assert!(scheme_cache::forget_http(endpoint.into()));
+        }
         let authority = endpoint.format_authority();
         let request = UpstreamRequest::plain(&authority, "/");
         crate::test_support::assert_https_retry(
             socket,
             endpoint.into(),
             1,
-            standard_upstream_connect(endpoint, request, None),
+            standard_upstream_connect(endpoint, request, scheme_override),
         )
         .await;
         assert_eq!(metrics::HTTPS_UPGRADE_ATTEMPTED.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn cached_http_retry_uses_https_after_concurrent_verification() {
+        check_http_retry(None).await;
+    }
+
+    #[tokio::test]
+    async fn http_refetch_keeps_an_evicted_fallback_until_https_is_verified() {
+        check_http_retry(Some(Scheme::Http)).await;
     }
 
     /// Whether `dispose` pools the keep-alive connection an exchange with

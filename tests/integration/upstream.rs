@@ -1486,6 +1486,38 @@ fn resume_refetch_follows_a_redirect_and_caches_the_whole_file() {
     }
 }
 
+/// The refetch keeps the mirror's HTTP scheme only for its first GET.
+/// The redirected request to localhost gets its own Auto upgrade.
+#[cfg(not(feature = "webpki-roots"))]
+#[test]
+fn resume_refetch_redirect_uses_the_targets_upgrade_policy() {
+    let target = MockUpstream::tls_fixed(TlsOpts::default(), ResponseSpec::deb(b"package"));
+    let port = target.port();
+    let mirror = MockUpstream::routing(move |req| {
+        if req.header("range").is_some() {
+            ResponseSpec::new(416, b"")
+        } else {
+            ResponseSpec::new(302, b"").header(format!("Location: http://localhost:{port}/moved"))
+        }
+    });
+    let server = TestServerBuilder::new()
+        .allowed_mirrors(&["127.0.0.1", "localhost"])
+        .config("http_only_mirrors = ['127.0.0.1']\nhttps_upgrade_mode = 'Auto'")
+        .trust_ca(target.ca_pem())
+        .start();
+    seed_partial(
+        &server,
+        &mirror,
+        "resume_1.0_amd64.deb",
+        b"part",
+        Some("\"old\""),
+    );
+
+    assert_served(&server, deb_url(&mirror), b"package");
+    assert_eq!(mirror.recorded_requests().len(), 2);
+    assert_eq!(target.only_request().path(), "/moved");
+}
+
 /// One hop for the resume and one for the full GET. A further redirect
 /// belongs to the client, even when its destination would be permitted.
 #[test]

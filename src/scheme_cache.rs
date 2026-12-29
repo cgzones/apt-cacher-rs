@@ -208,8 +208,9 @@ pub(crate) fn debug_contents() -> String {
 pub(crate) enum SchemeDecision {
     /// Configuration requires HTTP.
     Http,
-    /// An Auto fallback. Another probe may verify HTTPS before a retry.
-    CachedHttp,
+    /// An Auto fallback from the cache or the preceding ranged GET.
+    /// Another probe may verify HTTPS before a retry.
+    HttpFallback,
     /// Cached Https — a fixed scheme, not an upgrade attempt.
     Https,
     /// `Always` mode, uncached: HTTPS, non-revertible.
@@ -223,7 +224,7 @@ impl SchemeDecision {
     /// (try HTTPS, fall back to HTTP).
     pub(crate) fn fixed_scheme(self) -> Option<Scheme> {
         match self {
-            Self::Http | Self::CachedHttp => Some(Scheme::Http),
+            Self::Http | Self::HttpFallback => Some(Scheme::Http),
             Self::Https | Self::AlwaysUpgrade => Some(Scheme::Https),
             Self::AutoUpgrade => None,
         }
@@ -239,7 +240,7 @@ impl SchemeDecision {
 fn decide(cached: Option<Scheme>, is_http_only: bool, mode: HttpsUpgradeMode) -> SchemeDecision {
     if let Some(cached) = cached {
         return match cached {
-            Scheme::Http => SchemeDecision::CachedHttp,
+            Scheme::Http => SchemeDecision::HttpFallback,
             Scheme::Https => SchemeDecision::Https,
         };
     }
@@ -292,6 +293,19 @@ pub(crate) fn resolve(key: SchemeKeyRef<'_>, config: &Config) -> SchemeDecision 
     // `http_only_mirrors` scan on a cache hit.
     let is_http_only = cached.is_none() && is_http_only(key, config);
     decide(cached, is_http_only, config.https_upgrade_mode)
+}
+
+/// Retry an HTTP resume at the endpoint that answered, even if its Auto
+/// fallback expired or was evicted while the ranged GET was in flight.
+/// A concurrently verified HTTPS scheme still wins. Leave the cache alone
+/// so the next independent request (including a redirect) can probe again.
+pub(crate) fn resolve_http_refetch(key: SchemeKeyRef<'_>, config: &Config) -> SchemeDecision {
+    let decision = resolve(key, config);
+    if decision == SchemeDecision::AutoUpgrade {
+        SchemeDecision::HttpFallback
+    } else {
+        decision
+    }
 }
 
 /// Whether `allowed_mirror_ports` lets `key` be dialled over https at all.
@@ -662,6 +676,19 @@ mod tests {
     }
 
     #[test]
+    fn an_http_refetch_neither_renews_a_fallback_nor_overrides_https() {
+        let host = key("refetch.test.invalid");
+        let config = Config::default();
+        assert_eq!(
+            resolve_http_refetch(host, &config),
+            SchemeDecision::HttpFallback
+        );
+        assert_eq!(resolve(host, &config), SchemeDecision::AutoUpgrade);
+        assert!(record_success(host, Scheme::Https));
+        assert_eq!(resolve_http_refetch(host, &config), SchemeDecision::Https);
+    }
+
+    #[test]
     fn http_entry_expires_after_ttl() {
         let host = key("http-ttl.test.invalid");
         let t0 = Instant::now();
@@ -963,7 +990,7 @@ mod tests {
             for http_only in [false, true] {
                 assert_eq!(
                     decide(Some(Scheme::Http), http_only, mode),
-                    SchemeDecision::CachedHttp
+                    SchemeDecision::HttpFallback
                 );
                 assert_eq!(
                     decide(Some(Scheme::Https), http_only, mode),
@@ -977,7 +1004,7 @@ mod tests {
     fn fixed_scheme_projection_matches_splice_option_view() {
         assert_eq!(SchemeDecision::Http.fixed_scheme(), Some(Scheme::Http));
         assert_eq!(
-            SchemeDecision::CachedHttp.fixed_scheme(),
+            SchemeDecision::HttpFallback.fixed_scheme(),
             Some(Scheme::Http)
         );
         assert_eq!(SchemeDecision::Https.fixed_scheme(), Some(Scheme::Https));

@@ -263,6 +263,8 @@ fn is_head_parse_error(err: &hyper_util::client::legacy::Error) -> bool {
 pub(crate) enum Traffic {
     /// A request made on a client's behalf, cleanup's index fetches included.
     Proxied,
+    /// The unconditional GET at the endpoint that rejected a resume.
+    ResumeRefetch,
     /// The scheme-cache warm-up at startup (`main_loop`).
     WarmUp,
 }
@@ -270,7 +272,7 @@ pub(crate) enum Traffic {
 impl Traffic {
     fn count(self, bump: impl FnOnce()) {
         match self {
-            Self::Proxied => bump(),
+            Self::Proxied | Self::ResumeRefetch => bump(),
             Self::WarmUp => {}
         }
     }
@@ -344,7 +346,14 @@ pub(crate) async fn request_with_retry(
             .scheme()
             .is_none_or(|scheme| *scheme == http::uri::Scheme::HTTP)
     {
-        let decision = scheme_cache::resolve(auth.into(), global_config());
+        let decision = match traffic {
+            Traffic::ResumeRefetch => {
+                scheme_cache::resolve_http_refetch(auth.into(), global_config())
+            }
+            Traffic::Proxied | Traffic::WarmUp => {
+                scheme_cache::resolve(auth.into(), global_config())
+            }
+        };
         let scheme = decision.fixed_scheme().unwrap_or(Scheme::Https);
         debug!("Using {scheme} for endpoint {auth} ({decision:?})");
         parts.uri = with_scheme(parts.uri, scheme)
@@ -410,12 +419,12 @@ async fn send_with_retry(
     // but its upgrade outcome was already counted at the revert.
     let learns_scheme = decision.is_some_and(SchemeDecision::is_upgrade_attempt);
     let mut probing = learns_scheme;
-    let mut http_fallback = decision == Some(SchemeDecision::CachedHttp);
+    let mut http_fallback = decision == Some(SchemeDecision::HttpFallback);
     let orig_scheme = original.scheme();
     let budget = global_config().upstream_retry_budget;
     let now = coarsetime::Instant::now();
     let mut backoff = match traffic {
-        Traffic::Proxied => upstream_retry::Backoff::new(budget, now),
+        Traffic::Proxied | Traffic::ResumeRefetch => upstream_retry::Backoff::new(budget, now),
         Traffic::WarmUp => upstream_retry::Backoff::uncounted(budget, now),
     };
 
@@ -529,7 +538,7 @@ async fn send_with_retry(
                     "HTTPS certificate of endpoint {auth} failed verification; not falling back to plain HTTP since {} (list its host in `http_only_mirrors` to fetch it over plain HTTP, or fix the mirror's certificate)",
                     scheme_cache::no_fallback_reason(global_config().https_upgrade_mode)
                 );
-            } else if decision == SchemeDecision::CachedHttp
+            } else if decision == SchemeDecision::HttpFallback
                 && scheme_cache::forget_http(auth.into())
             {
                 warn_once_or_info!(
@@ -1559,10 +1568,11 @@ async fn forward_get(
     client: &HttpClient,
     uri: &Uri,
     mode: FetchMode<'_, &UpstreamMetadata>,
+    traffic: Traffic,
 ) -> Result<UpstreamExchange, RequestFailure> {
     let request = build_fwd_request(uri, mode);
     trace!("Forwarded request: {request:?}");
-    let exchange = request_with_retry(client, request, Traffic::Proxied).await?;
+    let exchange = request_with_retry(client, request, traffic).await?;
     trace!("Forwarded response: {:?}", exchange.response);
     Ok(exchange)
 }
@@ -1574,9 +1584,10 @@ async fn fetch_upstream(
     uri: &Uri,
     mode: FetchMode<'_, &UpstreamMetadata>,
     details: &ConnectionDetails,
+    traffic: Traffic,
 ) -> Result<UpstreamExchange, RequestFailure> {
     let target = {
-        let exchange = forward_get(client, uri, mode).await?;
+        let exchange = forward_get(client, uri, mode, traffic).await?;
         let Some(target) =
             redirect_target(exchange.response.status(), details, || exchange.redirect())
         else {
@@ -1584,7 +1595,7 @@ async fn fetch_upstream(
         };
         target.into_uri()
     };
-    forward_get(client, &target, mode).await
+    forward_get(client, &target, mode, Traffic::Proxied).await
 }
 
 /// What the upstream made of the request for a new file, and what the fetch
@@ -1634,6 +1645,7 @@ async fn fetch_new_file(
         &upstream_uri(req.uri(), &conn_details.upstream_authority()),
         partial.fetch_mode(revalidate),
         conn_details,
+        Traffic::Proxied,
     )
     .await
     .map_err(|error| {
@@ -1674,6 +1686,7 @@ async fn fetch_new_file(
                     &uri,
                     partial.fetch_mode(None),
                     conn_details,
+                    Traffic::ResumeRefetch,
                 )
                 .await
                 .map_err(RequestFailure::into_failure)?;
@@ -2113,7 +2126,7 @@ async fn fetch_current_of(
     let (validators, _complete) = cache_metadata::read_stored(cached.file(), cache_path);
     let conditional = validators != UpstreamMetadata::default();
     let mode = FetchMode::Revalidate(&validators);
-    let exchange = fetch_upstream(client, &uri, mode, conn_details)
+    let exchange = fetch_upstream(client, &uri, mode, conn_details, Traffic::Proxied)
         .await
         .map_err(RequestFailure::into_failure)?;
 
@@ -2510,6 +2523,7 @@ async fn serve_passthrough(
         upstream_client,
         &uri,
         FetchMode::Fresh(CachedFlavor::Permanent),
+        Traffic::Proxied,
     )
     .await
     {
@@ -2985,6 +2999,36 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn cached_http_retry_uses_https_after_concurrent_verification() {
         check_http_retry(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http_refetch_keeps_an_evicted_fallback_until_https_is_verified() {
+        use super::{Scheme, Traffic, fetch_upstream, metrics, scheme_cache};
+
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = probe_client();
+        let uri: Uri = format!("http://{}/", socket.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let key = uri.authority().unwrap().into();
+        assert!(scheme_cache::record_success(key, Scheme::Http));
+        assert!(scheme_cache::forget_http(key));
+        let details = crate::test_support::connection_details("package.deb");
+        crate::test_support::assert_https_retry(
+            socket,
+            key,
+            1,
+            fetch_upstream(
+                &client,
+                &uri,
+                FetchMode::Fresh(CachedFlavor::Permanent),
+                &details,
+                Traffic::ResumeRefetch,
+            ),
+        )
+        .await;
+        assert_eq!(metrics::HTTPS_UPGRADE_ATTEMPTED.get(), 0);
     }
 
     /// Runtime shutdown cancels the spawned HTTPS-upgrade probe: that fails
